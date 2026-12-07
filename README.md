@@ -32,7 +32,7 @@ A governed MCP gateway: cited retrieval, scoped tools, human approval for risky 
 
 <br />
 
-[**Live Demo**](https://conduit.samanp.xyz) · [**Architecture**](#architecture) · [**The Pipeline**](#the-eight-stage-pipeline) · [**ADRs**](docs/adr) · [**Local Setup**](docs/DEVELOPMENT.md) · [**Works with Tracebase**](https://github.com/SamanPandey-in/tracebase) · [**Recruiter?**](#recruiter)
+[**Live Demo**](https://conduit.samanp.xyz) · [**Architecture**](#architecture) · [**The Pipeline**](#the-eight-stage-pipeline) · [**ADRs**](docs/adr) · [**Local Setup**](docs/DEVELOPMENT.md) · [**Works with Tracebase**](https://github.com/samanx10/tracebase) · [**Recruiter?**](#recruiter)
 
 <br />
 
@@ -332,9 +332,9 @@ MIT — see [LICENSE](LICENSE).
 # Recruiter
 <div align="center">
 
-Built by [Saman Pandey](https://github.com/SamanPandey-in)  
+Built by [Saman Pandey](https://github.com/samanx10)  
 Computer Science, VESIT Mumbai
 
-*If you're reading this as a recruiter: the interesting parts are the eight-stage pipeline every tool call passes (a Go gateway, with Python ingestion behind a Postgres queue), hybrid retrieval measured against a vector baseline, and tenant isolation tested with a canary tenant. It pairs with [Tracebase](https://github.com/SamanPandey-in/tracebase), whose agent calls through it. <a href="mailto:samanp.work@gmail.com">Send Email</a> to `samanp.work@gmail.com` for a walkthrough.*
+*If you're reading this as a recruiter: the interesting parts are the eight-stage pipeline every tool call passes (a Go gateway, with Python ingestion behind a Postgres queue), hybrid retrieval measured against a vector baseline, and tenant isolation tested with a canary tenant. It pairs with [Tracebase](https://github.com/samanx10/tracebase), whose agent calls through it. <a href="mailto:samanp.work@gmail.com">Send Email</a> to `samanp.work@gmail.com` for a walkthrough.*
 
 </div>

@@ -1,6 +1,6 @@
 // Every external URL on the site lives here. Kit components (footer, legal
 // pages, robots, sitemap) read `name`, `url`, `links`, `author` and `legal`.
-const githubRepo = "https://github.com/SamanPandey-in/conduit"; // TODO(user): confirm the repo name once it's public.
+const githubRepo = "https://github.com/samanx10/conduit"; // TODO(user): confirm the repo name once it's public.
 const origin = process.env.SITE_URL ?? "https://conduit.samanp.xyz"; // TODO(user): confirm the subdomain.
 
 export const site = {
@@ -20,7 +20,7 @@ export const site = {
     adrs: `${githubRepo}/tree/main/docs/adr`,
     contact: "mailto:conduit@samanp.xyz", // TODO(user): confirm this mailbox exists.
   },
-  author: { name: "Saman Pandey", url: "https://github.com/SamanPandey-in" },
+  author: { name: "Saman Pandey", url: "https://github.com/samanx10" },
   // Bump when /privacy or /terms change materially (ISO date).
   legal: { updated: "2026-11-24", email: "conduit@samanp.xyz" },
   mcp: {
