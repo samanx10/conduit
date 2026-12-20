@@ -107,6 +107,11 @@ function DemoButton({ next }: { next: string }) {
     setPending(true);
     setError(null);
     const { error } = await authClient.signIn.anonymous();
+    // Already in a demo session (e.g. came back to /login): just continue with it.
+    if (error?.code === "ANONYMOUS_USERS_CANNOT_SIGN_IN_AGAIN_ANONYMOUSLY") {
+      router.replace(next);
+      return;
+    }
     if (error) {
       setPending(false);
       setError(formErrorMessage(error, "Couldn't start a demo session. Try again."));

@@ -1,0 +1,115 @@
+// Command gateway is Conduit's request path: the admin API today, the MCP
+// server and the eight-stage pipeline as they land.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/config"
+	"github.com/samanx10/conduit/gateway/internal/embed"
+	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/server"
+	"github.com/samanx10/conduit/gateway/internal/store"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(log); err != nil {
+		log.Error("fatal", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer st.Close()
+
+	if err := checkContract(ctx, st, cfg); err != nil {
+		return err
+	}
+
+	keys, err := auth.NewRemoteKeySet(ctx, cfg.AuthJWKSURL)
+	if err != nil {
+		return fmt.Errorf("jwks: %w", err)
+	}
+	verifier := auth.NewHumanVerifier(keys, cfg.AuthIssuer, cfg.AuthAudience, cfg.TenantClaim)
+	repo := retrieval.NewRepository(st.Pool(), embed.NewHashing(cfg.EmbeddingDim))
+
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           server.New(st, verifier, repo, log, cfg.CORSOrigins).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errs := make(chan error, 1)
+	go func() {
+		log.Info("listening", "addr", cfg.Addr, "embedding_model", cfg.EmbeddingModel)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs <- err
+		}
+	}()
+
+	select {
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+	}
+
+	// Let in-flight calls finish: an agent's tool call should not die because
+	// Cloud Run moved traffic to a new revision.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	log.Info("shutting down")
+	return srv.Shutdown(shutdownCtx)
+}
+
+// checkContract refuses to start when the gateway's idea of the embedding model
+// disagrees with the database's. A query embedded by a different model than the
+// corpus returns plausible nonsense and no error, which is the worst kind of
+// bug; this turns it into a failed deploy.
+func checkContract(ctx context.Context, st *store.Store, cfg config.Config) error {
+	settings, err := st.Settings(ctx)
+	if err != nil {
+		return err
+	}
+	if settings.EmbeddingModel != cfg.EmbeddingModel {
+		return fmt.Errorf("embedding model mismatch: database has %q, gateway configured for %q (re-embed the corpus or fix EMBEDDING_MODEL)",
+			settings.EmbeddingModel, cfg.EmbeddingModel)
+	}
+	if settings.EmbeddingDim != cfg.EmbeddingDim {
+		return fmt.Errorf("embedding dim mismatch: database has %d, gateway configured for %d", settings.EmbeddingDim, cfg.EmbeddingDim)
+	}
+	if settings.TextSearchConfig != cfg.TextSearchConfig {
+		return fmt.Errorf("text search config mismatch: database has %q, gateway configured for %q", settings.TextSearchConfig, cfg.TextSearchConfig)
+	}
+	columnDim, err := st.EmbeddingColumnDim(ctx)
+	if err != nil {
+		return err
+	}
+	if columnDim != settings.EmbeddingDim {
+		return fmt.Errorf("chunks.embedding is vector(%d) but settings says %d: the migration and the settings row disagree",
+			columnDim, settings.EmbeddingDim)
+	}
+	return nil
+}

@@ -1,0 +1,54 @@
+{
+  "model": "hashing-v1",
+  "dim": 768,
+  "note": "Golden vectors for the hashing-v1 embedder, read by both ingest/tests/test_embed.py and gateway/internal/embed/embed_test.go. Only non-zero components are stored, keyed by index.",
+  "cases": [
+    {
+      "text": "refund policy",
+      "nonzero": {
+        "63": -0.7071067811865475,
+        "319": -0.7071067811865475
+      }
+    },
+    {
+      "text": "A customer may request a refund within 30 days of the invoice date.",
+      "nonzero": {
+        "63": -0.2685422962655138,
+        "240": 0.2685422962655138,
+        "264": 0.2685422962655138,
+        "313": -0.2685422962655138,
+        "342": 0.2685422962655138,
+        "362": -0.2685422962655138,
+        "434": 0.2685422962655138,
+        "569": -0.2685422962655138,
+        "582": 0.2685422962655138,
+        "636": 0.2685422962655138,
+        "652": -0.4546816317830482,
+        "746": -0.2685422962655138
+      }
+    },
+    {
+      "text": "INV-2291",
+      "nonzero": {
+        "472": 0.7071067811865475,
+        "511": 0.7071067811865475
+      }
+    },
+    {
+      "text": "VPN authentication failed after a password change",
+      "nonzero": {
+        "24": 0.3779644730092272,
+        "233": -0.3779644730092272,
+        "591": 0.3779644730092272,
+        "637": 0.3779644730092272,
+        "641": 0.3779644730092272,
+        "652": -0.3779644730092272,
+        "756": -0.3779644730092272
+      }
+    },
+    {
+      "text": "",
+      "nonzero": {}
+    }
+  ]
+}

@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: conduit
+          POSTGRES_PASSWORD: conduit
+          POSTGRES_DB: conduit
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U conduit -d conduit"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - name: gofmt
+        working-directory: gateway
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: vet
+        working-directory: gateway
+        run: go vet ./...
+      - name: test
+        working-directory: gateway
+        run: go test -race ./...
+      - name: migrations apply
+        working-directory: gateway
+        run: go run ./cmd/migrate up
+
+  ingest:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: conduit
+          POSTGRES_PASSWORD: conduit
+          POSTGRES_DB: conduit
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U conduit -d conduit"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: migrate
+        working-directory: gateway
+        run: go run ./cmd/migrate up
+      - name: lint
+        working-directory: ingest
+        run: uv run ruff check .
+      - name: types
+        working-directory: ingest
+        run: uv run pyright
+      # The embedding golden fixture is asserted here and in the gateway job, so
+      # a change to either implementation fails before retrieval goes quiet.
+      - name: test
+        working-directory: ingest
+        run: uv run pytest -q
+
+  evals:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: conduit
+          POSTGRES_PASSWORD: conduit
+          POSTGRES_DB: conduit
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U conduit -d conduit"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: migrate and seed
+        run: |
+          cd gateway && go run ./cmd/migrate up
+          cd ../ingest && uv run python -m ingest.seed
+          uv run python -m ingest.worker --drain
+      - name: lint
+        working-directory: evals
+        run: uv run ruff check .
+      # Isolation runs on every push: a cross-tenant leak must never be
+      # something a release notices after the fact.
+      - name: isolation suite
+        working-directory: evals
+        run: uv run pytest -q
+      - name: retrieval eval
+        working-directory: evals
+        run: uv run python retrieval/run.py
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    env:
+      BETTER_AUTH_SECRET: ci-secret-not-used-for-anything-real-0000
+      BETTER_AUTH_URL: http://localhost:3001
+      DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm build

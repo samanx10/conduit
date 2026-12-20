@@ -1,0 +1,11 @@
+.DS_Store
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Go
+/gateway/gateway

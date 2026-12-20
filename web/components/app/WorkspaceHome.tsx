@@ -5,78 +5,137 @@ import { product } from "@/lib/product";
 import type { CurrentUser } from "@/lib/session";
 
 /**
- * Conduit's /app body (kit contract: each product exports WorkspaceHome).
- * Empty state until the gateway ships, plus the JWT-bridge check against /me.
+ * Conduit's /app page (kit contract). It shows what the gateway actually holds
+ * for this tenant: the documents it ingested, with the quality report the
+ * worker wrote. Loading the corpus is still a command, not a button, so the
+ * empty state says so rather than offering an action that does nothing.
  */
 export function WorkspaceHome({ user, sampleRequested }: { user: CurrentUser; sampleRequested: boolean }) {
-  const sample = sampleRequested ? "requested" : undefined;
   return (
-    <>
-      <section
-        aria-labelledby="empty-title"
-        className="rounded-md border border-dashed border-line px-6 py-12 text-center"
-      >
-        <h2 id="empty-title" className="text-lg font-semibold text-fg">
-          {product.emptyState.title}
-        </h2>
-        <p className="mx-auto mt-2 max-w-md text-sm text-muted">{product.emptyState.description}</p>
-        <button
-          type="button"
-          disabled
-          aria-describedby="sample-note"
-          className="mt-6 inline-flex h-11 cursor-not-allowed items-center rounded-sm bg-accent px-4 text-sm font-medium text-on-accent opacity-60"
-        >
-          {product.emptyState.action}
-        </button>
-        <p id="sample-note" className="mt-3 text-xs text-muted">
-          {sample === "requested" ? "Noted. " : null}
-          Loading sample data needs the API runtime, which ships next. Nothing is faked here.
-        </p>
-      </section>
-
-      <Suspense fallback={<IdentityFrame>Checking the API…</IdentityFrame>}>
-        <ApiIdentity user={user} />
-      </Suspense>
-    </>
-  );
-}
-
-type MeResponse = { sub: string; role: string } & Record<string, string | null>;
-
-/** Proves the JWT bridge: the API verifies our token via JWKS and echoes the claims. */
-async function ApiIdentity({ user }: { user: CurrentUser }) {
-  const result = await apiGet<MeResponse>("/me");
-  return (
-    <IdentityFrame>
-      {result.ok ? (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 font-mono text-xs">
-          <dt className="text-muted">sub</dt>
-          <dd className="truncate text-fg">{result.data.sub}</dd>
-          <dt className="text-muted">{product.workspaceClaim}</dt>
-          <dd className="text-fg">{result.data[product.workspaceClaim] ?? "none"}</dd>
-          <dt className="text-muted">role</dt>
-          <dd className="text-fg">{result.data.role}</dd>
-          <dt className="text-muted">match</dt>
-          <dd className="text-fg">{result.data.sub === user.id ? "token sub = session user" : "MISMATCH"}</dd>
-        </dl>
-      ) : (
+    <div className="flex flex-col gap-10">
+      <div>
         <p className="text-sm text-muted">
-          API not connected ({result.error}
-          {result.status ? `, ${result.status}` : ""}). Start it with{" "}
-          <code className="font-mono text-xs text-fg">uv run uvicorn app.main:app --port 8000</code> in <code className="font-mono text-xs text-fg">api/</code>.
+          {user.isDemo ? "Demo workspace. Resets every night." : capitalize(product.workspaceNoun)}
         </p>
-      )}
-    </IdentityFrame>
+        <h1 className="mt-1 text-xl font-semibold tracking-tight text-fg">{user.workspaceName}</h1>
+        <p className="mt-1 font-mono text-xs text-muted">tenant {user.workspaceId}</p>
+      </div>
+
+      <Suspense fallback={<Panel title="Documents">Loading…</Panel>}>
+        <Documents sampleRequested={sampleRequested} />
+      </Suspense>
+    </div>
   );
 }
 
-function IdentityFrame({ children }: { children: React.ReactNode }) {
+export function WorkspaceHomeSkeleton() {
   return (
-    <section aria-labelledby="api-title" className="rounded-md border border-line p-4">
-      <h2 id="api-title" className="mb-3 text-sm font-medium text-fg">
-        API session
-      </h2>
+    <div aria-hidden="true" className="flex flex-col gap-10">
+      <div className="h-12 w-48 rounded-sm bg-sunken" />
+      <div className="h-56 rounded-md border border-line" />
+    </div>
+  );
+}
+
+type DocumentRow = {
+  id: string;
+  title: string;
+  status: "pending" | "ingesting" | "ready" | "failed";
+  page_count: number | null;
+  chunks: number;
+  quality: { warnings?: string[] } | null;
+  error: string | null;
+};
+
+async function Documents({ sampleRequested }: { sampleRequested: boolean }) {
+  const result = await apiGet<{ documents: DocumentRow[] }>("/v1/documents");
+
+  if (!result.ok) {
+    return (
+      <Panel title="Documents">
+        <p className="text-sm text-muted">
+          Gateway not reachable ({result.error}
+          {result.status ? `, ${result.status}` : ""}). Start it with{" "}
+          <code className="font-mono text-xs text-fg">go run ./cmd/gateway</code> in{" "}
+          <code className="font-mono text-xs text-fg">gateway/</code>.
+        </p>
+      </Panel>
+    );
+  }
+
+  const documents = result.data.documents;
+  if (documents.length === 0) {
+    return (
+      <Panel title="Documents">
+        <p className="text-sm text-muted">
+          {sampleRequested ? "Noted. " : null}
+          {product.emptyState.description}
+        </p>
+        <pre className="mt-4 overflow-x-auto rounded-sm bg-sunken p-3 font-mono text-xs text-fg">
+          {`cd ingest\nuv run python -m ingest.seed\nuv run python -m ingest.worker --drain`}
+        </pre>
+        <p className="mt-3 text-xs text-muted">
+          Upload from the browser lands with the gateway&apos;s ingest endpoint. Nothing here is faked.
+        </p>
+      </Panel>
+    );
+  }
+
+  return (
+    <Panel title={`Documents (${documents.length})`}>
+      <table className="w-full text-left text-sm">
+        <thead className="text-xs text-muted">
+          <tr>
+            <th className="pb-2 font-medium">Title</th>
+            <th className="pb-2 font-medium">Status</th>
+            <th className="pb-2 text-right font-medium">Pages</th>
+            <th className="pb-2 text-right font-medium">Chunks</th>
+            <th className="pb-2 font-medium">Quality</th>
+          </tr>
+        </thead>
+        <tbody>
+          {documents.map((doc) => (
+            <tr key={doc.id} className="border-t border-line align-top">
+              <td className="py-2 pr-4 text-fg">{doc.title}</td>
+              <td className="py-2 pr-4">
+                <StatusChip status={doc.status} />
+              </td>
+              <td className="py-2 pr-4 text-right font-mono text-xs text-muted">{doc.page_count ?? "—"}</td>
+              <td className="py-2 pr-4 text-right font-mono text-xs text-muted">{doc.chunks}</td>
+              <td className="py-2 text-xs text-muted">
+                {doc.error ?? doc.quality?.warnings?.join("; ") ?? "clean"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Panel>
+  );
+}
+
+function StatusChip({ status }: { status: DocumentRow["status"] }) {
+  const tone =
+    status === "ready"
+      ? "bg-ok-soft text-ok"
+      : status === "failed"
+        ? "bg-danger-soft text-danger"
+        : "bg-sunken text-muted";
+  return (
+    <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-mono text-2xs ${tone}`}>
+      {status}
+    </span>
+  );
+}
+
+function Panel({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section aria-label={title} className="rounded-md border border-line p-4">
+      <h2 className="mb-3 text-sm font-medium text-fg">{title}</h2>
       {children}
     </section>
   );
+}
+
+function capitalize(value: string) {
+  return value.charAt(0).toUpperCase() + value.slice(1);
 }

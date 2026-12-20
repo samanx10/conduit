@@ -1,0 +1,178 @@
+"""Run the real gateway and talk to it over HTTP.
+
+The suites in this directory are black-box on purpose: they score the service an
+agent actually calls, not a function imported from it. That means they need a
+human token, and minting one normally involves the web app.
+
+Instead the harness plays the part of the web app: it generates an Ed25519 key,
+serves a JWKS on localhost, starts the gateway pointed at it, and signs its own
+tokens. The gateway's verification path is exercised exactly as in production
+(fetch JWKS, check alg, issuer, audience, expiry), with no Next.js process and
+no browser. The isolation and injection suites reuse this to speak as different
+tenants.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import closing
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from jwt.algorithms import OKPAlgorithm
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GATEWAY_DIR = REPO_ROOT / "gateway"
+AUDIENCE = "conduit-api"
+KEY_ID = "eval-harness"
+
+
+def free_port() -> int:
+    with closing(socket.socket()) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class _JWKSHandler(BaseHTTPRequestHandler):
+    jwks: bytes = b"{}"
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's API
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.jwks)))
+        self.end_headers()
+        self.wfile.write(self.jwks)
+
+    def log_message(self, *_args: object) -> None:
+        pass  # Keep the eval output readable.
+
+
+@dataclass
+class Gateway:
+    """A running gateway process plus the key its tokens are signed with."""
+
+    base_url: str
+    issuer: str
+    _key: Ed25519PrivateKey
+    _process: subprocess.Popen
+    _jwks_server: HTTPServer
+    _clients: list[httpx.Client] = field(default_factory=list)
+
+    def token(self, *, tenant: str | None, sub: str = "user_eval", role: str = "admin") -> str:
+        now = int(time.time())
+        claims: dict[str, object] = {
+            "sub": sub,
+            "iss": self.issuer,
+            "aud": AUDIENCE,
+            "iat": now,
+            "exp": now + 900,
+            "role": role,
+            "tenant": tenant,
+        }
+        return jwt.encode(claims, self._key, algorithm="EdDSA", headers={"kid": KEY_ID})
+
+    def client(self, *, tenant: str | None, role: str = "admin") -> httpx.Client:
+        client = httpx.Client(
+            base_url=self.base_url,
+            headers={"Authorization": f"Bearer {self.token(tenant=tenant, role=role)}"},
+            timeout=10.0,
+        )
+        self._clients.append(client)
+        return client
+
+    def close(self) -> None:
+        for client in self._clients:
+            client.close()
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+        self._jwks_server.shutdown()
+
+    def __enter__(self) -> Gateway:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def build_gateway() -> Path:
+    """Compile the gateway once and return the binary.
+
+    Not `go run`: it starts the compiler as the parent and the gateway as a
+    child, so terminating it leaves the server holding the port.
+    """
+    binary = Path(tempfile.gettempdir()) / "conduit-gateway-eval"
+    subprocess.run(
+        ["go", "build", "-o", str(binary), "./cmd/gateway"],
+        cwd=GATEWAY_DIR,
+        check=True,
+    )
+    return binary
+
+
+def start_gateway(database_url: str | None = None) -> Gateway:
+    key = Ed25519PrivateKey.generate()
+    jwk = json.loads(OKPAlgorithm.to_jwk(key.public_key()))
+    jwk.update({"kid": KEY_ID, "alg": "EdDSA", "use": "sig"})
+    _JWKSHandler.jwks = json.dumps({"keys": [jwk]}).encode()
+
+    jwks_port = free_port()
+    jwks_server = HTTPServer(("127.0.0.1", jwks_port), _JWKSHandler)
+    threading.Thread(target=jwks_server.serve_forever, daemon=True).start()
+    issuer = f"http://127.0.0.1:{jwks_port}"
+
+    gateway_port = free_port()
+    env = os.environ | {
+        "ADDR": f"127.0.0.1:{gateway_port}",
+        "AUTH_JWKS_URL": f"{issuer}/jwks",
+        "AUTH_ISSUER": issuer,
+        "AUTH_AUDIENCE": AUDIENCE,
+    }
+    if database_url:
+        env["DATABASE_URL"] = database_url
+
+    process = subprocess.Popen(
+        [str(build_gateway())],
+        cwd=GATEWAY_DIR,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+    )
+
+    base_url = f"http://127.0.0.1:{gateway_port}"
+    _wait_until_healthy(base_url, process)
+    return Gateway(
+        base_url=base_url, issuer=issuer, _key=key, _process=process, _jwks_server=jwks_server
+    )
+
+
+def _wait_until_healthy(base_url: str, process: subprocess.Popen, timeout: float = 30.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"gateway exited with code {process.returncode}")
+        try:
+            if httpx.get(f"{base_url}/healthz", timeout=2.0).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.3)
+    process.kill()
+    raise TimeoutError(f"gateway did not become healthy within {timeout:.0f}s")
+
+
+def unique_tenant(prefix: str = "eval") -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"

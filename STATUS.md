@@ -1,0 +1,68 @@
+# Status
+
+What is real today, capability by capability. The README describes the product
+as designed; this file says how much of it exists. Resume lines and landing-page
+claims only use rows at **R** or above, and only numbers this repo has measured.
+
+**Levels:**
+**S** stub: works end to end but is deliberately simplified and labelled in the code.
+**N** naive: a real implementation with known gaps.
+**R** real: production-shaped, tested on its failure paths.
+**H** hardened: measured, load- and failure-tested.
+
+_Updated 2026-12-12 (end of Phase 1: skeleton)._
+
+## Capabilities (C1–C11)
+
+| # | Capability | Level | Where it stands |
+| --- | --- | --- | --- |
+| C1 | Upload and extract | N | PyMuPDF for PDFs, markdown and text directly. A corrupt, encrypted or image-only file fails the job with a reason instead of ingesting as empty. **Gap:** no upload endpoint yet; documents are queued by `ingest.seed`, not by the gateway |
+| C2 | Chunk and embed | N | Fixed-size windows (900 chars, 150 overlap) that prefer a sentence or line break; `hashing-v1` embeddings, written with the document's ACL in one transaction. Re-ingesting replaces chunks rather than appending. **Gap:** structure-aware chunking is the Phase 3 work |
+| C3 | Quality report | N | Per document: pages, empty pages, short chunks, near-duplicates, warnings. Stored as JSONB and shown in `/app`. Near-duplicate detection is exact-after-normalisation, not fuzzy |
+| C4 | Cited answers | — | Not started. Needs a model; `/v1/search` returns ranked chunks with citation ids today |
+| C5 | Retrieval debugger | S | The landing page draws the four-channel layout; nothing is wired to a query yet |
+| C6 | Tool registry | — | Not started |
+| C7 | MCP server | S | **Spike passed** (2026-12-12): official Go SDK v1.9.1 over Streamable HTTP, a real client connecting, `tools/list` filtered per agent via a per-request server, `_meta` propagation and JSON Schema arg rejection all verified. ADR-002's fallback is not needed. The endpoint itself is Phase 4 |
+| C8 | Grants | — | Not started |
+| C9 | Approvals | — | Not started |
+| C10 | Audit log | — | Not started |
+| C11 | Evals | N | Retrieval: 5 questions, black-box over HTTP against the real gateway binary. Isolation and injection suites are Phase 5; the corpus they need (globex canary, three planted-injection documents) is already seeded |
+
+## Platform
+
+| Area | Level | Where it stands |
+| --- | --- | --- |
+| Human auth (Google, GitHub, email + password, demo) | R | Better Auth, enumeration-safe, rate-limited, verified-email linking (ADR-001). Synced from `../kit` with `--web-only` |
+| Machine auth (agents) | — | Not started. Client-credentials issuance is Phase 4 |
+| Gateway `/me` and token verification | R | Go, JWKS-cached, asymmetric algorithms only. 12 tests including key confusion (HS256 signed with the public key), `alg=none`, swapped payloads, and an agent-audience token refused on a human endpoint |
+| Retrieval | N | Vector only, through one tenant + ACL repository function. A caller with no tenant is refused before any query runs. Hybrid (FTS + RRF) is Phase 3 |
+| Schema | R | `db/migrations`, applied with goose as a library (`go run ./cmd/migrate up`). Single owner for both languages |
+| Cross-language contract | R | Embedding model, dimension and text-search config in the `settings` row; the gateway refuses to start on a mismatch, including between the migration and the `chunks.embedding` column width. The two embedder implementations are pinned by a golden fixture both test suites read |
+| Ingest queue | N | `FOR UPDATE SKIP LOCKED` with a 5-minute lease, attempt counting and permanent-vs-retryable failures. **Gap:** no heartbeat, so a worker that hangs holds its lease for the full 5 minutes; crash-resume has not been tested by killing a worker yet |
+| CI | — | Not set up |
+| Deploy | — | No Dockerfiles or deploy scripts in this repo yet |
+
+## Measured numbers
+
+Only what has actually been run. Method next to every number.
+
+| Metric | Value | Method |
+| --- | --- | --- |
+| recall@5, vector channel | see `evals/retrieval/run.py` | 5 questions, acme corpus (6 documents, 10 chunks), `hashing-v1` embeddings. A smoke test, not a benchmark |
+
+Nothing else is measured yet, so nothing else is published. `web/lib/metrics.ts`
+stays `null` until these come from a run.
+
+## Known gaps, worst first
+
+1. **No audit log, grants or approvals.** The pipeline stages that make Conduit
+   a *governed* gateway (3 to 8) do not exist; only 1 and 2 (authenticate,
+   tenant scope) are implemented, as the admin API's auth path.
+2. **The ingest worker's crash-resume is untested.** The queue is written for
+   it (lease, SKIP LOCKED, one transaction), but nobody has killed a worker
+   mid-document to watch the job come back.
+3. **`hashing-v1` is lexical, not semantic** (ADR-003). Recall numbers are a
+   floor and must be labelled as such until a real embedding model is wired in.
+4. **Documents are seeded, not uploaded.** The gateway owns the enqueue path in
+   the design; today a Python CLI writes both rows.
+5. **No CI**, so nothing above is enforced on a push.

@@ -1,0 +1,31 @@
+{
+  "note": "Phase 1 starter set: 5 questions against the acme corpus. The full set (30 questions, including ACL cases and unanswerable ones) lands with hybrid retrieval, where it is used to compare vector-only against fused ranking. 'relevant' lists the document titles that answer the question; a hit on any of them counts.",
+  "tenant": "acme",
+  "questions": [
+    {
+      "id": "q1",
+      "text": "How long does a customer have to ask for a refund?",
+      "relevant": ["Billing policy"]
+    },
+    {
+      "id": "q2",
+      "text": "What happens to a workspace after the payment grace period ends?",
+      "relevant": ["Billing policy"]
+    },
+    {
+      "id": "q3",
+      "text": "VPN says authentication failed after a password change, what should I check?",
+      "relevant": ["Runbook vpn"]
+    },
+    {
+      "id": "q4",
+      "text": "How many failed sign-ins lock an account and when does the lock clear?",
+      "relevant": ["Runbook password reset"]
+    },
+    {
+      "id": "q5",
+      "text": "Can I reset a shared mailbox password?",
+      "relevant": ["Runbook password reset"]
+    }
+  ]
+}

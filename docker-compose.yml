@@ -17,5 +17,18 @@ services:
       timeout: 3s
       retries: 20
 
+  # Rate limits (pipeline stage 5). Not used until the MCP pipeline lands;
+  # running it now keeps one compose file for the whole stack.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
 volumes:
   pgdata:
