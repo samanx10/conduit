@@ -27,24 +27,31 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U conduit -d conduit"
           --health-interval 2s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 20
     env:
       DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+      REDIS_URL: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: gateway/go.mod
           cache-dependency-path: gateway/go.sum
+      # Integration tests (governance, passages) need the schema in place.
+      - name: migrations apply
+        working-directory: gateway
+        run: go run ./cmd/migrate up
       - name: gofmt
         working-directory: gateway
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: vet
         working-directory: gateway
         run: go vet ./...
-      # Before the tests: the tenant/ACL isolation tests run against real Postgres.
-      - name: migrations apply
-        working-directory: gateway
-        run: go run ./cmd/migrate up
       - name: test
         working-directory: gateway
         run: go test -race ./...
@@ -101,8 +108,15 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U conduit -d conduit"
           --health-interval 2s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 20
     env:
       DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+      REDIS_URL: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -122,12 +136,15 @@ jobs:
         run: uv run ruff check .
       # Isolation runs on every push: a cross-tenant leak must never be
       # something a release notices after the fact.
-      - name: isolation suite
+      - name: isolation and governance suites
         working-directory: evals
         run: uv run pytest -q
       - name: retrieval eval
         working-directory: evals
         run: uv run python retrieval/run.py
+      - name: MCP latency (100 calls)
+        working-directory: evals
+        run: uv run python governance/latency.py
 
   web:
     runs-on: ubuntu-latest

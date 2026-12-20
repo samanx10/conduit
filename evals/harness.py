@@ -136,7 +136,21 @@ def build_gateway() -> Path:
     return binary
 
 
-def start_gateway(database_url: str | None = None) -> Gateway:
+def agent_signing_key() -> str:
+    """A fresh base64 Ed25519 seed for the gateway's agent tokens (machine auth)."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+
+    seed = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    return base64.b64encode(seed).decode()
+
+
+def start_gateway(
+    database_url: str | None = None, extra_env: dict[str, str] | None = None
+) -> Gateway:
     key = Ed25519PrivateKey.generate()
     jwk = json.loads(OKPAlgorithm.to_jwk(key.public_key()))
     jwk.update({"kid": KEY_ID, "alg": "EdDSA", "use": "sig"})
@@ -156,6 +170,9 @@ def start_gateway(database_url: str | None = None) -> Gateway:
     }
     if database_url:
         env["DATABASE_URL"] = database_url
+    # Machine auth (/oauth/token, /mcp) needs a signing key; give every run its own.
+    env.setdefault("CONDUIT_AGENT_SIGNING_KEY", agent_signing_key())
+    env |= extra_env or {}
 
     process = subprocess.Popen(
         [str(build_gateway())],

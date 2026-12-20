@@ -21,26 +21,26 @@ _Updated 2026-12-21 (ship plan Phase 1: copy-over from Tracebase)._
 | C3 | Quality report | N | Per document: pages, empty pages, short chunks, near-duplicates, warnings. Stored as JSONB and shown in `/app`. Near-duplicate detection is exact-after-normalisation, not fuzzy |
 | C4 | Cited answers | N | _2026-12-21, Phase 2._ `POST /v1/answer`: one hybrid retrieval and at most one model call, no loop. `AnswerModel` interface; default is an offline extractive fake (labelled in the UI), BYOK is Anthropic Messages or an OpenAI-compatible endpoint over plain net/http, tested only against httptest servers. Provider keys are AES-256-GCM sealed under `CONDUIT_SECRETS_KEY` with the tenant id as AAD, never returned (last 4 only), set and cleared with `PUT`/`DELETE /v1/settings/model-key`. The service refuses before any model call when no chunk has vector score >= 0.30 or covers half the question's terms. Measured: 3/3 unanswerable refused, but 9/22 answerable questions also refused (see Measured numbers). **Gap:** the refusal gate is tuned to hashing-v1; any workspace member can set the key (no admin role yet); no real provider call has been made from this repo |
 | C5 | Retrieval debugger | R | _2026-12-21, Phase 2._ `POST /v1/search/debug` returns vector, keyword, fused and reranked lists with ranks and scores, all through the tenant + ACL function. The Retrieval page shows the four columns, and selecting a chunk highlights it everywhere with its rank in each list. Reranker off by default (`RERANKER=overlap` for an offline one). Covered by Go isolation tests and the eval canary suite |
-| C6 | Tool registry | — | Not started |
-| C7 | MCP server | S | **Spike passed** (2026-12-12): official Go SDK v1.9.1 over Streamable HTTP, a real client connecting, `tools/list` filtered per agent via a per-request server, `_meta` propagation and JSON Schema arg rejection all verified. ADR-002's fallback is not needed. The endpoint itself is Phase 4 |
-| C8 | Grants | — | Not started |
+| C6 | Tool registry | R | `tools` table (name, description, JSON Schema, risk, enabled), read once at startup; every schema compiled once with santhosh-tekuri/jsonschema v6 and every call validated against it (stage 4, `additionalProperties: false`, so args can't carry a tenant). Three tools: `search_documents`, `get_passage`, `lookup_user` (SQL template under the read-only `conduit_directory_reader` role via `SET LOCAL ROLE`). A registry row without code is never offered. _2026-12-21, Phase 3_ |
+| C7 | MCP server | R | `/mcp`, Streamable HTTP, official Go SDK v1.9.1, stateless, a server per request holding only the agent's granted tools. Every `tools/call` (granted or not) goes through the 8-stage pipeline (`internal/pipeline`, one file per stage); refusals come back as MCP tool errors carrying `DENIED` / `INVALID_ARGS` / `RATE_LIMITED`, with the audit id in `_meta`. `_meta.trace_id` (or a W3C `traceparent`) lands on the audit row. Risk gate allows everything until Phase 4. Tested with the Go SDK client and the Python `mcp` client against the real binary. _2026-12-21, Phase 3_ |
+| C8 | Grants | R | `grants` (agent, tool, tenant; unique). `tools/list` is the grant table; an ungranted or unknown tool is `DENIED` at stage 3 and audited. Admin API `GET/POST/DELETE /v1/grants`, tenant from the human token only (cross-tenant grant/revoke is a 404, tested). Grants page: agent x tool matrix with risk shown. _2026-12-21, Phase 3_ |
 | C9 | Approvals | — | Not started |
-| C10 | Audit log | — | Not started |
-| C11 | Evals | N | _2026-12-21, Phase 2 (retrieval part)._ 30 questions over 12 acme documents: 22 answerable (9 paraphrased), 5 ACL, 3 unanswerable, black-box over HTTP against the real gateway binary. Vector vs keyword vs hybrid recall@5 and MRR, ACL leak checks across every mode, the debugger and answer citations, unanswerable refusals; table in `evals/retrieval/results.md`. Canary suite extended to every mode, the debugger and answers (`tests/test_retrieval_isolation.py`). Injection suites are Phase 4 |
+| C10 | Audit log | R | `audit_events`: one row per call and decision (also denials and errors), deciding stage, reason, redacted and size-capped args, trace_id, per-stage latency (µs) and total. Append-only: a trigger refuses UPDATE, DELETE and TRUNCATE for every role (tested). "No audit row, no result": if the insert fails the call returns an error. `GET /v1/audit` filters by agent, tool, decision, trace_id and time, keyset-paginated. Audit page with per-stage timings. 401s at the edge are not audited (no tenant to file them under). _2026-12-21, Phase 3_ |
+| C11 | Evals | N | _2026-12-21, Phase 2 (retrieval part)._ 30 questions over 12 acme documents: 22 answerable (9 paraphrased), 5 ACL, 3 unanswerable, black-box over HTTP against the real gateway binary. Vector vs keyword vs hybrid recall@5 and MRR, ACL leak checks across every mode, the debugger and answer citations, unanswerable refusals; table in `evals/retrieval/results.md`. Canary suite extended to every mode, the debugger and answers (`tests/test_retrieval_isolation.py`). Governance suite over MCP (`tests/test_governance.py`, Python `mcp` client): grants, refusal codes with audit rows, append-only audit, cross-tenant tools, token separation, revocation (Phase 3). Injection suites are Phase 4 |
 
 ## Platform
 
 | Area | Level | Where it stands |
 | --- | --- | --- |
-| Human auth (Google, GitHub, email + password, demo) | R | Better Auth, enumeration-safe, rate-limited, verified-email linking (ADR-001). Synced from `../kit` with `--web-only` |
-| Machine auth (agents) | — | Not started. Client-credentials issuance is Phase 4 |
+| Human auth (Google, GitHub, email + password, demo) | R | Better Auth, enumeration-safe, rate-limited, verified-email linking (ADR-001). Copied into this repo; `../kit` is no longer synced |
+| Machine auth (agents) | R | `POST /oauth/token` (client credentials; form, JSON or Basic) issues 10-minute Ed25519 JWTs (`aud=conduit`, `sub=agent:<id>`, `tenant`), key from `CONDUIT_AGENT_SIGNING_KEY` (ephemeral only with `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1`, logged), JWKS at `/.well-known/jwks.json`. argon2id secret hashes, shown once. Revocation checked on every MCP request. Never mixed (ADR-004): human tokens get 401 on `/mcp`, agent tokens 401 on every `/v1` route; expired, tampered, `alg=none`, HS256-with-public-key, wrong-aud and other-tenant agent tokens refused. Tested in Go and black-box. _2026-12-21, Phase 3_ |
 | Gateway `/me` and token verification | R | Go, JWKS-cached, asymmetric algorithms only. 12 tests including key confusion (HS256 signed with the public key), `alg=none`, swapped payloads, and an agent-audience token refused on a human endpoint |
-| Admin UI | S | shadcn kit and sidebar shell copied from Tracebase and restyled light. Overview and Documents show real data from the gateway; Retrieval, Ask, Agents, Grants, Approvals, Audit and Settings are routed with honest "Not built yet" states |
+| Admin UI | N | shadcn kit and sidebar shell copied from Tracebase, restyled light. Overview, Documents (upload + job status), Retrieval (four-channel debugger), Ask (cited answers), Settings (BYOK key), Agents, Grants and Audit work against the gateway. Approvals is an honest "Not built yet" (Phase 4). Checked in a browser locally, no accessibility audit yet. _2026-12-21, Phases 2-3_ |
 | Retrieval | R | _2026-12-21, Phase 2._ Hybrid by default: pgvector cosine + Postgres FTS (`websearch_to_tsquery` with the settings text-search config, OR-ed terms) fused with RRF k=60 (ADR-005), plus vector-only and keyword-only modes. Every chunk read goes through one function, `scopedQuery`, which applies tenant, group ACL and document status; the documents list applies the same ACL. Go tests against real Postgres check that a globex chunk and an hr-restricted chunk never reach the wrong caller in any mode or debugger column. Groups come from an optional `groups` token claim |
 | Schema | R | `db/migrations`, applied with goose as a library (`go run ./cmd/migrate up`). Single owner for both languages |
 | Cross-language contract | R | Embedding model, dimension and text-search config in the `settings` row; the gateway refuses to start on a mismatch, including between the migration and the `chunks.embedding` column width. The two embedder implementations are pinned by a golden fixture both test suites read |
 | Ingest queue | R | `FOR UPDATE SKIP LOCKED` with a 60-second lease, renewed by a heartbeat thread while a job runs, and a fresh lease token per claim that every write checks in its own transaction (fencing), so a worker that lost its lease gets `LeaseLost` instead of committing. A job whose workers keep dying is given up after 3 attempts. Tested against real Postgres: crashes right after the claim, mid-chunking and after the chunk writes but before mark-done each resume with exactly one set of chunks; a real `kill -9` of a worker subprocess holding an uncommitted write, then a second worker process after the lease runs out, produces exactly one set (`ingest/tests/test_durability.py`) |
-| CI | N | GitHub Actions: gateway, ingest, evals, web (lint, `next typegen` + `tsc`, tests, build) and an images job that builds all three images and runs the packaged migrate binary and worker. Gateway, ingest and evals observed green on GitHub; the web pnpm setup fix and the images job are new on `phase-1` |
+| CI | N | GitHub Actions: gateway (with Redis, migrations before tests), ingest, evals (isolation, governance, retrieval eval, MCP latency), web (lint, `next typegen` + `tsc`, tests, build) and an images job that builds all three images and runs the packaged migrate binary and worker. Green on `main` through Phase 1 |
 | Deploy | S | Dockerfiles for gateway (distroless, `gateway` + `migrate`, migrations bundled), ingest (uv, `--drain`) and web (Next standalone, :3001); all three build locally, and the packaged `migrate` and worker were run against the dev database. `docker compose --profile full` defines the whole stack but has not been brought up end to end yet. `deploy/gcp/*.sh` and `docs/DEPLOYMENT.md` are adapted from Tracebase but **never run**: production hosting is deferred |
 
 ## Measured numbers
@@ -63,13 +63,20 @@ _2026-12-21, Phase 2._ `cd evals && uv run python retrieval/run.py` against the 
 
 With a lexical embedder, hybrid equals keyword on recall and trails it on MRR (ADR-005 records why hybrid stays the default). `web/lib/metrics.ts` carries the recall and MRR rows from this run.
 
+| Metric | Value | Method |
+| --- | --- | --- |
+| MCP `search_documents`, end to end (client) | p50 2.47 ms, p95 2.80 ms | `evals/governance/latency.py`: 100 sequential calls through `/mcp` with the Python `mcp` client after 10 warm-up, one agent, local Mac, single gateway process, Postgres + Redis in Docker, `hashing-v1`, acme corpus, hybrid search. 2026-12-21, after merging Phases 2 and 3 |
+| Pipeline overhead excl. execute | p50 0.69 ms, p95 0.80 ms | Same run, from the audit rows' per-stage timings: stages 1-6 (token verify + revocation lookup, tenant, grant, validate, Redis GCRA, risk). Excludes the audit insert, which can't time itself. Execute alone (hybrid search): p50 0.64 ms, p95 0.78 ms |
+
 ## Known gaps, worst first
 
-1. **No audit log, grants or approvals.** The pipeline stages that make Conduit
-   a *governed* gateway (3 to 8) do not exist; only 1 and 2 (authenticate,
-   tenant scope) are implemented, as the admin API's auth path.
+1. **No approvals or risk gate.** Stage 6 allows every call and `reset_password`
+   is not registered. Holding high-risk calls is Phase 4, together with the
+   injection suites.
 2. **`hashing-v1` is lexical, not semantic** (ADR-003). Recall numbers are a
-   floor and must be labelled as such until a real embedding model is wired in.
-3. **Documents are seeded, not uploaded.** The gateway owns the enqueue path in
-   the design; today a Python CLI writes both rows.
-4. **Production hosting is deferred.** The deploy scripts exist but have never run.
+   floor, and the answer evidence gate refuses 9/22 answerable questions.
+3. **Uploads use local disk.** `UPLOAD_DIR` is shared by the gateway and the
+   worker; the compose `full` profile has no shared volume and GCS is not built.
+4. **Web tokens carry no `groups` claim**, so signed-in users only see
+   unrestricted documents.
+5. **Production hosting is deferred.** The deploy scripts exist but have never run.
