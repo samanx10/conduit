@@ -25,8 +25,8 @@ export function apiPut<T>(path: string, body?: unknown): Promise<ApiResult<T>> {
   return request<T>("PUT", path, body);
 }
 
-export function apiDelete(path: string): Promise<ApiResult<null>> {
-  return request<null>("DELETE", path);
+export function apiDelete<T = null>(path: string): Promise<ApiResult<T>> {
+  return request<T>("DELETE", path);
 }
 
 /** Forwards a multipart form (file upload) as-is; fetch sets the boundary. */
