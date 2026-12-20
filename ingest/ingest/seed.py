@@ -13,6 +13,7 @@ owns the enqueue path (upload endpoint); this is a fixture loader, not that path
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
 
@@ -31,10 +32,20 @@ def title_for(path: Path) -> str:
     return path.stem.replace("-", " ").replace("_", " ").capitalize()
 
 
+def acl_map(directory: Path) -> dict[str, list[str]]:
+    """Per-file group allow-lists from <tenant>/acl.json. Unlisted means everyone."""
+    path = directory / "acl.json"
+    if not path.is_file():
+        return {}
+    acl = json.loads(path.read_text(encoding="utf-8")).get("acl", {})
+    return {name: [str(g) for g in groups] for name, groups in acl.items()}
+
+
 def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
     directory = CORPUS_ROOT / tenant
     if not directory.is_dir():
         raise SystemExit(f"no corpus directory for tenant {tenant!r}: {directory}")
+    acls = acl_map(directory)
 
     with conn.cursor() as cur:
         cur.execute(
@@ -52,13 +63,14 @@ def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
             # is simply queued for ingestion again.
             cur.execute(
                 """
-                INSERT INTO documents (tenant_id, title, source_uri, mime, status)
-                VALUES (%s, %s, %s, %s, 'pending')
+                INSERT INTO documents (tenant_id, title, source_uri, mime, acl, status)
+                VALUES (%s, %s, %s, %s, %s, 'pending')
                 ON CONFLICT (tenant_id, source_uri)
-                DO UPDATE SET status = 'pending', error = NULL, updated_at = now()
+                DO UPDATE SET status = 'pending', error = NULL, acl = EXCLUDED.acl,
+                              updated_at = now()
                 RETURNING id
                 """,
-                (tenant, title_for(path), source_uri, mime_for(path)),
+                (tenant, title_for(path), source_uri, mime_for(path), acls.get(path.name, [])),
             )
             row = cur.fetchone()
             assert row is not None

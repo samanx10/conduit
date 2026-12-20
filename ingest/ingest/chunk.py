@@ -1,19 +1,37 @@
 """Split pages into the units that get embedded and cited.
 
-This is deliberately the naive version: fixed-size windows with overlap, which
-splits tables and policy clauses mid-sentence. Structure-aware chunking (split
-on headings and paragraphs first, then size) lands with the retrieval work, and
-the eval set is what will show the difference instead of an opinion.
+Structure first, size second. A page is parsed into blocks (markdown headings,
+paragraphs, lists, fenced code) and blocks are packed into chunks that never
+cross a heading, so a policy clause stays with its heading and a chunk is
+about one thing. Every chunk carries its section path ("Billing policy >
+Refunds"), which the gateway returns as `section` on each hit and citation.
+
+Size still matters: a section longer than the target is split at block
+boundaries, and a single block longer than the target (a huge paragraph, a
+PDF page with no structure) falls back to overlapping windows that prefer a
+sentence or line break. Continuation chunks repeat the section heading so
+they stay findable by it. A section too small to stand alone (a title and a
+one-line preamble) is carried into the next section's first chunk instead of
+becoming a near-empty chunk the quality report would flag.
+
+Chunk text is what gets embedded; the embedder itself is untouched, so the
+hashing-v1 golden contract holds.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from ingest.extract import Page
 
 TARGET_CHARS = 900
 OVERLAP_CHARS = 150
+# Below this a section is merged forward (matches quality.SHORT_CHUNK_CHARS).
+MIN_CHUNK_CHARS = 120
+
+_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE = re.compile(r"^(```|~~~)")
 
 
 @dataclass(frozen=True)
@@ -24,6 +42,13 @@ class Chunk:
     section: str | None
 
 
+@dataclass
+class _Section:
+    heading: str | None  # the heading line as written, e.g. "## Refunds"
+    path: str | None
+    blocks: list[str]
+
+
 def chunk_pages(
     pages: list[Page], target: int = TARGET_CHARS, overlap: int = OVERLAP_CHARS
 ) -> list[Chunk]:
@@ -31,11 +56,44 @@ def chunk_pages(
         raise ValueError("overlap must be smaller than the target size")
 
     chunks: list[Chunk] = []
+    # The heading stack survives page breaks: a PDF section can span pages.
+    stack: list[tuple[int, str]] = []
     for page in pages:
-        for body in _windows(_normalise(page.text), target, overlap):
-            chunks.append(
-                Chunk(ord=len(chunks), text=body, page=page.number, section=_heading(body))
-            )
+        sections = _sections(_normalise(page.text), stack)
+        carry = ""
+        for section in sections:
+            bodies = _pack(section, target, overlap)
+            if not bodies:
+                continue
+            if carry:
+                bodies[0] = carry + "\n\n" + bodies[0]
+                carry = ""
+            if len(bodies) == 1 and len(bodies[0]) < MIN_CHUNK_CHARS:
+                carry = bodies[0]
+                continue
+            for body in bodies:
+                chunks.append(
+                    Chunk(ord=len(chunks), text=body, page=page.number, section=section.path)
+                )
+        if carry:
+            last = chunks[-1] if chunks else None
+            if last is not None and last.page == page.number:
+                # A short tail joins the previous chunk on the same page.
+                chunks[-1] = Chunk(
+                    ord=last.ord,
+                    text=last.text + "\n\n" + carry,
+                    page=last.page,
+                    section=last.section,
+                )
+            else:
+                chunks.append(
+                    Chunk(
+                        ord=len(chunks),
+                        text=carry,
+                        page=page.number,
+                        section=sections[-1].path if sections else None,
+                    )
+                )
     return chunks
 
 
@@ -49,6 +107,85 @@ def _normalise(text: str) -> str:
             continue
         out.append(line)
     return "\n".join(out).strip()
+
+
+def _sections(text: str, stack: list[tuple[int, str]]) -> list[_Section]:
+    """Group the page's blocks under the headings they follow.
+
+    `stack` is the (level, title) path of open headings and is updated in place.
+    """
+    current = _Section(heading=None, path=_path(stack), blocks=[])
+    sections = [current]
+    block: list[str] = []
+    in_fence = False
+
+    def end_block() -> None:
+        if block:
+            current.blocks.append("\n".join(block))
+            block.clear()
+
+    for line in text.splitlines():
+        if _FENCE.match(line.strip()):
+            in_fence = not in_fence
+            block.append(line)
+            continue
+        if in_fence:
+            block.append(line)
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            end_block()
+            level, title = len(heading.group(1)), heading.group(2).strip()
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, title))
+            current = _Section(heading=line.strip(), path=_path(stack), blocks=[])
+            sections.append(current)
+            continue
+        if line == "":
+            end_block()
+            continue
+        block.append(line)
+    end_block()
+    return [s for s in sections if s.blocks or s.heading]
+
+
+def _path(stack: list[tuple[int, str]]) -> str | None:
+    return " > ".join(title for _, title in stack) or None
+
+
+def _pack(section: _Section, target: int, overlap: int) -> list[str]:
+    """Pack a section's blocks into bodies of at most ~target characters."""
+    head = section.heading
+    bodies: list[str] = []
+    current: list[str] = [head] if head else []
+
+    def size(parts: list[str]) -> int:
+        return sum(len(p) for p in parts) + 2 * max(len(parts) - 1, 0)
+
+    def flush() -> None:
+        nonlocal current
+        if current and current != [head]:
+            bodies.append("\n\n".join(current))
+        current = [head] if head else []
+
+    for block in section.blocks:
+        if size([*current, block]) <= target:
+            current.append(block)
+            continue
+        flush()
+        if size([*current, block]) <= target:
+            current.append(block)
+            continue
+        # One block alone is too big: window it, each window under the heading.
+        room = target - (len(head) + 2 if head else 0)
+        for window in _windows(block, max(room, overlap + 1), overlap):
+            bodies.append(f"{head}\n\n{window}" if head else window)
+    flush()
+    if not bodies and head:
+        # A heading with nothing under it: keep it so it can merge forward.
+        bodies.append(head)
+    return bodies
 
 
 def _windows(text: str, target: int, overlap: int) -> list[str]:
@@ -75,11 +212,3 @@ def _windows(text: str, target: int, overlap: int) -> list[str]:
             break
         start = max(end - overlap, start + 1)
     return windows
-
-
-def _heading(body: str) -> str | None:
-    """A markdown heading at the top of a chunk is a usable section label."""
-    first = body.lstrip().splitlines()[0] if body.strip() else ""
-    if first.startswith("#"):
-        return first.lstrip("#").strip() or None
-    return None

@@ -1,0 +1,7 @@
+{
+  "note": "Group allow-lists for documents in this directory. A file not listed is visible to everyone in the tenant. ingest.seed writes these to documents.acl; the worker copies them onto every chunk.",
+  "acl": {
+    "hr-compensation-bands.md": ["hr"],
+    "security-incident-response.md": ["security"]
+  }
+}
