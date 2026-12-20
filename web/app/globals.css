@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "tw-animate-css";
 
 /*
  * Conduit design tokens. See ../DESIGN.md.
@@ -81,6 +82,87 @@
   --font-display: var(--font-newsreader), "Iowan Old Style", Georgia, serif;
   --font-sans: var(--font-host-grotesk), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", monospace;
+}
+
+/* ---------- App tokens (signed-in /app, copied shadcn kit) ----------
+ * The kit in components/ui came from Tracebase. Siblings, not twins: same
+ * type family, radii and spacing, Conduit's light glass palette. `muted` and
+ * `accent` keep their Conduit meaning (grey text, amber), so the copied
+ * components use `raised` where shadcn would use bg-muted / bg-accent.
+ * pass / fail are the kit's names for Conduit's allow / deny colours and
+ * mean nothing else. warn is the held state, so it is the accent.
+ */
+@theme {
+  --color-black: #000000;
+  --color-raised: #f4f6f8; /* hover and selected fills (= sunken) */
+  --color-active: #eceff3; /* pressed, current nav item */
+  --color-line-hover: #b4bcc7;
+  --color-dim: #6b7380; /* 4.6:1 on bg */
+  --color-faint: #9aa2ad; /* borders of empty dots only, never text */
+  --color-pass: var(--color-ok);
+  --color-pass-soft: var(--color-ok-soft);
+  --color-fail: var(--color-danger);
+  --color-fail-soft: var(--color-danger-soft);
+  --color-warn: var(--color-accent);
+
+  /* shadcn names, mapped onto the tokens above. */
+  --color-background: var(--color-bg);
+  --color-foreground: var(--color-fg);
+  --color-card: var(--color-surface);
+  --color-card-foreground: var(--color-fg);
+  --color-popover: var(--color-surface);
+  --color-popover-foreground: var(--color-fg);
+  --color-primary: var(--color-fg);
+  --color-primary-foreground: var(--color-surface);
+  --color-secondary: var(--color-raised);
+  --color-secondary-foreground: var(--color-fg);
+  --color-muted-foreground: var(--color-muted);
+  --color-destructive: var(--color-danger);
+  --color-border: var(--color-line);
+  --color-input: var(--color-line-strong);
+  --color-ring: var(--color-accent);
+  --color-sidebar: var(--color-bg);
+  --color-sidebar-foreground: var(--color-muted);
+  --color-sidebar-primary: var(--color-accent);
+  --color-sidebar-primary-foreground: var(--color-on-accent);
+  --color-sidebar-accent: var(--color-active);
+  --color-sidebar-accent-foreground: var(--color-fg);
+  --color-sidebar-border: var(--color-line);
+  --color-sidebar-ring: var(--color-accent);
+
+  --radius-xs: 4px;
+  --text-13: 0.8125rem;
+  --text-13--line-height: 1.25rem;
+  --shadow-sm: 0 1px 2px rgb(15 18 22 / 0.05);
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/*
+ * The signed-in app. One class on the AppShell root (and on every portalled
+ * popover, dialog and toast) tightens radii and the largest heading for dense
+ * product UI. The landing, auth and legal pages are untouched.
+ */
+.app {
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  /* The kit's 28px xl is landing-sized; in the app the largest text is 24px. */
+  --text-xl: 1.5rem;
+  --text-xl--line-height: 2rem;
+
+  background-color: var(--color-bg);
+  color: var(--color-fg);
+}
+
+.app svg.lucide {
+  stroke-width: 1.5;
+}
+
+/* Numbers line up in tables and stats. */
+.app td,
+.app .tabular-nums,
+.app .font-mono {
+  font-variant-numeric: tabular-nums;
 }
 
 @layer base {

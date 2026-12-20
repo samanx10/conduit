@@ -14,7 +14,12 @@ import { db } from "@/lib/db";
 import { actionEmail, sendEmail } from "@/lib/email";
 import { product } from "@/lib/product";
 
-const baseURL = requiredEnv("BETTER_AUTH_URL");
+// On Vercel, preview deployments get their own URL and usually no BETTER_AUTH_URL;
+// VERCEL_URL is set by the platform for every build and runtime, so fall back to it.
+// OAuth callbacks still need the real domain, so production must set BETTER_AUTH_URL.
+const baseURL =
+  process.env.BETTER_AUTH_URL ??
+  (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : requiredEnv("BETTER_AUTH_URL"));
 
 /**
  * Social providers are enabled only when their credentials exist, so local dev
