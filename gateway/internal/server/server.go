@@ -25,6 +25,7 @@ type Server struct {
 	log         *slog.Logger
 	corsOrigins map[string]bool
 	rt          RetrievalDeps // routes_retrieval.go
+	gov         *Governance   // set by SetGovernance (routes_governance.go)
 }
 
 func New(st *store.Store, verifier *auth.HumanVerifier, repo *retrieval.Repository, log *slog.Logger, origins []string) *Server {

@@ -1,0 +1,153 @@
+// Package pipeline is the eight-stage path every MCP tool call takes:
+//
+//	1 authenticate  2 tenant scope  3 grant  4 validate args
+//	5 rate limit    6 risk gate     7 execute  8 audit
+//
+// One file per stage. Stages 1 to 7 run in order and each returns a Decision;
+// the first one that decides ends the call. Stage 8 always runs, for allowed
+// calls, denials and errors alike, and records how long every stage took.
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"time"
+
+	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/tools"
+)
+
+// Code is a call's outcome. These strings are a cross-language contract: the
+// audit table's CHECK constraint, the web app's lib/decisions.ts and the
+// Python eval suites all use them verbatim.
+type Code string
+
+const (
+	Allowed         Code = "ALLOWED"
+	Denied          Code = "DENIED"
+	InvalidArgs     Code = "INVALID_ARGS"
+	RateLimited     Code = "RATE_LIMITED"
+	PendingApproval Code = "PENDING_APPROVAL"
+	Approved        Code = "APPROVED"
+	Rejected        Code = "REJECTED"
+	// Error is the gateway's own failure (a dependency was down). It fails
+	// closed: the call does not run.
+	Error Code = "ERROR"
+)
+
+// Decision is what a stage returns. The zero value means "carry on".
+type Decision struct {
+	Code   Code
+	Reason string
+	// Err is an internal error (logged, stored on the audit row, never sent
+	// to the caller verbatim) or a tool-level error such as "not found".
+	Err error
+}
+
+func (d Decision) Decided() bool { return d.Code != "" }
+
+// Agent is a verified machine caller.
+type Agent struct {
+	ID     string
+	Tenant string
+}
+
+// Call is one tools/call as it moves through the stages.
+type Call struct {
+	// Set at the HTTP edge (stage 1, see authenticate.go).
+	Agent  *Agent
+	AuthUS int64
+
+	Tool    string
+	Args    json.RawMessage
+	TraceID string
+
+	// Filled in by the stages.
+	Scope  retrieval.Scope
+	Entry  *tools.Entry
+	Result any
+}
+
+type Stage interface {
+	Name() string
+	Run(ctx context.Context, call *Call) Decision
+}
+
+type Outcome struct {
+	Decision
+	Stage   string
+	Result  any
+	AuditID int64
+	StageUS map[string]int64
+	TotalUS int64
+}
+
+type Pipeline struct {
+	stages []Stage
+	audit  Auditor
+	log    *slog.Logger
+}
+
+// New wires the stages in their fixed order.
+func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, auditor Auditor, log *slog.Logger) *Pipeline {
+	return &Pipeline{
+		stages: []Stage{
+			Authenticate{},
+			TenantScope{},
+			Grant{Registry: registry, Grants: grants},
+			Validate{},
+			limiter,
+			RiskGate{},
+			Execute{},
+		},
+		audit: auditor,
+		log:   log,
+	}
+}
+
+// NewWithStages is for tests that need to swap a stage.
+func NewWithStages(stages []Stage, auditor Auditor, log *slog.Logger) *Pipeline {
+	return &Pipeline{stages: stages, audit: auditor, log: log}
+}
+
+func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
+	start := time.Now()
+	out := Outcome{StageUS: map[string]int64{}}
+	for _, stage := range p.stages {
+		t := time.Now()
+		d := stage.Run(ctx, call)
+		us := time.Since(t).Microseconds()
+		if _, ok := stage.(Authenticate); ok {
+			// The token was verified at the edge; its time belongs to stage 1.
+			us += call.AuthUS
+		}
+		out.StageUS[stage.Name()] = us
+		if d.Decided() {
+			out.Decision = d
+			out.Stage = stage.Name()
+			break
+		}
+	}
+	if !out.Decided() {
+		out.Decision = Decision{Code: Allowed}
+		out.Stage = "execute"
+	}
+	if out.Code == Allowed && out.Err == nil {
+		out.Result = call.Result
+	}
+	out.TotalUS = time.Since(start).Microseconds() + call.AuthUS
+
+	// Stage 8.
+	t := time.Now()
+	id, err := p.record(ctx, call, out)
+	if err != nil {
+		p.log.Error("audit write failed; withholding the result", "error", err, "tool", call.Tool)
+		// No audit row, no result: a governed call that left no trace did not happen.
+		out.Decision = Decision{Code: Error, Reason: "audit unavailable", Err: err}
+		out.Result = nil
+	}
+	out.AuditID = id
+	out.StageUS["audit"] = time.Since(t).Microseconds()
+	return out
+}

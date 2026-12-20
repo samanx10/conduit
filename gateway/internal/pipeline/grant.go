@@ -1,0 +1,37 @@
+package pipeline
+
+import (
+	"context"
+
+	"github.com/samanx10/conduit/gateway/internal/tools"
+)
+
+// Stage 3: grant. The tool must exist, be enabled and implemented, and be
+// granted to this agent in this tenant. Unknown and ungranted look the same
+// to the caller (DENIED), so probing for tool names learns nothing.
+type GrantChecker interface {
+	HasGrant(ctx context.Context, tenant, agentID, tool string) (bool, error)
+}
+
+type Grant struct {
+	Registry *tools.Registry
+	Grants   GrantChecker
+}
+
+func (Grant) Name() string { return "grant" }
+
+func (g Grant) Run(ctx context.Context, call *Call) Decision {
+	entry, ok := g.Registry.Get(call.Tool)
+	if !ok {
+		return Decision{Code: Denied, Reason: "tool not granted"}
+	}
+	granted, err := g.Grants.HasGrant(ctx, call.Scope.Tenant, call.Agent.ID, call.Tool)
+	if err != nil {
+		return Decision{Code: Error, Reason: "grant check failed", Err: err}
+	}
+	if !granted {
+		return Decision{Code: Denied, Reason: "tool not granted"}
+	}
+	call.Entry = entry
+	return Decision{}
+}

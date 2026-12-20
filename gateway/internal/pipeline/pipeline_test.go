@@ -1,0 +1,354 @@
+package pipeline_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/samanx10/conduit/gateway/internal/audit"
+	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/pipeline"
+	"github.com/samanx10/conduit/gateway/internal/ratelimit"
+	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/tools"
+)
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+const echoSchema = `{"type":"object","properties":{"q":{"type":"string","minLength":1},"n":{"type":"integer","maximum":20}},"required":["q"],"additionalProperties":false}`
+
+func registry(t *testing.T, run tools.Func) *tools.Registry {
+	t.Helper()
+	rows := []store.Tool{
+		{Name: "echo", Description: "echo", InputSchema: json.RawMessage(echoSchema), Risk: "low", Enabled: true},
+		{Name: "off", Description: "disabled", InputSchema: json.RawMessage(`{"type":"object"}`), Risk: "low", Enabled: false},
+		{Name: "unimplemented", Description: "no code", InputSchema: json.RawMessage(`{"type":"object"}`), Risk: "high", Enabled: true},
+	}
+	if run == nil {
+		run = func(_ context.Context, s retrieval.Scope, args json.RawMessage) (any, error) {
+			return map[string]any{"tenant": s.Tenant}, nil
+		}
+	}
+	funcs := map[string]tools.Func{"echo": run, "off": run}
+	reg, err := tools.NewRegistry(rows, funcs, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+type fakeGrants map[string]bool
+
+func (f fakeGrants) HasGrant(_ context.Context, tenant, agent, tool string) (bool, error) {
+	if v, ok := f["err"]; ok && v {
+		return false, errors.New("db down")
+	}
+	return f[tenant+"/"+agent+"/"+tool], nil
+}
+
+func call(tool, args string) *pipeline.Call {
+	return &pipeline.Call{Agent: &pipeline.Agent{ID: "a1", Tenant: "acme"}, Tool: tool, Args: json.RawMessage(args)}
+}
+
+func TestTenantScopeStage(t *testing.T) {
+	cases := []struct {
+		name  string
+		agent *pipeline.Agent
+		want  pipeline.Code
+	}{
+		{"agent with tenant", &pipeline.Agent{ID: "a", Tenant: "acme"}, ""},
+		{"agent without tenant", &pipeline.Agent{ID: "a"}, pipeline.Denied},
+		{"no agent", nil, pipeline.Denied},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &pipeline.Call{Agent: tc.agent}
+			if got := (pipeline.TenantScope{}).Run(context.Background(), c).Code; got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+			if tc.want == "" && c.Scope.Tenant != tc.agent.Tenant {
+				t.Fatalf("scope tenant %q", c.Scope.Tenant)
+			}
+		})
+	}
+}
+
+func TestGrantStage(t *testing.T) {
+	reg := registry(t, nil)
+	cases := []struct {
+		name   string
+		tool   string
+		grants fakeGrants
+		want   pipeline.Code
+	}{
+		{"granted", "echo", fakeGrants{"acme/a1/echo": true}, ""},
+		{"not granted", "echo", fakeGrants{}, pipeline.Denied},
+		{"granted in another tenant only", "echo", fakeGrants{"globex/a1/echo": true}, pipeline.Denied},
+		{"unknown tool", "nope", fakeGrants{"acme/a1/nope": true}, pipeline.Denied},
+		{"disabled tool", "off", fakeGrants{"acme/a1/off": true}, pipeline.Denied},
+		{"registry row without code", "unimplemented", fakeGrants{"acme/a1/unimplemented": true}, pipeline.Denied},
+		{"grant store down fails closed", "echo", fakeGrants{"err": true}, pipeline.Error},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := call(tc.tool, `{}`)
+			(pipeline.TenantScope{}).Run(context.Background(), c)
+			got := pipeline.Grant{Registry: reg, Grants: tc.grants}.Run(context.Background(), c)
+			if got.Code != tc.want {
+				t.Fatalf("got %q want %q", got.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateStage(t *testing.T) {
+	entry, _ := registry(t, nil).Get("echo")
+	cases := []struct {
+		name, args string
+		want       pipeline.Code
+	}{
+		{"valid", `{"q":"hello","n":3}`, ""},
+		{"missing required", `{}`, pipeline.InvalidArgs},
+		{"empty body means {}", ``, pipeline.InvalidArgs},
+		{"wrong type", `{"q":5}`, pipeline.InvalidArgs},
+		{"over maximum", `{"q":"x","n":21}`, pipeline.InvalidArgs},
+		{"unknown property", `{"q":"x","tenant":"globex"}`, pipeline.InvalidArgs},
+		{"not an object", `["q"]`, pipeline.InvalidArgs},
+		{"not JSON", `{"q":`, pipeline.InvalidArgs},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := call("echo", tc.args)
+			c.Entry = entry
+			got := (pipeline.Validate{}).Run(context.Background(), c)
+			if got.Code != tc.want {
+				t.Fatalf("got %q (%s) want %q", got.Code, got.Reason, tc.want)
+			}
+			if got.Code == pipeline.InvalidArgs && got.Reason == "" {
+				t.Fatal("INVALID_ARGS without a reason")
+			}
+		})
+	}
+}
+
+type brokenLimiter struct{}
+
+func (brokenLimiter) Allow(context.Context, string, ratelimit.Limit) (ratelimit.Result, error) {
+	return ratelimit.Result{}, errors.New("redis down")
+}
+
+func TestRateLimitStage(t *testing.T) {
+	limit := ratelimit.Limit{PerMinute: 60, Burst: 3}
+	t.Run("burst then refused, per agent and tool", func(t *testing.T) {
+		stage := pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: limit}
+		var codes []pipeline.Code
+		for range 5 {
+			c := call("echo", `{}`)
+			(pipeline.TenantScope{}).Run(context.Background(), c)
+			codes = append(codes, stage.Run(context.Background(), c).Code)
+		}
+		want := []pipeline.Code{"", "", "", pipeline.RateLimited, pipeline.RateLimited}
+		for i := range want {
+			if codes[i] != want[i] {
+				t.Fatalf("call %d: got %q want %q (all %v)", i, codes[i], want[i], codes)
+			}
+		}
+		other := call("other_tool", `{}`)
+		(pipeline.TenantScope{}).Run(context.Background(), other)
+		if got := stage.Run(context.Background(), other).Code; got != "" {
+			t.Fatalf("another tool shares the bucket: %q", got)
+		}
+	})
+	t.Run("store down fails closed", func(t *testing.T) {
+		c := call("echo", `{}`)
+		(pipeline.TenantScope{}).Run(context.Background(), c)
+		if got := (pipeline.Limiter{Store: brokenLimiter{}, Limit: limit}).Run(context.Background(), c).Code; got != pipeline.Error {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+func TestRiskGateAllowsUntilPhase4(t *testing.T) {
+	for _, risk := range []string{"low", "high"} {
+		c := call("echo", `{}`)
+		c.Entry = &tools.Entry{Tool: store.Tool{Name: "x", Risk: risk}}
+		if got := (pipeline.RiskGate{}).Run(context.Background(), c); got.Decided() {
+			t.Fatalf("risk %s decided %q", risk, got.Code)
+		}
+	}
+}
+
+func TestExecuteStage(t *testing.T) {
+	cases := []struct {
+		name    string
+		run     tools.Func
+		want    pipeline.Code
+		wantErr bool
+	}{
+		{"ok", func(context.Context, retrieval.Scope, json.RawMessage) (any, error) { return 1, nil }, "", false},
+		{"not found is an allowed call", func(context.Context, retrieval.Scope, json.RawMessage) (any, error) { return nil, tools.ErrNotFound }, pipeline.Allowed, true},
+		{"tool failure", func(context.Context, retrieval.Scope, json.RawMessage) (any, error) { return nil, errors.New("boom") }, pipeline.Error, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := call("echo", `{"q":"x"}`)
+			c.Entry = &tools.Entry{Run: tc.run}
+			got := (pipeline.Execute{}).Run(context.Background(), c)
+			if got.Code != tc.want || (got.Err != nil) != tc.wantErr {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+}
+
+type fakeVerifier struct{ claims auth.AgentClaims }
+
+func (f fakeVerifier) Verify(token string) (auth.AgentClaims, error) {
+	if token != "good" {
+		return auth.AgentClaims{}, auth.ErrInvalidToken
+	}
+	return f.claims, nil
+}
+
+type fakeAgents struct {
+	active bool
+	err    error
+}
+
+func (f fakeAgents) AgentActive(context.Context, string, string) (bool, error) {
+	return f.active, f.err
+}
+
+func TestAuthenticator(t *testing.T) {
+	claims := auth.AgentClaims{AgentID: "a1", Tenant: "acme"}
+	cases := []struct {
+		name   string
+		token  string
+		agents fakeAgents
+		want   error
+	}{
+		{"valid and active", "good", fakeAgents{active: true}, nil},
+		{"bad token", "bad", fakeAgents{active: true}, pipeline.ErrUnauthenticated},
+		{"revoked", "good", fakeAgents{active: false}, pipeline.ErrRevoked},
+		{"store down", "good", fakeAgents{err: errors.New("db")}, errors.New("db")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := pipeline.Authenticator{Tokens: fakeVerifier{claims}, Agents: tc.agents}
+			agent, err := a.Authenticate(context.Background(), tc.token)
+			switch {
+			case tc.want == nil && (err != nil || agent.ID != "a1" || agent.Tenant != "acme"):
+				t.Fatalf("got %+v %v", agent, err)
+			case tc.want != nil && err == nil:
+				t.Fatal("accepted")
+			case tc.want != nil && (tc.want == pipeline.ErrUnauthenticated || tc.want == pipeline.ErrRevoked) && !errors.Is(err, tc.want):
+				t.Fatalf("got %v want %v", err, tc.want)
+			}
+		})
+	}
+	if got := (pipeline.Authenticate{}).Run(context.Background(), &pipeline.Call{}).Code; got != pipeline.Denied {
+		t.Fatalf("stage 1 let an unauthenticated call through: %q", got)
+	}
+}
+
+type memAudit struct {
+	events []audit.Event
+	fail   bool
+}
+
+func (m *memAudit) Write(_ context.Context, e audit.Event) (int64, error) {
+	if m.fail {
+		return 0, errors.New("audit down")
+	}
+	m.events = append(m.events, e)
+	return int64(len(m.events)), nil
+}
+
+// Every outcome writes exactly one audit row, with the deciding stage and a
+// timing for every stage that ran.
+func TestPipelineAlwaysAudits(t *testing.T) {
+	reg := registry(t, nil)
+	grants := fakeGrants{"acme/a1/echo": true}
+	cases := []struct {
+		name, tool, args string
+		limit            ratelimit.Limit
+		want             pipeline.Code
+		stage            string
+	}{
+		{"allowed", "echo", `{"q":"hi"}`, ratelimit.Limit{PerMinute: 600, Burst: 10}, pipeline.Allowed, "execute"},
+		{"denied", "nope", `{}`, ratelimit.Limit{PerMinute: 600, Burst: 10}, pipeline.Denied, "grant"},
+		{"invalid", "echo", `{"q":""}`, ratelimit.Limit{PerMinute: 600, Burst: 10}, pipeline.InvalidArgs, "validate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &memAudit{}
+			p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: tc.limit}, sink, quiet)
+			c := call(tc.tool, tc.args)
+			c.TraceID = "trace-1"
+			c.AuthUS = 250
+			out := p.Run(context.Background(), c)
+			if out.Code != tc.want || out.Stage != tc.stage {
+				t.Fatalf("got %s at %s (%s)", out.Code, out.Stage, out.Reason)
+			}
+			if len(sink.events) != 1 {
+				t.Fatalf("%d audit rows", len(sink.events))
+			}
+			e := sink.events[0]
+			if e.Decision != string(tc.want) || e.TraceID == nil || *e.TraceID != "trace-1" || e.TenantID != "acme" || e.AgentID != "a1" {
+				t.Fatalf("bad audit row %+v", e)
+			}
+			if e.StageUS["authenticate"] < 250 {
+				t.Fatalf("edge auth time missing: %v", e.StageUS)
+			}
+			if out.Code == pipeline.Allowed && out.Result == nil {
+				t.Fatal("allowed without a result")
+			}
+			if out.Code != pipeline.Allowed && out.Result != nil {
+				t.Fatal("refused call returned a result")
+			}
+		})
+	}
+
+	t.Run("no audit, no result", func(t *testing.T) {
+		p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 60, Burst: 5}}, &memAudit{fail: true}, quiet)
+		out := p.Run(context.Background(), call("echo", `{"q":"x"}`))
+		if out.Code != pipeline.Error || out.Result != nil {
+			t.Fatalf("got %s with result %v", out.Code, out.Result)
+		}
+	})
+}
+
+func TestMemoryLimiterRefills(t *testing.T) {
+	m := ratelimit.NewMemory()
+	limit := ratelimit.Limit{PerMinute: 6000, Burst: 1} // one per 10ms
+	ctx := context.Background()
+	if r, _ := m.Allow(ctx, "k", limit); !r.Allowed {
+		t.Fatal("first call refused")
+	}
+	if r, _ := m.Allow(ctx, "k", limit); r.Allowed || r.RetryAfter <= 0 {
+		t.Fatalf("second call allowed: %+v", r)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if r, _ := m.Allow(ctx, "k", limit); !r.Allowed {
+		t.Fatal("not refilled")
+	}
+}
+
+func TestRedactArgs(t *testing.T) {
+	got := string(audit.Redact(json.RawMessage(`{"email":"a@b.c","password":"hunter2","nested":{"api_key":"k"}}`)))
+	for _, leaked := range []string{"hunter2", `"k"`} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("secret stored: %s", got)
+		}
+	}
+	big := `{"q":"` + strings.Repeat("x", 5000) + `"}`
+	if len(audit.Redact(json.RawMessage(big))) > 2048 {
+		t.Fatal("args not capped")
+	}
+}

@@ -1,0 +1,76 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/samanx10/conduit/gateway/internal/audit"
+	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/config"
+	"github.com/samanx10/conduit/gateway/internal/mcp"
+	"github.com/samanx10/conduit/gateway/internal/pipeline"
+	"github.com/samanx10/conduit/gateway/internal/ratelimit"
+	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/server"
+	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/tools"
+)
+
+// governance wires the governed tool path: tool registry (schemas compiled
+// here, once), agent token key, Redis rate limiter, pipeline and /mcp.
+func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *retrieval.Repository, log *slog.Logger) (*server.Governance, func(), error) {
+	rows, err := st.Tools(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("tool registry: %w", err)
+	}
+	registry, err := tools.NewRegistry(rows, tools.Builtins(repo, st.Pool()), log)
+	if err != nil {
+		return nil, nil, fmt.Errorf("tool registry: %w", err)
+	}
+	gov := &server.Governance{Audit: audit.New(st.Pool()), Registry: registry}
+
+	var key *auth.AgentKey
+	switch {
+	case cfg.AgentSigningKey != "":
+		if key, err = auth.LoadAgentKey(cfg.AgentSigningKey); err != nil {
+			return nil, nil, err
+		}
+	case cfg.AgentDevEphemeralKey:
+		if key, err = auth.GenerateAgentKey(); err != nil {
+			return nil, nil, err
+		}
+		log.Warn("DEV: using an ephemeral agent signing key; agent tokens stop working on restart",
+			"flag", "CONDUIT_DEV_EPHEMERAL_AGENT_KEY")
+	default:
+		log.Warn("machine auth disabled: set CONDUIT_AGENT_SIGNING_KEY; /oauth/token and /mcp answer 503")
+		return gov, func() {}, nil
+	}
+
+	opts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("REDIS_URL: %w", err)
+	}
+	rdb := redis.NewClient(opts)
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		// Not fatal at startup: the rate-limit stage fails closed per call.
+		log.Error("redis unreachable; tool calls will fail closed until it is back", "error", err)
+	}
+
+	tokens := auth.NewAgentTokens(key, cfg.AgentIssuer, cfg.AgentAudience, cfg.AgentTokenTTL)
+	limiter := pipeline.Limiter{
+		Store: ratelimit.NewRedis(rdb),
+		Limit: ratelimit.Limit{PerMinute: cfg.RateLimitPerMinute, Burst: cfg.RateLimitBurst},
+	}
+	pipe := pipeline.New(registry, st, limiter, gov.Audit, log)
+	authn := pipeline.Authenticator{Tokens: tokens, Agents: st}
+
+	gov.Tokens, gov.Key = tokens, key
+	gov.MCP = http.Handler(mcp.New(authn, st, registry, pipe, log))
+	log.Info("governed tool path ready", "tools", registry.Names(), "agent_kid", key.KeyID(),
+		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst)
+	return gov, func() { _ = rdb.Close() }, nil
+}

@@ -1,0 +1,27 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+
+	"github.com/samanx10/conduit/gateway/internal/tools"
+)
+
+// Stage 7: execute. The tool gets the scope built in stage 2 and arguments
+// that passed stage 4. A "not found" is an allowed call with an empty answer;
+// anything else is the gateway's error and is not shown to the caller.
+type Execute struct{}
+
+func (Execute) Name() string { return "execute" }
+
+func (Execute) Run(ctx context.Context, call *Call) Decision {
+	result, err := call.Entry.Run(ctx, call.Scope, call.Args)
+	if errors.Is(err, tools.ErrNotFound) {
+		return Decision{Code: Allowed, Reason: "not found", Err: err}
+	}
+	if err != nil {
+		return Decision{Code: Error, Reason: "tool failed", Err: err}
+	}
+	call.Result = result
+	return Decision{}
+}

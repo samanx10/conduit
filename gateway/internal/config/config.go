@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -39,6 +40,16 @@ type Config struct {
 	AnthropicBaseURL string  // ANTHROPIC_BASE_URL
 	AnthropicModel   string  // ANTHROPIC_MODEL, default claude-sonnet-5-5
 	OpenAIModel      string  // OPENAI_MODEL
+
+	// Machine auth and the governed tool path (/oauth/token, /mcp).
+	AgentSigningKey      string // CONDUIT_AGENT_SIGNING_KEY: base64 Ed25519 seed or PEM
+	AgentDevEphemeralKey bool   // CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1: dev only, logged
+	AgentIssuer          string
+	AgentAudience        string
+	AgentTokenTTL        time.Duration
+	RedisURL             string
+	RateLimitPerMinute   int
+	RateLimitBurst       int
 }
 
 func Load() (Config, error) {
@@ -62,6 +73,20 @@ func Load() (Config, error) {
 
 	if err := loadRetrieval(&c); err != nil {
 		return Config{}, err
+	}
+	c.AgentSigningKey = os.Getenv("CONDUIT_AGENT_SIGNING_KEY")
+	c.AgentDevEphemeralKey = env("CONDUIT_DEV_EPHEMERAL_AGENT_KEY", "") == "1"
+	c.AgentIssuer = env("AGENT_ISSUER", "conduit-gateway")
+	c.AgentAudience = env("AGENT_AUDIENCE", "conduit")
+	c.RedisURL = env("REDIS_URL", "redis://127.0.0.1:16379/0")
+	if c.AgentTokenTTL, err = time.ParseDuration(env("AGENT_TOKEN_TTL", "10m")); err != nil {
+		return Config{}, fmt.Errorf("AGENT_TOKEN_TTL: %w", err)
+	}
+	if c.RateLimitPerMinute, err = strconv.Atoi(env("RATE_LIMIT_PER_MINUTE", "120")); err != nil || c.RateLimitPerMinute <= 0 {
+		return Config{}, fmt.Errorf("RATE_LIMIT_PER_MINUTE must be a positive integer")
+	}
+	if c.RateLimitBurst, err = strconv.Atoi(env("RATE_LIMIT_BURST", "20")); err != nil || c.RateLimitBurst <= 0 {
+		return Config{}, fmt.Errorf("RATE_LIMIT_BURST must be a positive integer")
 	}
 	return c, nil
 }

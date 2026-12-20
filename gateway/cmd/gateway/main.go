@@ -61,9 +61,17 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
+	api := server.New(st, verifier, repo, log, cfg.CORSOrigins).WithRetrieval(deps)
+	gov, closeGov, err := governance(ctx, cfg, st, repo, log)
+	if err != nil {
+		return err
+	}
+	defer closeGov()
+	api.SetGovernance(gov)
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           server.New(st, verifier, repo, log, cfg.CORSOrigins).WithRetrieval(deps).Handler(),
+		Handler:           api.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
