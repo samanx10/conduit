@@ -21,7 +21,24 @@ export function apiPost<T>(path: string, body?: unknown): Promise<ApiResult<T>> 
   return request<T>("POST", path, body);
 }
 
-async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<ApiResult<T>> {
+export function apiPut<T>(path: string, body?: unknown): Promise<ApiResult<T>> {
+  return request<T>("PUT", path, body);
+}
+
+export function apiDelete(path: string): Promise<ApiResult<null>> {
+  return request<null>("DELETE", path);
+}
+
+/** Forwards a multipart form (file upload) as-is; fetch sets the boundary. */
+export function apiUpload<T>(path: string, form: FormData): Promise<ApiResult<T>> {
+  return request<T>("POST", path, form);
+}
+
+async function request<T>(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<ApiResult<T>> {
   let token: string;
   try {
     ({ token } = await auth.api.getToken({ headers: await headers() }));
@@ -34,15 +51,17 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown):
       method,
       headers: {
         Authorization: `Bearer ${token}`,
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(body === undefined || body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
       cache: "no-store",
-      signal: AbortSignal.timeout(10_000),
+      // Uploads and BYOK answers can take longer than a list or a search.
+      signal: AbortSignal.timeout(body instanceof FormData || path === "/v1/answer" ? 90_000 : 10_000),
     });
     if (!res.ok) {
       return { ok: false, status: res.status, error: await errorDetail(res) };
     }
+    if (res.status === 204) return { ok: true, data: null as T };
     return { ok: true, data: (await res.json()) as T };
   } catch (err) {
     const reason = err instanceof Error && err.name === "TimeoutError" ? "timed out" : "unreachable";

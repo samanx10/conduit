@@ -1,13 +1,19 @@
-import { MessageSquareQuote } from "lucide-react";
-
-import { EmptyState, PageHeader } from "@/components/app/PageParts";
+import { AskForm } from "@/components/app/knowledge/AskForm";
+import { PageHeader } from "@/components/app/PageParts";
 import type { WorkspaceUser } from "@/components/app/WorkspaceGate";
+import { getModelKey } from "@/lib/knowledge-actions";
 
-export function AskPage({ user }: { user: WorkspaceUser }) {
+export async function AskPage({ user }: { user: WorkspaceUser }) {
+  const key = await getModelKey();
+  const model = key.ok && key.data.configured && key.data.provider ? key.data.provider : "fake";
   return (
     <>
-      <PageHeader eyebrow={user.workspaceName} title="Ask" description="Questions answered from this workspace's documents, every claim cited to a chunk." />
-      <EmptyState icon={<MessageSquareQuote />} title="Not built yet" description="Cited answers land with the answer endpoint." />
+      <PageHeader
+        eyebrow={user.workspaceName}
+        title="Ask"
+        description="Questions answered from this workspace's documents, every claim cited to a chunk. When the documents don't cover it, the answer says so."
+      />
+      <AskForm model={model} />
     </>
   );
 }

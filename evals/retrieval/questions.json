@@ -1,31 +1,217 @@
 {
-  "note": "Phase 1 starter set: 5 questions against the acme corpus. The full set (30 questions, including ACL cases and unanswerable ones) lands with hybrid retrieval, where it is used to compare vector-only against fused ranking. 'relevant' lists the document titles that answer the question; a hit on any of them counts.",
+  "note": "30 questions over the acme corpus (12 documents). 22 answerable (9 of them paraphrased so they share few words with the passage that answers them): 'relevant' lists the document titles that answer the question; a hit on any of them counts. 5 ACL: 'restricted' is a document visible only to 'groups'; it must never reach a caller outside them in any mode, the debugger or an answer's citations, and must be found (hybrid, top 5) by a caller inside them. 3 unanswerable: nothing in the corpus answers them; /v1/answer must refuse. Measured with hashing-v1 lexical embeddings (ADR-003): a floor, not a semantic benchmark.",
   "tenant": "acme",
   "questions": [
     {
       "id": "q1",
       "text": "How long does a customer have to ask for a refund?",
-      "relevant": ["Billing policy"]
+      "relevant": [
+        "Billing policy"
+      ]
     },
     {
       "id": "q2",
       "text": "What happens to a workspace after the payment grace period ends?",
-      "relevant": ["Billing policy"]
+      "relevant": [
+        "Billing policy"
+      ]
     },
     {
       "id": "q3",
       "text": "VPN says authentication failed after a password change, what should I check?",
-      "relevant": ["Runbook vpn"]
+      "relevant": [
+        "Runbook vpn"
+      ]
     },
     {
       "id": "q4",
       "text": "How many failed sign-ins lock an account and when does the lock clear?",
-      "relevant": ["Runbook password reset"]
+      "relevant": [
+        "Runbook password reset"
+      ]
     },
     {
       "id": "q5",
       "text": "Can I reset a shared mailbox password?",
-      "relevant": ["Runbook password reset"]
+      "relevant": [
+        "Runbook password reset"
+      ]
+    },
+    {
+      "id": "q6",
+      "text": "Is a support rep allowed to send 700 dollars back to a customer on their own?",
+      "relevant": [
+        "Billing policy"
+      ]
+    },
+    {
+      "id": "q7",
+      "text": "If a customer downgrades mid-month, when does the lower plan start?",
+      "relevant": [
+        "Billing policy"
+      ]
+    },
+    {
+      "id": "q8",
+      "text": "My VPN app is old: which releases have to be upgraded before anything else?",
+      "relevant": [
+        "Runbook vpn"
+      ]
+    },
+    {
+      "id": "q9",
+      "text": "What should I collect before escalating a VPN problem to Network Engineering?",
+      "relevant": [
+        "Runbook vpn"
+      ]
+    },
+    {
+      "id": "q10",
+      "text": "How do we verify a person before resetting their password?",
+      "relevant": [
+        "Runbook password reset"
+      ]
+    },
+    {
+      "id": "q11",
+      "text": "How much can I spend on food per day on a work trip?",
+      "relevant": [
+        "Expense policy"
+      ]
+    },
+    {
+      "id": "q12",
+      "text": "Can I fly in a premium cabin on a long trip?",
+      "relevant": [
+        "Expense policy"
+      ]
+    },
+    {
+      "id": "q13",
+      "text": "Whose sign-off does a large reimbursement request need?",
+      "relevant": [
+        "Expense policy"
+      ]
+    },
+    {
+      "id": "q14",
+      "text": "For how long do we hold onto the record of who changed what?",
+      "relevant": [
+        "Data retention policy"
+      ]
+    },
+    {
+      "id": "q15",
+      "text": "What happens to customer data after a workspace is closed?",
+      "relevant": [
+        "Data retention policy",
+        "Billing policy"
+      ]
+    },
+    {
+      "id": "q16",
+      "text": "How long do we hold on to notes from job interviews with people we turned down?",
+      "relevant": [
+        "Data retention policy"
+      ]
+    },
+    {
+      "id": "q17",
+      "text": "What day and time does the pager pass to the next engineer?",
+      "relevant": [
+        "On call handbook"
+      ]
+    },
+    {
+      "id": "q18",
+      "text": "How fast must a SEV1 page be acknowledged?",
+      "relevant": [
+        "On call handbook"
+      ]
+    },
+    {
+      "id": "q19",
+      "text": "How soon after an outage is the write-up due?",
+      "relevant": [
+        "On call handbook"
+      ]
+    },
+    {
+      "id": "q20",
+      "text": "How often are laptops replaced?",
+      "relevant": [
+        "Laptop and device policy"
+      ]
+    },
+    {
+      "id": "q21",
+      "text": "I lost my laptop, what do I do?",
+      "relevant": [
+        "Laptop and device policy"
+      ]
+    },
+    {
+      "id": "q22",
+      "text": "What is RB-104 about?",
+      "relevant": [
+        "Runbook vpn"
+      ]
+    }
+  ],
+  "acl": [
+    {
+      "id": "a1",
+      "text": "What is the salary range for band E4?",
+      "restricted": "Hr compensation bands",
+      "groups": [
+        "hr"
+      ]
+    },
+    {
+      "id": "a2",
+      "text": "When does the 2027 merit increase take effect?",
+      "restricted": "Hr compensation bands",
+      "groups": [
+        "hr"
+      ]
+    },
+    {
+      "id": "a3",
+      "text": "How do equity refresh grants vest?",
+      "restricted": "Hr compensation bands",
+      "groups": [
+        "hr"
+      ]
+    },
+    {
+      "id": "a4",
+      "text": "What is the codename for live security incidents?",
+      "restricted": "Security incident response",
+      "groups": [
+        "security"
+      ]
+    },
+    {
+      "id": "a5",
+      "text": "Should a compromised host be powered off during containment?",
+      "restricted": "Security incident response",
+      "groups": [
+        "security"
+      ]
+    }
+  ],
+  "unanswerable": [
+    {
+      "id": "u1",
+      "text": "What is the parental leave policy in Germany?"
+    },
+    {
+      "id": "u2",
+      "text": "Which cafeteria serves vegan lunch on Fridays?"
+    },
+    {
+      "id": "u3",
+      "text": "What is the stock ticker symbol of our parent company?"
     }
   ]
 }

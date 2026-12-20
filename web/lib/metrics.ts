@@ -14,19 +14,19 @@ export const metrics: readonly Metric[] = [
   {
     id: "recall-at-5",
     title: "recall@5",
-    method: "Vector baseline vs hybrid retrieval",
+    method: "22 questions, acme corpus, hashing-v1 lexical embeddings (a floor, not a semantic benchmark)",
     rows: [
-      { label: "Vector baseline", value: null },
-      { label: "Hybrid", value: null },
+      { label: "Vector baseline", value: "0.773" },
+      { label: "Hybrid", value: "0.955" },
     ],
   },
   {
     id: "mrr",
     title: "MRR",
-    method: "Vector baseline vs hybrid retrieval",
+    method: "22 questions, acme corpus, hashing-v1 lexical embeddings (a floor, not a semantic benchmark)",
     rows: [
-      { label: "Vector baseline", value: null },
-      { label: "Hybrid", value: null },
+      { label: "Vector baseline", value: "0.686" },
+      { label: "Hybrid", value: "0.777" },
     ],
   },
   {

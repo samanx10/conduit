@@ -69,7 +69,14 @@ class Gateway:
     _jwks_server: HTTPServer
     _clients: list[httpx.Client] = field(default_factory=list)
 
-    def token(self, *, tenant: str | None, sub: str = "user_eval", role: str = "admin") -> str:
+    def token(
+        self,
+        *,
+        tenant: str | None,
+        sub: str = "user_eval",
+        role: str = "admin",
+        groups: list[str] | None = None,
+    ) -> str:
         now = int(time.time())
         claims: dict[str, object] = {
             "sub": sub,
@@ -80,12 +87,18 @@ class Gateway:
             "role": role,
             "tenant": tenant,
         }
+        if groups is not None:
+            # ACL groups inside the tenant; the gateway's ACL filter reads them.
+            claims["groups"] = groups
         return jwt.encode(claims, self._key, algorithm="EdDSA", headers={"kid": KEY_ID})
 
-    def client(self, *, tenant: str | None, role: str = "admin") -> httpx.Client:
+    def client(
+        self, *, tenant: str | None, role: str = "admin", groups: list[str] | None = None
+    ) -> httpx.Client:
+        token = self.token(tenant=tenant, role=role, groups=groups)
         client = httpx.Client(
             base_url=self.base_url,
-            headers={"Authorization": f"Bearer {self.token(tenant=tenant, role=role)}"},
+            headers={"Authorization": f"Bearer {token}"},
             timeout=10.0,
         )
         self._clients.append(client)

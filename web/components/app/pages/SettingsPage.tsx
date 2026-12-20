@@ -1,9 +1,10 @@
-import { KeyRound } from "lucide-react";
-
-import { EmptyState, PageHeader, Section } from "@/components/app/PageParts";
+import { ModelKeyForm } from "@/components/app/knowledge/ModelKeyForm";
+import { PageHeader, Section } from "@/components/app/PageParts";
 import type { WorkspaceUser } from "@/components/app/WorkspaceGate";
+import { getModelKey } from "@/lib/knowledge-actions";
 
-export function SettingsPage({ user }: { user: WorkspaceUser }) {
+export async function SettingsPage({ user }: { user: WorkspaceUser }) {
+  const key = await getModelKey();
   return (
     <>
       <PageHeader eyebrow={user.workspaceName} title="Settings" />
@@ -15,8 +16,15 @@ export function SettingsPage({ user }: { user: WorkspaceUser }) {
           <dd className="font-mono text-xs leading-5 text-fg">{user.workspaceId}</dd>
         </dl>
       </Section>
-      <Section title="Answer model" description="Bring your own provider key for cited answers. Stored encrypted, shown as the last 4 characters.">
-        <EmptyState icon={<KeyRound />} title="Not built yet" description="The key field lands with cited answers." />
+      <Section
+        title="Answer model"
+        description="Bring your own provider key for cited answers. Stored encrypted, never shown again: only the last 4 characters."
+      >
+        {key.ok ? (
+          <ModelKeyForm current={key.data} />
+        ) : (
+          <p className="rounded-md border border-line p-4 text-sm text-muted">Gateway not reachable ({key.error}).</p>
+        )}
       </Section>
     </>
   );
