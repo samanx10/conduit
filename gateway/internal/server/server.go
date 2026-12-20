@@ -11,7 +11,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/samanx10/conduit/gateway/internal/auth"
@@ -39,8 +38,11 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /me", s.requireHuman(s.me))
-	mux.HandleFunc("GET /v1/documents", s.requireHuman(s.documents))
-	mux.HandleFunc("POST /v1/search", s.requireHuman(s.search))
+	// Route groups live in their own files so separate work streams don't
+	// collide in this one: retrieval (documents, search, answers) and
+	// governance (MCP, agents, grants, approvals, audit).
+	s.registerRetrieval(mux)
+	s.registerGovernance(mux)
 	return s.withCORS(s.withLogging(mux))
 }
 
@@ -84,56 +86,6 @@ func (s *Server) me(w http.ResponseWriter, _ *http.Request, p auth.Principal) {
 	// workspace; the web app mints it under the same name (lib/product.ts).
 	body := map[string]any{"sub": p.Subject, "role": p.Role, "tenant": nilIfEmpty(p.Tenant)}
 	writeJSON(w, http.StatusOK, body)
-}
-
-func (s *Server) documents(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	if p.Tenant == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"documents": []any{}})
-		return
-	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	docs, err := s.store.Documents(r.Context(), p.Tenant, limit)
-	if err != nil {
-		s.log.Error("list documents", "error", err, "tenant", p.Tenant)
-		writeJSON(w, http.StatusInternalServerError, errorBody("Could not list documents"))
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"documents": docs})
-}
-
-type searchRequest struct {
-	Query string `json:"query"`
-	Limit int    `json:"limit"`
-}
-
-func (s *Server) search(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	var req searchRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("Body must be JSON"))
-		return
-	}
-	if req.Query == "" {
-		writeJSON(w, http.StatusBadRequest, errorBody("query is required"))
-		return
-	}
-
-	hits, err := s.repo.Search(r.Context(),
-		// Note what is not here: nothing from the request body reaches Scope.
-		retrieval.Scope{Tenant: p.Tenant},
-		retrieval.Query{Text: req.Query, Limit: req.Limit, Mode: retrieval.ModeVector})
-	if err != nil {
-		if errors.Is(err, retrieval.ErrNoTenant) {
-			writeJSON(w, http.StatusForbidden, errorBody("DENIED"))
-			return
-		}
-		s.log.Error("search", "error", err, "tenant", p.Tenant)
-		writeJSON(w, http.StatusInternalServerError, errorBody("Search failed"))
-		return
-	}
-	if hits == nil {
-		hits = []retrieval.Hit{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"mode": retrieval.ModeVector, "hits": hits})
 }
 
 func (s *Server) withLogging(next http.Handler) http.Handler {

@@ -3,9 +3,17 @@
 Durability comes from the queue, not from this process. A job is claimed with
 FOR UPDATE SKIP LOCKED under a lease, so two workers never take the same job and
 a worker that dies mid-document loses nothing: its lease expires and the job is
-claimable again. Writing chunks and marking the job done happen in one
-transaction, so a crash can leave a job to be retried but never a half-ingested
-document that looks ready.
+claimable again.
+
+A claim is a lease, not ownership. While a job is processed, a heartbeat thread
+renews the lease on its own connection, so a long document keeps its lease and a
+dead or hung worker loses it within one lease period instead of five minutes.
+Every claim gets a fresh lease token, and every write checks it (`_fence`) inside
+the transaction that writes: a worker that lost its lease without noticing (a
+long pause, a partition) gets LeaseLost instead of overwriting the new owner's
+work. Writing chunks and marking the job done happen in one transaction, so a
+crash can leave a job to be retried but never a half-ingested document that
+looks ready.
 
     uv run python -m ingest.worker --drain    process everything queued, then exit
     uv run python -m ingest.worker            poll forever
@@ -14,15 +22,21 @@ document that looks ready.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
+import os
+import secrets
+import socket
+import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import psycopg
 from psycopg.types.json import Json
 
-from ingest.chunk import chunk_pages
+from ingest.chunk import Chunk, chunk_pages
 from ingest.db import Settings, connect, read_settings
 from ingest.embed import get_embedder, to_pgvector
 from ingest.extract import ExtractionError, Page, extract
@@ -30,9 +44,14 @@ from ingest.quality import report
 
 log = logging.getLogger("ingest.worker")
 
-LEASE_SECONDS = 300
+# A worker that stops heartbeating loses its job after this long.
+LEASE_SECONDS = int(os.environ.get("INGEST_LEASE_SECONDS", "60"))
 MAX_ATTEMPTS = 3
 IDLE_SLEEP_SECONDS = 2.0
+
+
+class LeaseLost(Exception):
+    """This worker no longer owns the job. Stop, and write nothing more for it."""
 
 
 @dataclass(frozen=True)
@@ -42,12 +61,20 @@ class Job:
     tenant_id: str
     source_uri: str
     attempts: int
+    token: str
+    lease_seconds: int
+
+    @property
+    def exhausted(self) -> bool:
+        return self.attempts > MAX_ATTEMPTS
 
 
 CLAIM_SQL = """
 UPDATE ingest_jobs j
 SET status = 'running',
     attempts = j.attempts + 1,
+    lease_token = %(token)s,
+    lease_owner = %(owner)s,
     lease_until = now() + make_interval(secs => %(lease)s),
     updated_at = now()
 WHERE j.id = (
@@ -59,18 +86,31 @@ WHERE j.id = (
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-RETURNING j.id, j.document_id, j.attempts
+RETURNING j.id, j.document_id, j.attempts, j.lease_token
 """
 
 
-def claim(conn: psycopg.Connection) -> Job | None:
+def default_owner() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def claim(
+    conn: psycopg.Connection, lease_seconds: int = LEASE_SECONDS, owner: str | None = None
+) -> Job | None:
     with conn.cursor() as cur:
-        cur.execute(CLAIM_SQL, {"lease": LEASE_SECONDS})
+        cur.execute(
+            CLAIM_SQL,
+            {
+                "token": secrets.token_hex(8),
+                "owner": owner or default_owner(),
+                "lease": lease_seconds,
+            },
+        )
         row = cur.fetchone()
         if row is None:
             conn.rollback()
             return None
-        job_id, document_id, attempts = row
+        job_id, document_id, attempts, token = row
 
         cur.execute(
             "UPDATE documents SET status = 'ingesting', updated_at = now() "
@@ -78,21 +118,102 @@ def claim(conn: psycopg.Connection) -> Job | None:
             (document_id,),
         )
         doc = cur.fetchone()
-    if doc is None:
-        # The document was deleted between enqueue and claim.
-        finish_failed(conn, job_id, "document no longer exists", give_up=True)
-        return None
     conn.commit()
-    return Job(
+    job = Job(
         id=job_id,
         document_id=str(document_id),
-        tenant_id=doc[0],
-        source_uri=doc[1],
+        tenant_id=doc[0] if doc else "",
+        source_uri=doc[1] if doc else "",
         attempts=attempts,
+        token=token,
+        lease_seconds=lease_seconds,
     )
+    if doc is None:
+        # The document was deleted between enqueue and claim.
+        finish_failed(conn, job, "document no longer exists", give_up=True)
+        return None
+    return job
 
 
-def process(conn: psycopg.Connection, job: Job, settings: Settings) -> None:
+def _fence(cur: psycopg.Cursor, job: Job) -> None:
+    """Renew the lease, or raise LeaseLost if it is no longer ours.
+
+    The UPDATE row-locks the job until the caller's transaction ends, so the
+    lease can't be taken over between this check and the caller's writes.
+    """
+    cur.execute(
+        "UPDATE ingest_jobs SET lease_until = now() + make_interval(secs => %s), "
+        "updated_at = now() WHERE id = %s AND lease_token = %s AND status = 'running'",
+        (job.lease_seconds, job.id, job.token),
+    )
+    if cur.rowcount != 1:
+        raise LeaseLost(f"job {job.id} lease lost")
+
+
+def heartbeat(conn: psycopg.Connection, job: Job) -> None:
+    try:
+        with conn.cursor() as cur:
+            _fence(cur, job)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+class Heartbeat:
+    """Renews a job's lease every third of the lease period, on its own connection.
+
+    Python can't cancel the work thread, so losing the lease only sets `lost`:
+    the work checks it between steps, and the fence on every write is what
+    actually keeps a stale worker from committing.
+    """
+
+    def __init__(self, job: Job, interval: float | None = None):
+        self.job = job
+        self.interval = interval if interval is not None else job.lease_seconds / 3
+        self.lost = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"heartbeat-{job.id}", daemon=True)
+
+    def __enter__(self) -> Heartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+        self._thread.join()
+
+    def stop(self) -> None:
+        """Stop renewing. Call before committing the job's final state: a beat
+        that lands after the commit finds the job done, which is not a lost lease.
+        Doesn't wait for the thread, which may be blocked on the row we hold."""
+        self._stop.set()
+
+    def _run(self) -> None:
+        try:
+            conn = connect()
+        except psycopg.Error:
+            log.exception("job %s: heartbeat could not connect", self.job.id)
+            return
+        with conn:
+            while not self._stop.wait(self.interval):
+                try:
+                    heartbeat(conn, self.job)
+                except LeaseLost:
+                    if not self._stop.is_set():
+                        log.warning("job %s: lease lost during heartbeat", self.job.id)
+                        self.lost.set()
+                    return
+                except psycopg.Error:
+                    # A blip: keep trying. If it outlasts the lease, the job moves on.
+                    log.exception("job %s: heartbeat failed", self.job.id)
+                    if conn.broken:
+                        return
+
+
+def process(
+    conn: psycopg.Connection, job: Job, settings: Settings, beat: Heartbeat | None = None
+) -> None:
     path = Path(job.source_uri)
     pages: list[Page] = extract(path)
     chunks = chunk_pages(pages)
@@ -106,39 +227,23 @@ def process(conn: psycopg.Connection, job: Job, settings: Settings) -> None:
     embedder = get_embedder(settings.embedding_model, settings.embedding_dim)
     vectors = embedder.embed([c.text for c in chunks])
 
-    with conn.cursor() as cur:
-        # Re-ingesting a document replaces its chunks rather than appending,
-        # so a retry after a partial failure can't double the corpus.
-        cur.execute("DELETE FROM chunks WHERE document_id = %s", (job.document_id,))
-        cur.executemany(
-            "INSERT INTO chunks (tenant_id, document_id, ord, text, page, section, acl, embedding) "
-            "VALUES (%s, %s, %s, %s, %s, %s, "
-            "        (SELECT acl FROM documents WHERE id = %s), %s::vector)",
-            [
-                (
-                    job.tenant_id,
-                    job.document_id,
-                    c.ord,
-                    c.text,
-                    c.page,
-                    c.section,
-                    job.document_id,
-                    to_pgvector(v),
-                )
-                for c, v in zip(chunks, vectors, strict=True)
-            ],
-        )
-        cur.execute(
-            "UPDATE documents SET status = 'ready', page_count = %s, quality = %s, "
-            "error = NULL, updated_at = now() WHERE id = %s",
-            (len(pages), Json(quality), job.document_id),
-        )
-        cur.execute(
-            "UPDATE ingest_jobs SET status = 'done', last_error = NULL, updated_at = now() "
-            "WHERE id = %s",
-            (job.id,),
-        )
-    conn.commit()
+    if beat is not None and beat.lost.is_set():
+        raise LeaseLost(f"job {job.id} lease lost")
+
+    try:
+        with conn.cursor() as cur:
+            _fence(cur, job)
+            write_chunks(cur, job, chunks, vectors)
+            mark_done(cur, job, len(pages), quality)
+        if beat is not None:
+            beat.stop()
+        conn.commit()
+    except BaseException:
+        # Release the job's row lock now: the heartbeat thread may be waiting on it,
+        # and the caller joins that thread before it gets to roll back.
+        with contextlib.suppress(psycopg.Error):
+            conn.rollback()
+        raise
     log.info(
         "ingested document=%s chunks=%d pages=%d warnings=%s",
         job.document_id,
@@ -148,29 +253,73 @@ def process(conn: psycopg.Connection, job: Job, settings: Settings) -> None:
     )
 
 
-def finish_failed(conn: psycopg.Connection, job_id: int, error: str, give_up: bool) -> None:
-    with conn.cursor() as cur:
-        if give_up:
-            cur.execute(
-                "UPDATE ingest_jobs SET status = 'failed', last_error = %s, updated_at = now() "
-                "WHERE id = %s RETURNING document_id",
-                (error, job_id),
+def write_chunks(
+    cur: psycopg.Cursor, job: Job, chunks: list[Chunk], vectors: Sequence[list[float]]
+) -> None:
+    # Re-ingesting a document replaces its chunks rather than appending, so a
+    # retry after a partial failure can't double the corpus.
+    cur.execute("DELETE FROM chunks WHERE document_id = %s", (job.document_id,))
+    cur.executemany(
+        "INSERT INTO chunks (tenant_id, document_id, ord, text, page, section, acl, embedding) "
+        "VALUES (%s, %s, %s, %s, %s, %s, "
+        "        (SELECT acl FROM documents WHERE id = %s), %s::vector)",
+        [
+            (
+                job.tenant_id,
+                job.document_id,
+                c.ord,
+                c.text,
+                c.page,
+                c.section,
+                job.document_id,
+                to_pgvector(v),
             )
-            row = cur.fetchone()
-            if row is not None:
+            for c, v in zip(chunks, vectors, strict=True)
+        ],
+    )
+
+
+def mark_done(cur: psycopg.Cursor, job: Job, page_count: int, quality: dict) -> None:
+    cur.execute(
+        "UPDATE documents SET status = 'ready', page_count = %s, quality = %s, "
+        "error = NULL, updated_at = now() WHERE id = %s",
+        (page_count, Json(quality), job.document_id),
+    )
+    cur.execute(
+        "UPDATE ingest_jobs SET status = 'done', last_error = NULL, lease_token = NULL, "
+        "lease_owner = NULL, lease_until = NULL, updated_at = now() WHERE id = %s",
+        (job.id,),
+    )
+
+
+def finish_failed(conn: psycopg.Connection, job: Job, error: str, give_up: bool) -> None:
+    try:
+        with conn.cursor() as cur:
+            _fence(cur, job)
+            if give_up:
+                cur.execute(
+                    "UPDATE ingest_jobs SET status = 'failed', last_error = %s, "
+                    "lease_token = NULL, lease_owner = NULL, lease_until = NULL, "
+                    "updated_at = now() WHERE id = %s",
+                    (error, job.id),
+                )
                 cur.execute(
                     "UPDATE documents SET status = 'failed', error = %s, updated_at = now() "
                     "WHERE id = %s",
-                    (error, row[0]),
+                    (error, job.document_id),
                 )
-        else:
-            # Back in the queue for another attempt.
-            cur.execute(
-                "UPDATE ingest_jobs SET status = 'queued', lease_until = NULL, last_error = %s, "
-                "updated_at = now() WHERE id = %s",
-                (error, job_id),
-            )
-    conn.commit()
+            else:
+                # Back in the queue for another attempt.
+                cur.execute(
+                    "UPDATE ingest_jobs SET status = 'queued', last_error = %s, "
+                    "lease_token = NULL, lease_owner = NULL, lease_until = NULL, "
+                    "updated_at = now() WHERE id = %s",
+                    (error, job.id),
+                )
+        conn.commit()
+    except LeaseLost:
+        conn.rollback()
+        log.warning("job %s: lease lost, not recording failure: %s", job.id, error)
 
 
 def run_once(conn: psycopg.Connection, settings: Settings) -> bool:
@@ -179,18 +328,30 @@ def run_once(conn: psycopg.Connection, settings: Settings) -> bool:
     if job is None:
         return False
 
+    if job.exhausted:
+        # Every earlier attempt died without recording a failure (killed, OOM,
+        # hung past its lease). Trying again would loop forever.
+        log.warning("job %s gave up after %d attempts", job.id, job.attempts - 1)
+        finish_failed(conn, job, "retries exhausted", give_up=True)
+        return True
+
     try:
-        process(conn, job, settings)
+        with Heartbeat(job) as beat:
+            process(conn, job, settings, beat)
+    except LeaseLost as exc:
+        # Another worker owns the job now; whatever we were writing is its job.
+        conn.rollback()
+        log.warning("%s", exc)
     except ExtractionError as exc:
         # The file itself is the problem: retrying cannot help.
         conn.rollback()
         log.warning("job %s failed permanently: %s", job.id, exc)
-        finish_failed(conn, job.id, str(exc), give_up=True)
+        finish_failed(conn, job, str(exc), give_up=True)
     except Exception as exc:  # noqa: BLE001 - the worker must survive one bad job
         conn.rollback()
         give_up = job.attempts >= MAX_ATTEMPTS
         log.warning("job %s failed (attempt %d): %s", job.id, job.attempts, exc)
-        finish_failed(conn, job.id, str(exc), give_up=give_up)
+        finish_failed(conn, job, str(exc), give_up=give_up)
     return True
 
 
@@ -204,7 +365,12 @@ def main() -> None:
 
     with connect() as conn:
         settings = read_settings(conn)
-        log.info("worker started model=%s dim=%d", settings.embedding_model, settings.embedding_dim)
+        log.info(
+            "worker started model=%s dim=%d lease=%ds",
+            settings.embedding_model,
+            settings.embedding_dim,
+            LEASE_SECONDS,
+        )
         processed = 0
         while True:
             if run_once(conn, settings):
