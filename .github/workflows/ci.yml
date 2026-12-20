@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   gateway:
     runs-on: ubuntu-latest
@@ -132,6 +140,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -139,5 +149,37 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      - name: types
+        run: pnpm next typegen && pnpm exec tsc --noEmit
       - run: pnpm test
       - run: pnpm build
+
+  # The three images build, and the packaged binaries run: the migrate binary
+  # applies the bundled migrations and the worker drains from inside its image.
+  images:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: conduit
+          POSTGRES_PASSWORD: conduit
+          POSTGRES_DB: conduit
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U conduit -d conduit"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
+    steps:
+      - uses: actions/checkout@v5
+      - name: build gateway image
+        run: docker build -f gateway/Dockerfile -t conduit-gateway:ci .
+      - name: build ingest image
+        run: docker build -t conduit-ingest:ci ingest
+      - name: build web image
+        run: docker build -t conduit-web:ci web
+      - name: migrate from the gateway image
+        run: docker run --rm --network host -e DATABASE_URL conduit-gateway:ci /usr/local/bin/migrate -dir /migrations up
+      - name: drain from the ingest image
+        run: docker run --rm --network host -e DATABASE_URL conduit-ingest:ci

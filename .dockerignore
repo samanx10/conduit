@@ -1,0 +1,5 @@
+# Only the gateway image builds from the repo root; it needs gateway/ and db/migrations.
+*
+!gateway
+!db/migrations
+gateway/gateway

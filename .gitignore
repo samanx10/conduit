@@ -9,3 +9,6 @@ __pycache__/
 
 # Go
 /gateway/gateway
+
+# Deploy: never commit the database password (Tracebase TB-011/TB-014)
+/deploy/gcp/.db-password

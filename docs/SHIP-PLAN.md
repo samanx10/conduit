@@ -35,7 +35,7 @@ Copy only what is product-neutral. Where a file is copied, take it from Tracebas
 
 ## Phases
 
-Each phase ends with its checks green (the CLAUDE.md list), a commit, and updated STATUS.md, CLAUDE.md and handoff.md. Day estimates assume full days with AI help.
+Each phase runs on its own branch (`phase-N`) with **at most 3 commits**, is merged into main when complete, and ends with its checks green (the CLAUDE.md list), and updated STATUS.md, CLAUDE.md and handoff.md. Day estimates assume full days with AI help.
 
 ### Phase 0: Bank Phase 1 (0.5 day)
 

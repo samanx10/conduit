@@ -10,7 +10,7 @@ claims only use rows at **R** or above, and only numbers this repo has measured.
 **R** real: production-shaped, tested on its failure paths.
 **H** hardened: measured, load- and failure-tested.
 
-_Updated 2026-12-12 (end of Phase 1: skeleton)._
+_Updated 2026-12-21 (ship plan Phase 1: copy-over from Tracebase)._
 
 ## Capabilities (C1–C11)
 
@@ -35,12 +35,13 @@ _Updated 2026-12-12 (end of Phase 1: skeleton)._
 | Human auth (Google, GitHub, email + password, demo) | R | Better Auth, enumeration-safe, rate-limited, verified-email linking (ADR-001). Synced from `../kit` with `--web-only` |
 | Machine auth (agents) | — | Not started. Client-credentials issuance is Phase 4 |
 | Gateway `/me` and token verification | R | Go, JWKS-cached, asymmetric algorithms only. 12 tests including key confusion (HS256 signed with the public key), `alg=none`, swapped payloads, and an agent-audience token refused on a human endpoint |
+| Admin UI | S | shadcn kit and sidebar shell copied from Tracebase and restyled light. Overview and Documents show real data from the gateway; Retrieval, Ask, Agents, Grants, Approvals, Audit and Settings are routed with honest "Not built yet" states |
 | Retrieval | N | Vector only, through one tenant + ACL repository function. A caller with no tenant is refused before any query runs. Hybrid (FTS + RRF) is Phase 3 |
 | Schema | R | `db/migrations`, applied with goose as a library (`go run ./cmd/migrate up`). Single owner for both languages |
 | Cross-language contract | R | Embedding model, dimension and text-search config in the `settings` row; the gateway refuses to start on a mismatch, including between the migration and the `chunks.embedding` column width. The two embedder implementations are pinned by a golden fixture both test suites read |
-| Ingest queue | N | `FOR UPDATE SKIP LOCKED` with a 5-minute lease, attempt counting and permanent-vs-retryable failures. **Gap:** no heartbeat, so a worker that hangs holds its lease for the full 5 minutes; crash-resume has not been tested by killing a worker yet |
-| CI | — | Not set up |
-| Deploy | — | No Dockerfiles or deploy scripts in this repo yet |
+| Ingest queue | R | `FOR UPDATE SKIP LOCKED` with a 60-second lease, renewed by a heartbeat thread while a job runs, and a fresh lease token per claim that every write checks in its own transaction (fencing), so a worker that lost its lease gets `LeaseLost` instead of committing. A job whose workers keep dying is given up after 3 attempts. Tested against real Postgres: crashes right after the claim, mid-chunking and after the chunk writes but before mark-done each resume with exactly one set of chunks; a real `kill -9` of a worker subprocess holding an uncommitted write, then a second worker process after the lease runs out, produces exactly one set (`ingest/tests/test_durability.py`) |
+| CI | N | GitHub Actions: gateway, ingest, evals, web (lint, `next typegen` + `tsc`, tests, build) and an images job that builds all three images and runs the packaged migrate binary and worker. Gateway, ingest and evals observed green on GitHub; the web pnpm setup fix and the images job are new on `phase-1` |
+| Deploy | S | Dockerfiles for gateway (distroless, `gateway` + `migrate`, migrations bundled), ingest (uv, `--drain`) and web (Next standalone, :3001); all three build locally, and the packaged `migrate` and worker were run against the dev database. `docker compose --profile full` defines the whole stack but has not been brought up end to end yet. `deploy/gcp/*.sh` and `docs/DEPLOYMENT.md` are adapted from Tracebase but **never run**: production hosting is deferred |
 
 ## Measured numbers
 
@@ -58,11 +59,8 @@ stays `null` until these come from a run.
 1. **No audit log, grants or approvals.** The pipeline stages that make Conduit
    a *governed* gateway (3 to 8) do not exist; only 1 and 2 (authenticate,
    tenant scope) are implemented, as the admin API's auth path.
-2. **The ingest worker's crash-resume is untested.** The queue is written for
-   it (lease, SKIP LOCKED, one transaction), but nobody has killed a worker
-   mid-document to watch the job come back.
-3. **`hashing-v1` is lexical, not semantic** (ADR-003). Recall numbers are a
+2. **`hashing-v1` is lexical, not semantic** (ADR-003). Recall numbers are a
    floor and must be labelled as such until a real embedding model is wired in.
-4. **Documents are seeded, not uploaded.** The gateway owns the enqueue path in
+3. **Documents are seeded, not uploaded.** The gateway owns the enqueue path in
    the design; today a Python CLI writes both rows.
-5. **No CI**, so nothing above is enforced on a push.
+4. **Production hosting is deferred.** The deploy scripts exist but have never run.

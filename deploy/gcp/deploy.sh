@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Build, migrate, deploy. Run from the repo root on a clean commit:
+#   bash deploy/gcp/deploy.sh
+# Order matters: the database migrates before the new gateway starts, and the gateway is
+# deployed before the web app that calls it.
+# UNTESTED: adapted from Tracebase, never run for Conduit (docs/DEPLOYMENT.md).
+set -euo pipefail
+cd "$(dirname "$0")"
+source ./config.sh
+
+say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+gcloud config set project "$PROJECT_ID" >/dev/null
+
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "Uncommitted changes. Commit first, so the image tag matches what's running."; exit 1
+fi
+TAG=$(git rev-parse --short HEAD)
+REG="$REGION-docker.pkg.dev/$PROJECT_ID/$AR_REPO"
+CONN=$(gcloud sql instances describe "$SQL_INSTANCE" --format 'value(connectionName)')
+NUM=$(gcloud projects describe "$PROJECT_ID" --format 'value(projectNumber)')
+# Cloud Run's deterministic URLs: known before the first deploy, so each service can be
+# told the other's address up front.
+GATEWAY_URL="https://$GATEWAY_SERVICE-$NUM.$REGION.run.app"
+WEB_URL="${WEB_URL_OVERRIDE:-https://$WEB_SERVICE-$NUM.$REGION.run.app}"
+
+say "Building images $TAG with Cloud Build (no local Docker needed)"
+# The gateway image builds from the repo root (it bundles db/migrations), so it needs a
+# build config to point at gateway/Dockerfile. The upload honours .gitignore.
+CB=$(mktemp)
+trap 'rm -f "$CB"' EXIT
+cat > "$CB" <<YAML
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "gateway/Dockerfile", "-t", "$REG/gateway:$TAG", "."]
+images: ["$REG/gateway:$TAG"]
+YAML
+gcloud builds submit ../.. --config "$CB"
+gcloud builds submit ../../ingest --tag "$REG/ingest:$TAG"
+gcloud builds submit ../../web --tag "$REG/web:$TAG"
+
+say "Migrating the database (Cloud Run job, the gateway image's migrate binary)"
+gcloud run jobs deploy "$MIGRATE_JOB" --image "$REG/gateway:$TAG" --region "$REGION" \
+  --service-account "$GATEWAY_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+  --set-cloudsql-instances "$CONN" \
+  --set-secrets DATABASE_URL=conduit-db-url:latest \
+  --command /usr/local/bin/migrate --args=-dir,/migrations,up \
+  --max-retries 0 --task-timeout 300
+gcloud run jobs execute "$MIGRATE_JOB" --region "$REGION" --wait
+
+say "Deploying the gateway"
+gcloud run deploy "$GATEWAY_SERVICE" --image "$REG/gateway:$TAG" --region "$REGION" \
+  --service-account "$GATEWAY_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+  --add-cloudsql-instances "$CONN" \
+  --set-secrets DATABASE_URL=conduit-db-url:latest \
+  --set-env-vars "AUTH_JWKS_URL=$WEB_URL/api/auth/jwks,AUTH_ISSUER=$WEB_URL,CORS_ORIGINS=$WEB_URL" \
+  --port 8080 --allow-unauthenticated \
+  --min-instances 0 --max-instances 2 --cpu 1 --memory 256Mi --concurrency 80
+
+say "Deploying the ingest worker (Cloud Run job) and its schedule"
+gcloud run jobs deploy "$INGEST_JOB" --image "$REG/ingest:$TAG" --region "$REGION" \
+  --service-account "$INGEST_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+  --set-cloudsql-instances "$CONN" \
+  --set-secrets DATABASE_URL=conduit-db-url:latest \
+  --max-retries 1 --task-timeout 1800 --memory 1Gi
+# A job only runs when executed. Until the upload endpoint executes it on enqueue, a
+# scheduler drains the queue every 5 minutes; a crashed run leaves its job to the next
+# one (leases). Execution needs run.invoker on the job for the ingest SA.
+gcloud run jobs add-iam-policy-binding "$INGEST_JOB" --region "$REGION" \
+  --member "serviceAccount:$INGEST_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+  --role roles/run.invoker >/dev/null
+RUN_URI="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/$INGEST_JOB:run"
+if gcloud scheduler jobs describe "$INGEST_SCHEDULE" --location "$REGION" >/dev/null 2>&1; then
+  echo "  schedule $INGEST_SCHEDULE exists"
+else
+  gcloud scheduler jobs create http "$INGEST_SCHEDULE" --location "$REGION" \
+    --schedule "*/5 * * * *" --http-method POST --uri "$RUN_URI" \
+    --oauth-service-account-email "$INGEST_SA@$PROJECT_ID.iam.gserviceaccount.com"
+fi
+
+say "Deploying the web app"
+secret_flags="BETTER_AUTH_SECRET=conduit-better-auth-secret:latest,DATABASE_URL=conduit-db-url-web:latest"
+for pair in GOOGLE_CLIENT_ID:conduit-google-client-id GOOGLE_CLIENT_SECRET:conduit-google-client-secret \
+            GITHUB_CLIENT_ID:conduit-github-client-id GITHUB_CLIENT_SECRET:conduit-github-client-secret \
+            RESEND_API_KEY:conduit-resend-api-key; do
+  # Only wire secrets that exist; a provider without its secret just hides its button.
+  gcloud secrets describe "${pair##*:}" >/dev/null 2>&1 && secret_flags+=",${pair%%:*}=${pair##*:}:latest"
+done
+env_flags="BETTER_AUTH_URL=$WEB_URL,API_URL=$GATEWAY_URL"
+[[ -n "$EMAIL_FROM" ]] && env_flags+=",EMAIL_FROM=$EMAIL_FROM"
+gcloud run deploy "$WEB_SERVICE" --image "$REG/web:$TAG" --region "$REGION" \
+  --service-account "$WEB_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+  --add-cloudsql-instances "$CONN" \
+  --set-secrets "$secret_flags" --set-env-vars "^@^${env_flags//,/@}" \
+  --port 3001 --allow-unauthenticated --min-instances 0 --max-instances 3 --cpu 1 --memory 512Mi
+
+say "Smoke test"
+curl -fsS "$GATEWAY_URL/healthz" && echo
+curl -fsS -o /dev/null -w "web $WEB_URL -> %{http_code}\n" "$WEB_URL/login"
+echo "Live: $WEB_URL  (gateway: $GATEWAY_URL, image tag $TAG)"

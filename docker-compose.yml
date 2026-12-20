@@ -30,5 +30,68 @@ services:
       timeout: 3s
       retries: 20
 
+  # The whole stack in containers: `docker compose --profile full up --build`.
+  # Plain `docker compose up` still starts only db and redis. Better Auth's
+  # tables are not created here: run `pnpm auth:migrate` in web/ once against
+  # 127.0.0.1:15433 first. Dev-only values; prod reads Secret Manager.
+  migrate:
+    profiles: [full]
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    image: conduit-gateway
+    command: ["/usr/local/bin/migrate", "-dir", "/migrations", "up"]
+    environment:
+      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    profiles: [full]
+    image: conduit-gateway
+    environment:
+      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      # Keys come from the web container; tokens name the browser-facing origin.
+      AUTH_JWKS_URL: http://web:3001/api/auth/jwks
+      AUTH_ISSUER: http://localhost:3001
+      CORS_ORIGINS: http://localhost:3001
+    ports:
+      - "127.0.0.1:8001:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      web:
+        condition: service_started
+    restart: on-failure
+
+  ingest:
+    profiles: [full]
+    build: ./ingest
+    image: conduit-ingest
+    # Poll forever; the image default (--drain) is for the Cloud Run job.
+    command: ["python", "-m", "ingest.worker"]
+    environment:
+      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: on-failure
+
+  web:
+    profiles: [full]
+    build: ./web
+    image: conduit-web
+    environment:
+      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      BETTER_AUTH_URL: http://localhost:3001
+      BETTER_AUTH_SECRET: local-compose-only-not-a-secret-0000000000
+      API_URL: http://gateway:8080
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   pgdata:
