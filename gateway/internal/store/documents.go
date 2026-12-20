@@ -16,24 +16,39 @@ type Document struct {
 	Quality   map[string]any `json:"quality"`
 	Error     *string        `json:"error"`
 	CreatedAt time.Time      `json:"created_at"`
+	// The latest ingest job: queued, running, done or failed, with the
+	// worker's reason when it failed.
+	JobStatus *string `json:"job_status"`
+	JobError  *string `json:"job_error"`
 }
 
-// Documents lists one tenant's documents. The tenant comes from a verified
-// token claim; there is no parameter that lets a caller ask for another one.
-func (s *Store) Documents(ctx context.Context, tenant string, limit int) ([]Document, error) {
+// Documents lists the documents of one tenant that the caller's groups may
+// read: the same rule as for chunks (an empty ACL means everyone in the
+// tenant). Tenant and groups come from a verified token; there is no
+// parameter that lets a caller ask for another tenant.
+func (s *Store) Documents(ctx context.Context, tenant string, groups []string, limit int) ([]Document, error) {
 	if tenant == "" {
 		return nil, fmt.Errorf("documents: no tenant")
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	if groups == nil {
+		groups = []string{}
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT d.id, d.title, d.status, d.page_count, d.quality, d.error, d.created_at,
-		       (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunks
+		       (SELECT count(*) FROM chunks c WHERE c.document_id = d.id) AS chunks,
+		       j.status, j.last_error
 		FROM documents d
+		LEFT JOIN LATERAL (
+			SELECT status, last_error FROM ingest_jobs
+			WHERE document_id = d.id ORDER BY id DESC LIMIT 1
+		) j ON true
 		WHERE d.tenant_id = $1
+		  AND (cardinality(d.acl) = 0 OR d.acl && $3::text[])
 		ORDER BY d.created_at DESC
-		LIMIT $2`, tenant, limit)
+		LIMIT $2`, tenant, limit, groups)
 	if err != nil {
 		return nil, fmt.Errorf("documents: %w", err)
 	}
@@ -42,7 +57,7 @@ func (s *Store) Documents(ctx context.Context, tenant string, limit int) ([]Docu
 	out := []Document{}
 	for rows.Next() {
 		var d Document
-		if err := rows.Scan(&d.ID, &d.Title, &d.Status, &d.PageCount, &d.Quality, &d.Error, &d.CreatedAt, &d.Chunks); err != nil {
+		if err := rows.Scan(&d.ID, &d.Title, &d.Status, &d.PageCount, &d.Quality, &d.Error, &d.CreatedAt, &d.Chunks, &d.JobStatus, &d.JobError); err != nil {
 			return nil, fmt.Errorf("documents scan: %w", err)
 		}
 		out = append(out, d)

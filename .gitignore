@@ -12,3 +12,6 @@ __pycache__/
 
 # Deploy: never commit the database password (Tracebase TB-011/TB-014)
 /deploy/gcp/.db-password
+
+# Local uploads (UPLOAD_DIR default)
+/.data/

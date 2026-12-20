@@ -45,6 +45,10 @@ type Principal struct {
 	// user finishes onboarding. Every tenant-scoped query reads it from here,
 	// never from request arguments.
 	Tenant string
+	// Groups the user belongs to inside the tenant, from the optional
+	// "groups" claim. Chunks with a non-empty ACL need an overlap. Absent
+	// means no groups: only unrestricted documents are visible.
+	Groups []string
 }
 
 // KeySource hands back the current public keys. The production implementation
@@ -116,7 +120,16 @@ func (v *HumanVerifier) Verify(ctx context.Context, token string) (Principal, er
 	if err := parsed.Get(v.tenantClaim, &tenant); err != nil {
 		tenant = ""
 	}
-	return Principal{Subject: sub, Role: role, Tenant: tenant}, nil
+	var groups []string
+	var raw []any
+	if err := parsed.Get("groups", &raw); err == nil {
+		for _, g := range raw {
+			if name, ok := g.(string); ok && name != "" {
+				groups = append(groups, name)
+			}
+		}
+	}
+	return Principal{Subject: sub, Role: role, Tenant: tenant, Groups: groups}, nil
 }
 
 // BearerToken pulls the credential out of an Authorization header.

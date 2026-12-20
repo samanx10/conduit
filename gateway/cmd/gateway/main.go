@@ -13,12 +13,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/samanx10/conduit/gateway/internal/answer"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/config"
 	"github.com/samanx10/conduit/gateway/internal/embed"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/server"
 	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/upload"
 )
 
 func main() {
@@ -53,11 +56,14 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("jwks: %w", err)
 	}
 	verifier := auth.NewHumanVerifier(keys, cfg.AuthIssuer, cfg.AuthAudience, cfg.TenantClaim)
-	repo := retrieval.NewRepository(st.Pool(), embed.NewHashing(cfg.EmbeddingDim))
+	repo, deps, err := retrievalDeps(st, cfg, log)
+	if err != nil {
+		return err
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           server.New(st, verifier, repo, log, cfg.CORSOrigins).Handler(),
+		Handler:           server.New(st, verifier, repo, log, cfg.CORSOrigins).WithRetrieval(deps).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -112,4 +118,43 @@ func checkContract(ctx context.Context, st *store.Store, cfg config.Config) erro
 			columnDim, settings.EmbeddingDim)
 	}
 	return nil
+}
+
+// retrievalDeps wires hybrid retrieval, uploads, cited answers and BYOK keys.
+func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retrieval.Repository, server.RetrievalDeps, error) {
+	reranker, err := retrieval.NewReranker(cfg.Reranker)
+	if err != nil {
+		return nil, server.RetrievalDeps{}, err
+	}
+	repo := retrieval.NewRepository(st.Pool(), embed.NewHashing(cfg.EmbeddingDim),
+		retrieval.WithTextSearchConfig(cfg.TextSearchConfig),
+		retrieval.WithRRFK(cfg.RRFK),
+		retrieval.WithReranker(reranker))
+
+	storage, err := upload.NewLocalStorage(cfg.UploadDir)
+	if err != nil {
+		return nil, server.RetrievalDeps{}, err
+	}
+	box, err := secrets.FromEnv(cfg.SecretsKey, cfg.Dev)
+	if err != nil {
+		return nil, server.RetrievalDeps{}, err
+	}
+	switch {
+	case box == nil:
+		log.Warn("BYOK disabled: CONDUIT_SECRETS_KEY is not set, answers use the offline fake model")
+	case box.Insecure:
+		log.Warn("INSECURE: provider keys are sealed with the built-in development key (CONDUIT_DEV=1); never use this outside a laptop")
+	}
+	keys := answer.NewKeyStore(st.Pool(), box)
+	keys.AllowHTTP = cfg.Dev
+	keys.AnthropicBaseURL = cfg.AnthropicBaseURL
+	keys.AnthropicModel = cfg.AnthropicModel
+	keys.OpenAIModel = cfg.OpenAIModel
+
+	return repo, server.RetrievalDeps{
+		Storage:        storage,
+		MaxUploadBytes: cfg.MaxUploadBytes,
+		Answers:        answer.NewService(repo, keys, cfg.AnswerMinScore),
+		Keys:           keys,
+	}, nil
 }

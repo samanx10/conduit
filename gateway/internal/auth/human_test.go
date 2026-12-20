@@ -238,3 +238,29 @@ func TestGarbageIsRejected(t *testing.T) {
 		}
 	}
 }
+
+// The optional groups claim feeds the ACL filter. Absent or malformed means
+// no groups, which can only make fewer documents visible, never more.
+func TestGroupsClaim(t *testing.T) {
+	s := newSigner(t)
+	cases := []struct {
+		name  string
+		value any
+		want  int
+	}{
+		{"present", []string{"hr", "security"}, 2},
+		{"absent", nil, 0},
+		{"wrong type", "hr", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := verifier(s).Verify(context.Background(), s.token(t, map[string]any{"groups": tc.value}))
+			if err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if len(p.Groups) != tc.want {
+				t.Fatalf("groups %v, want %d", p.Groups, tc.want)
+			}
+		})
+	}
+}

@@ -27,6 +27,18 @@ type Config struct {
 	EmbeddingModel   string
 	EmbeddingDim     int
 	TextSearchConfig string
+
+	// Retrieval and answers (Phase 2).
+	RRFK             int     // RRF_K, default 60 (ADR-005)
+	Reranker         string  // RERANKER: off (default) or overlap
+	UploadDir        string  // UPLOAD_DIR, local storage for uploads
+	MaxUploadBytes   int64   // UPLOAD_MAX_MB, default 20
+	AnswerMinScore   float64 // ANSWER_MIN_SCORE, evidence threshold
+	SecretsKey       string  // CONDUIT_SECRETS_KEY, base64 32 bytes; empty disables BYOK
+	Dev              bool    // CONDUIT_DEV=1: insecure dev secrets key, http base URLs
+	AnthropicBaseURL string  // ANTHROPIC_BASE_URL
+	AnthropicModel   string  // ANTHROPIC_MODEL, default claude-sonnet-5-5
+	OpenAIModel      string  // OPENAI_MODEL
 }
 
 func Load() (Config, error) {
@@ -47,6 +59,10 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("EMBEDDING_DIM: %w", err)
 	}
 	c.EmbeddingDim = dim
+
+	if err := loadRetrieval(&c); err != nil {
+		return Config{}, err
+	}
 	return c, nil
 }
 
@@ -66,4 +82,27 @@ func splitList(v string) []string {
 		}
 	}
 	return out
+}
+
+func loadRetrieval(c *Config) error {
+	var err error
+	if c.RRFK, err = strconv.Atoi(env("RRF_K", "60")); err != nil || c.RRFK <= 0 {
+		return fmt.Errorf("RRF_K must be a positive integer")
+	}
+	mb, err := strconv.Atoi(env("UPLOAD_MAX_MB", "20"))
+	if err != nil || mb <= 0 {
+		return fmt.Errorf("UPLOAD_MAX_MB must be a positive integer")
+	}
+	c.MaxUploadBytes = int64(mb) << 20
+	if c.AnswerMinScore, err = strconv.ParseFloat(env("ANSWER_MIN_SCORE", "0"), 64); err != nil {
+		return fmt.Errorf("ANSWER_MIN_SCORE: %w", err)
+	}
+	c.Reranker = env("RERANKER", "off")
+	c.UploadDir = env("UPLOAD_DIR", "../.data/uploads")
+	c.SecretsKey = env("CONDUIT_SECRETS_KEY", "")
+	c.Dev = env("CONDUIT_DEV", "") == "1"
+	c.AnthropicBaseURL = env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+	c.AnthropicModel = env("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+	c.OpenAIModel = env("OPENAI_MODEL", "gpt-4.1-mini")
+	return nil
 }

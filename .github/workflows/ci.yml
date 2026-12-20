@@ -41,12 +41,13 @@ jobs:
       - name: vet
         working-directory: gateway
         run: go vet ./...
-      - name: test
-        working-directory: gateway
-        run: go test -race ./...
+      # Before the tests: the tenant/ACL isolation tests run against real Postgres.
       - name: migrations apply
         working-directory: gateway
         run: go run ./cmd/migrate up
+      - name: test
+        working-directory: gateway
+        run: go test -race ./...
 
   ingest:
     runs-on: ubuntu-latest
