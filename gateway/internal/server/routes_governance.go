@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/audit"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/store"
@@ -24,6 +25,8 @@ type Governance struct {
 	MCP      http.Handler
 	Audit    *audit.Log
 	Registry *tools.Registry
+	// Approvals holds high-risk calls; humans decide them on /v1/approvals.
+	Approvals *approvals.Service
 }
 
 func (s *Server) SetGovernance(g *Governance) { s.gov = g }
@@ -48,6 +51,14 @@ func (s *Server) registerGovernance(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/grants", s.requireHuman(s.withTenant(s.createGrant)))
 	mux.HandleFunc("DELETE /v1/grants", s.requireHuman(s.withTenant(s.deleteGrant)))
 	mux.HandleFunc("GET /v1/audit", s.requireHuman(s.withTenant(s.listAudit)))
+
+	// Held calls: people decide, agents never can. These are human-only like
+	// every /v1 route; the agent reads its own call's status over MCP with
+	// get_call_status (ADR-006).
+	mux.HandleFunc("GET /v1/approvals", s.requireHuman(s.withTenant(s.listApprovals)))
+	mux.HandleFunc("GET /v1/approvals/{id}", s.requireHuman(s.withTenant(s.getApproval)))
+	mux.HandleFunc("POST /v1/approvals/{id}/approve", s.requireHuman(s.withTenant(s.decideApproval(true))))
+	mux.HandleFunc("POST /v1/approvals/{id}/reject", s.requireHuman(s.withTenant(s.decideApproval(false))))
 }
 
 func (s *Server) machineAuth() bool { return s.gov != nil && s.gov.Tokens != nil && s.gov.MCP != nil }
@@ -297,7 +308,8 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request, p auth.Princi
 		return
 	}
 	q := r.URL.Query()
-	f := audit.Filter{AgentID: q.Get("agent_id"), Tool: q.Get("tool"), Decision: q.Get("decision"), TraceID: q.Get("trace_id")}
+	f := audit.Filter{AgentID: q.Get("agent_id"), Tool: q.Get("tool"), Decision: q.Get("decision"), TraceID: q.Get("trace_id"),
+		CallID: q.Get("call_id")}
 	for key, dst := range map[string]**time.Time{"since": &f.Since, "until": &f.Until} {
 		if v := q.Get(key); v != "" {
 			t, err := time.Parse(time.RFC3339, v)

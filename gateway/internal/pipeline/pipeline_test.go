@@ -21,7 +21,7 @@ import (
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-const echoSchema = `{"type":"object","properties":{"q":{"type":"string","minLength":1},"n":{"type":"integer","maximum":20}},"required":["q"],"additionalProperties":false}`
+const echoSchema = `{"type":"object","properties":{"q":{"type":"string","minLength":1},"n":{"type":"integer","maximum":20},"p":{"type":"string","pattern":"^[a-z]+$"}},"required":["q"],"additionalProperties":false}`
 
 func registry(t *testing.T, run tools.Func) *tools.Registry {
 	t.Helper()
@@ -121,6 +121,7 @@ func TestValidateStage(t *testing.T) {
 		{"unknown property", `{"q":"x","tenant":"globex"}`, pipeline.InvalidArgs},
 		{"not an object", `["q"]`, pipeline.InvalidArgs},
 		{"not JSON", `{"q":`, pipeline.InvalidArgs},
+		{"pattern failure does not echo the value", `{"q":"x","p":"SECRETVALUE"}`, pipeline.InvalidArgs},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,6 +133,9 @@ func TestValidateStage(t *testing.T) {
 			}
 			if got.Code == pipeline.InvalidArgs && got.Reason == "" {
 				t.Fatal("INVALID_ARGS without a reason")
+			}
+			if got.Code == pipeline.InvalidArgs && strings.Contains(got.Reason, "SECRETVALUE") {
+				t.Fatalf("the reason echoes the caller's value: %s", got.Reason)
 			}
 		})
 	}
@@ -174,13 +178,111 @@ func TestRateLimitStage(t *testing.T) {
 	})
 }
 
-func TestRiskGateAllowsUntilPhase4(t *testing.T) {
-	for _, risk := range []string{"low", "high"} {
+type fakeHolds struct {
+	err    error
+	reqs   []pipeline.HoldRequest
+	linked map[string]int64
+}
+
+func (f *fakeHolds) Hold(_ context.Context, r pipeline.HoldRequest) (pipeline.Hold, error) {
+	if f.err != nil {
+		return pipeline.Hold{}, f.err
+	}
+	f.reqs = append(f.reqs, r)
+	return pipeline.Hold{CallID: "call-1", Created: len(f.reqs) == 1, ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+func (f *fakeHolds) LinkAudit(_ context.Context, _, callID string, auditID int64) error {
+	if f.linked == nil {
+		f.linked = map[string]int64{}
+	}
+	f.linked[callID] = auditID
+	return nil
+}
+
+func TestRiskGate(t *testing.T) {
+	ctx := context.Background()
+	high := func() *pipeline.Call {
+		c := call("reset", `{"email":"a@b.c"}`)
+		c.TraceID = "tr"
+		(pipeline.TenantScope{}).Run(ctx, c)
+		c.Entry = &tools.Entry{Tool: store.Tool{Name: "reset", Risk: "high"}}
+		return c
+	}
+	t.Run("low risk carries on and holds nothing", func(t *testing.T) {
+		holds := &fakeHolds{}
 		c := call("echo", `{}`)
-		c.Entry = &tools.Entry{Tool: store.Tool{Name: "x", Risk: risk}}
-		if got := (pipeline.RiskGate{}).Run(context.Background(), c); got.Decided() {
-			t.Fatalf("risk %s decided %q", risk, got.Code)
+		c.Entry = &tools.Entry{Tool: store.Tool{Name: "echo", Risk: "low"}}
+		if got := (pipeline.RiskGate{Holds: holds}).Run(ctx, c); got.Decided() || len(holds.reqs) != 0 {
+			t.Fatalf("low risk decided %q, %d holds", got.Code, len(holds.reqs))
 		}
+	})
+	t.Run("high risk is held with its exact args", func(t *testing.T) {
+		holds := &fakeHolds{}
+		c := high()
+		got := (pipeline.RiskGate{Holds: holds}).Run(ctx, c)
+		if got.Code != pipeline.PendingApproval || c.Hold == nil || c.Hold.CallID != "call-1" {
+			t.Fatalf("got %+v hold %+v", got, c.Hold)
+		}
+		r := holds.reqs[0]
+		if r.Tenant != "acme" || r.AgentID != "a1" || r.Tool != "reset" || string(r.Args) != `{"email":"a@b.c"}` || r.TraceID != "tr" {
+			t.Fatalf("hold request %+v", r)
+		}
+	})
+	t.Run("no approval store fails closed", func(t *testing.T) {
+		if got := (pipeline.RiskGate{}).Run(ctx, high()); got.Code != pipeline.Error {
+			t.Fatalf("got %q", got.Code)
+		}
+	})
+	t.Run("store error fails closed", func(t *testing.T) {
+		if got := (pipeline.RiskGate{Holds: &fakeHolds{err: errors.New("db")}}).Run(ctx, high()); got.Code != pipeline.Error {
+			t.Fatalf("got %q", got.Code)
+		}
+	})
+}
+
+// A high-risk tool never runs from the pipeline, even with the risk gate left out.
+func TestExecuteRefusesHighRisk(t *testing.T) {
+	ran := false
+	c := call("reset", `{}`)
+	c.Entry = &tools.Entry{Tool: store.Tool{Risk: "high"}, Run: func(context.Context, retrieval.Scope, json.RawMessage) (any, error) {
+		ran = true
+		return nil, nil
+	}}
+	if got := (pipeline.Execute{}).Run(context.Background(), c); got.Code != pipeline.Error || ran {
+		t.Fatalf("got %q, ran=%v", got.Code, ran)
+	}
+}
+
+func TestPipelineHoldsHighRisk(t *testing.T) {
+	ran := false
+	rows := []store.Tool{{Name: "reset", Description: "r", Risk: "high", Enabled: true,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"email":{"type":"string"}},"additionalProperties":false}`)}}
+	reg, err := tools.NewRegistry(rows, map[string]tools.Func{"reset": func(context.Context, retrieval.Scope, json.RawMessage) (any, error) {
+		ran = true
+		return "done", nil
+	}}, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holds, sink := &fakeHolds{}, &memAudit{}
+	p := pipeline.New(reg, fakeGrants{"acme/a1/reset": true}, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 600, Burst: 10}}, holds, sink, quiet)
+	for i := range 2 {
+		out := p.Run(context.Background(), call("reset", `{"email":"x@y.z"}`))
+		if out.Code != pipeline.PendingApproval || out.Stage != "risk" || out.Hold == nil || out.Result != nil {
+			t.Fatalf("call %d: %s at %s hold=%v", i, out.Code, out.Stage, out.Hold)
+		}
+		e := sink.events[i]
+		if e.Decision != "PENDING_APPROVAL" || e.CallID == nil || *e.CallID != "call-1" {
+			t.Fatalf("audit row %+v", e)
+		}
+	}
+	if ran {
+		t.Fatal("a held call executed")
+	}
+	// Only the request that created the hold is linked to it.
+	if holds.linked["call-1"] != 1 {
+		t.Fatalf("linked %v", holds.linked)
 	}
 }
 
@@ -288,7 +390,7 @@ func TestPipelineAlwaysAudits(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := &memAudit{}
-			p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: tc.limit}, sink, quiet)
+			p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: tc.limit}, nil, sink, quiet)
 			c := call(tc.tool, tc.args)
 			c.TraceID = "trace-1"
 			c.AuthUS = 250
@@ -316,7 +418,7 @@ func TestPipelineAlwaysAudits(t *testing.T) {
 	}
 
 	t.Run("no audit, no result", func(t *testing.T) {
-		p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 60, Burst: 5}}, &memAudit{fail: true}, quiet)
+		p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 60, Burst: 5}}, nil, &memAudit{fail: true}, quiet)
 		out := p.Run(context.Background(), call("echo", `{"q":"x"}`))
 		if out.Code != pipeline.Error || out.Result != nil {
 			t.Fatalf("got %s with result %v", out.Code, out.Result)

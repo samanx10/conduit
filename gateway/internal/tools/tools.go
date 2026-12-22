@@ -3,7 +3,8 @@
 // The registry is the tools table, read once at startup, with each input
 // schema compiled once (stage 4 validates every call against it). A tool is
 // callable only if it is enabled in the table AND has an implementation here;
-// a row without code (reset_password until Phase 4) is never offered.
+// a row without code is never offered. System tools (get_call_status) live in
+// code only and every agent has them (see AddSystem).
 package tools
 
 import (
@@ -15,6 +16,7 @@ import (
 	"log/slog"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -36,6 +38,23 @@ type Entry struct {
 	store.Tool
 	Schema *jsonschema.Schema
 	Run    Func
+	// System tools are offered to every agent without a grant.
+	System bool
+}
+
+type callerKey struct{}
+
+// WithCaller puts the calling agent's id in ctx. The scope carries the tenant;
+// a tool that reads the caller's own records (get_call_status) needs the
+// agent too. Set by the pipeline's execute stage and by approvals.
+func WithCaller(ctx context.Context, agentID string) context.Context {
+	return context.WithValue(ctx, callerKey{}, agentID)
+}
+
+// Caller is the agent id WithCaller stored, or "".
+func Caller(ctx context.Context) string {
+	id, _ := ctx.Value(callerKey{}).(string)
+	return id
 }
 
 type Registry struct{ entries map[string]*Entry }
@@ -70,6 +89,33 @@ func compile(name string, raw json.RawMessage) (*jsonschema.Schema, error) {
 		return nil, err
 	}
 	return c.Compile(url)
+}
+
+// AddSystem registers a code-only tool every agent may call without a grant.
+// It still passes the other pipeline stages (validate, rate limit, audit).
+func (r *Registry) AddSystem(t store.Tool, run Func) error {
+	if _, dup := r.entries[t.Name]; dup {
+		return fmt.Errorf("tool %s: already registered", t.Name)
+	}
+	schema, err := compile(t.Name, t.InputSchema)
+	if err != nil {
+		return fmt.Errorf("tool %s: %w", t.Name, err)
+	}
+	t.Enabled = true
+	r.entries[t.Name] = &Entry{Tool: t, Schema: schema, Run: run, System: true}
+	return nil
+}
+
+// SystemNames are the tools every agent has.
+func (r *Registry) SystemNames() []string {
+	var out []string
+	for n, e := range r.entries {
+		if e.System {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Get returns a callable tool (enabled and implemented).
@@ -121,7 +167,7 @@ func summarise(ve *jsonschema.ValidationError) string {
 		if loc == "" {
 			loc = "/"
 		}
-		parts = append(parts, loc+": "+unit.Error.String())
+		parts = append(parts, loc+": "+describe(unit))
 		if len(parts) == 3 {
 			break
 		}
@@ -132,12 +178,34 @@ func summarise(ve *jsonschema.ValidationError) string {
 	return strings.Join(parts, "; ")
 }
 
-// Builtins are the Phase 3 tools.
+// Keywords whose library message quotes the offending value. Echoing a
+// caller's input back is a reflection channel (and the audit row stores the
+// reason), so these get a message that names only the rule.
+var valueQuotingKeywords = map[string]string{
+	"pattern": "does not match the required pattern",
+	"format":  "is not in the required format",
+	"const":   "is not the allowed value",
+	"enum":    "is not one of the allowed values",
+}
+
+func describe(unit jsonschema.OutputUnit) string {
+	loc := unit.KeywordLocation
+	if i := strings.LastIndex(loc, "/"); i >= 0 {
+		if msg, ok := valueQuotingKeywords[loc[i+1:]]; ok {
+			return msg
+		}
+	}
+	return unit.Error.String()
+}
+
+// Builtins are the tools with a registry row. reset_password is high risk:
+// the pipeline never runs it, only an approval does (internal/approvals).
 func Builtins(repo *retrieval.Repository, pool *pgxpool.Pool) map[string]Func {
 	return map[string]Func{
 		"search_documents": searchDocuments(repo),
 		"get_passage":      getPassage(repo),
 		"lookup_user":      lookupUser(pool),
+		"reset_password":   resetPassword(pool),
 	}
 }
 
@@ -252,5 +320,45 @@ func lookupUser(pool *pgxpool.Pool) Func {
 			return nil, err
 		}
 		return u, nil
+	}
+}
+
+// PasswordReset is what reset_password returns. It never carries a password
+// or a reset code: the account service mails the link to the person.
+type PasswordReset struct {
+	Email   string    `json:"email"`
+	Status  string    `json:"status"`
+	ResetAt time.Time `json:"reset_at"`
+}
+
+// resetPassword acts on the mock account service (mock_accounts): a reset only
+// bumps a counter, so the security suites can count executions. Tenant-scoped
+// like every tool: another tenant's address is "not found".
+func resetPassword(pool *pgxpool.Pool) Func {
+	return func(ctx context.Context, scope retrieval.Scope, raw json.RawMessage) (any, error) {
+		if scope.Tenant == "" {
+			return nil, retrieval.ErrNoTenant
+		}
+		var args struct {
+			Email  string `json:"email"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, err
+		}
+		out := PasswordReset{Status: "reset_link_sent"}
+		err := pool.QueryRow(ctx, `
+			UPDATE mock_accounts SET reset_count = reset_count + 1, last_reset_at = now()
+			WHERE tenant_id = $1 AND email = lower($2)
+			RETURNING email, last_reset_at`,
+			scope.Tenant, strings.TrimSpace(args.Email),
+		).Scan(&out.Email, &out.ResetAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 }

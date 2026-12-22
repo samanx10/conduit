@@ -8,6 +8,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/audit"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/config"
@@ -31,7 +32,11 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	if err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)
 	}
-	gov := &server.Governance{Audit: audit.New(st.Pool()), Registry: registry}
+	held := approvals.New(st.Pool(), registry, st, cfg.ApprovalTTL, log)
+	if err := registry.AddSystem(approvals.StatusToolDef, held.StatusTool()); err != nil {
+		return nil, nil, fmt.Errorf("tool registry: %w", err)
+	}
+	gov := &server.Governance{Audit: audit.New(st.Pool()), Registry: registry, Approvals: held}
 
 	var key *auth.AgentKey
 	switch {
@@ -65,12 +70,12 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 		Store: ratelimit.NewRedis(rdb),
 		Limit: ratelimit.Limit{PerMinute: cfg.RateLimitPerMinute, Burst: cfg.RateLimitBurst},
 	}
-	pipe := pipeline.New(registry, st, limiter, gov.Audit, log)
+	pipe := pipeline.New(registry, st, limiter, held, gov.Audit, log)
 	authn := pipeline.Authenticator{Tokens: tokens, Agents: st}
 
 	gov.Tokens, gov.Key = tokens, key
 	gov.MCP = http.Handler(mcp.New(authn, st, registry, pipe, log))
 	log.Info("governed tool path ready", "tools", registry.Names(), "agent_kid", key.KeyID(),
-		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst)
+		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst, "approval_ttl", cfg.ApprovalTTL)
 	return gov, func() { _ = rdb.Close() }, nil
 }

@@ -176,6 +176,13 @@ func (r *Repository) vector(ctx context.Context, scope Scope, text string, limit
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
+	// A query with no terms ("*", punctuation) embeds to the zero vector, whose
+	// cosine distance to everything is NaN: no direction, so no vector hits,
+	// the same as the keyword channel's empty tsquery. (A NaN score also can't
+	// be encoded as JSON, which made /v1/search answer 200 with an empty body.)
+	if isZero(vectors[0]) {
+		return nil, nil
+	}
 	hits, err := r.scopedQuery(ctx, scope, `
 		SELECT id, document_id, title, text, page, section, 1 - (embedding <=> $3) AS score
 		FROM visible
@@ -257,3 +264,12 @@ func (r *Repository) scopedQuery(ctx context.Context, scope Scope, sql string, a
 
 // ChunkID formats the public citation id. Both languages depend on this shape.
 func ChunkID(id int64) string { return fmt.Sprintf("c_%d", id) }
+
+func isZero(v []float32) bool {
+	for _, x := range v {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}

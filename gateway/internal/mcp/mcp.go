@@ -3,7 +3,8 @@
 // proved).
 //
 // Each request gets a server that holds only the tools this agent is granted,
-// so tools/list is the grant table and nothing else. Every tools/call, granted
+// so tools/list is the grant table, plus the system tools every agent has
+// (get_call_status, for polling its own held calls). Every tools/call, granted
 // or not, is intercepted and sent through the eight-stage pipeline, so an
 // ungranted call is a DENIED with an audit row, not an SDK "unknown tool".
 //
@@ -43,7 +44,7 @@ type Handler struct {
 }
 
 func New(authn pipeline.Authenticator, grants GrantLister, registry *tools.Registry, pipe *pipeline.Pipeline, log *slog.Logger) *Handler {
-	h := &Handler{auth: authn, grants: grants, registry: registry, pipe: pipe, log: log, version: "0.3.0"}
+	h := &Handler{auth: authn, grants: grants, registry: registry, pipe: pipe, log: log, version: "0.4.0"}
 	h.inner = sdk.NewStreamableHTTPHandler(h.serverFor, &sdk.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -111,6 +112,7 @@ func (h *Handler) serverFor(r *http.Request) *sdk.Server {
 		h.log.Error("mcp grants", "error", err, "agent", e.agent.ID)
 		names = nil
 	}
+	names = append(names, h.registry.SystemNames()...)
 	for _, name := range names {
 		entry, ok := h.registry.Get(name)
 		if !ok {
@@ -156,6 +158,12 @@ const (
 	codeInternal = "INTERNAL"
 )
 
+// toResult turns an outcome into what the model sees. A held call is a tool
+// error (the action did not happen) with code PENDING_APPROVAL and the call_id
+// to poll with get_call_status, in the body and in _meta:
+//
+//	{"code":"PENDING_APPROVAL","message":"held for human approval","audit_id":42,
+//	 "call_id":"<uuid>","status":"pending","expires_at":"<RFC 3339>"}
 func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 	meta := sdk.Meta{"conduit/decision": string(out.Code), "conduit/audit_id": out.AuditID}
 	if out.Code == pipeline.Allowed && out.Err == nil {
@@ -178,6 +186,12 @@ func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 		code, message = codeInternal, "the gateway could not complete this call"
 	}
 	payload := map[string]any{"code": code, "message": message, "audit_id": out.AuditID}
+	if out.Code == pipeline.PendingApproval && out.Hold != nil {
+		payload["call_id"] = out.Hold.CallID
+		payload["status"] = "pending"
+		payload["expires_at"] = out.Hold.ExpiresAt.UTC().Format(time.RFC3339)
+		meta["conduit/call_id"] = out.Hold.CallID
+	}
 	body, _ := json.Marshal(payload)
 	return &sdk.CallToolResult{
 		Meta:              meta,

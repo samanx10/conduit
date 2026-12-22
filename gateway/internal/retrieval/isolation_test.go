@@ -189,3 +189,23 @@ func TestHybridFindsWhatEachChannelFinds(t *testing.T) {
 		t.Fatalf("got %v, %v", hs, err)
 	}
 }
+
+// A query with no terms embeds to the zero vector. It must return no hits
+// rather than NaN scores (which also broke JSON encoding of /v1/search).
+func TestTermlessQueryReturnsNoVectorHits(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	for _, q := range []string{"*", "!!!", "--"} {
+		for _, mode := range []retrieval.Mode{retrieval.ModeVector, retrieval.ModeHybrid} {
+			hits, err := f.repo.Search(ctx, retrieval.Scope{Tenant: f.acme}, retrieval.Query{Text: q, Mode: mode})
+			if err != nil {
+				t.Fatalf("%q %s: %v", q, mode, err)
+			}
+			for _, h := range hits {
+				if h.Score != h.Score { // NaN
+					t.Fatalf("%q %s: NaN score", q, mode)
+				}
+			}
+		}
+	}
+}

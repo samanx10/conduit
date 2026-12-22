@@ -28,6 +28,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/audit"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/embed"
@@ -58,9 +59,17 @@ type env struct {
 	emailA   string
 	emailB   string
 	stopHTTP func()
+
+	approvals *approvals.Service
 }
 
 func newEnv(t *testing.T, limit ratelimit.Limit) *env {
+	t.Helper()
+	return newEnvTTL(t, limit, time.Hour)
+}
+
+// newEnvTTL sets how long a held call waits (the expiry tests use a second).
+func newEnvTTL(t *testing.T, limit ratelimit.Limit, ttl time.Duration) *env {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -80,6 +89,9 @@ func newEnv(t *testing.T, limit ratelimit.Limit) *env {
 	e.chunkB = e.seedTenant(embedder, e.tenantB, "Refund policy for the other tenant. "+canary+"-TEST secret partner terms.")
 	e.emailA, e.emailB = "ann@"+e.tenantA+".example", "bob@"+e.tenantB+".example"
 	for tenant, email := range map[string]string{e.tenantA: e.emailA, e.tenantB: e.emailB} {
+		if _, err := st.Pool().Exec(ctx, `INSERT INTO mock_accounts (tenant_id, email) VALUES ($1, $2)`, tenant, email); err != nil {
+			t.Fatal(err)
+		}
 		name := "Ann"
 		if tenant == e.tenantB {
 			name = "Bob " + canary
@@ -103,8 +115,13 @@ func newEnv(t *testing.T, limit ratelimit.Limit) *env {
 		t.Fatal(err)
 	}
 	e.tokens = auth.NewAgentTokens(key, "conduit-gateway", "conduit", 5*time.Minute)
+	held := approvals.New(st.Pool(), registry, st, ttl, log)
+	if err := registry.AddSystem(approvals.StatusToolDef, held.StatusTool()); err != nil {
+		t.Fatal(err)
+	}
+	e.approvals = held
 	auditLog := audit.New(st.Pool())
-	pipe := pipeline.New(registry, st, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: limit}, auditLog, log)
+	pipe := pipeline.New(registry, st, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: limit}, held, auditLog, log)
 	handler := mcp.New(pipeline.Authenticator{Tokens: e.tokens, Agents: st}, st, registry, pipe, log)
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -117,7 +134,7 @@ func newEnv(t *testing.T, limit ratelimit.Limit) *env {
 	verifier := auth.NewHumanVerifier(auth.StaticKeySet{Set: set}, humanIssuer, "conduit-api", "tenant")
 
 	api := server.New(st, verifier, repo, log, nil)
-	api.SetGovernance(&server.Governance{Tokens: e.tokens, Key: key, MCP: handler, Audit: auditLog, Registry: registry})
+	api.SetGovernance(&server.Governance{Tokens: e.tokens, Key: key, MCP: handler, Audit: auditLog, Registry: registry, Approvals: held})
 	srv := httptest.NewServer(api.Handler())
 	t.Cleanup(srv.Close)
 	e.url = srv.URL
@@ -285,18 +302,22 @@ func TestToolsListIsTheGrantTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 1 || res.Tools[0].Name != "search_documents" {
-		names := []string{}
+	names := func(res *sdk.ListToolsResult) string {
+		out := []string{}
 		for _, tl := range res.Tools {
-			names = append(names, tl.Name)
+			out = append(out, tl.Name)
 		}
-		t.Fatalf("tools/list = %v, want only search_documents", names)
+		return strings.Join(out, ",")
+	}
+	// The grant table, plus get_call_status, which every agent has.
+	if got := names(res); got != "get_call_status,search_documents" {
+		t.Fatalf("tools/list = %v", got)
 	}
 
 	none := e.createAgent(e.tenantA)
 	res, err = e.session(e.agentToken(none)).ListTools(context.Background(), nil)
-	if err != nil || len(res.Tools) != 0 {
-		t.Fatalf("agent with no grants sees %d tools (%v)", len(res.Tools), err)
+	if err != nil || names(res) != "get_call_status" {
+		t.Fatalf("agent with no grants sees %v (%v)", names(res), err)
 	}
 }
 

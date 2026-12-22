@@ -67,6 +67,8 @@ type Call struct {
 	Scope  retrieval.Scope
 	Entry  *tools.Entry
 	Result any
+	// Hold is set by the risk gate when a high-risk call is parked.
+	Hold *Hold
 }
 
 type Stage interface {
@@ -78,6 +80,7 @@ type Outcome struct {
 	Decision
 	Stage   string
 	Result  any
+	Hold    *Hold
 	AuditID int64
 	StageUS map[string]int64
 	TotalUS int64
@@ -86,11 +89,13 @@ type Outcome struct {
 type Pipeline struct {
 	stages []Stage
 	audit  Auditor
+	holds  Holder
 	log    *slog.Logger
 }
 
-// New wires the stages in their fixed order.
-func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, auditor Auditor, log *slog.Logger) *Pipeline {
+// New wires the stages in their fixed order. holds is where the risk gate
+// parks high-risk calls; nil makes every high-risk call fail closed.
+func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, holds Holder, auditor Auditor, log *slog.Logger) *Pipeline {
 	return &Pipeline{
 		stages: []Stage{
 			Authenticate{},
@@ -98,10 +103,11 @@ func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, auditor
 			Grant{Registry: registry, Grants: grants},
 			Validate{},
 			limiter,
-			RiskGate{},
+			RiskGate{Holds: holds},
 			Execute{},
 		},
 		audit: auditor,
+		holds: holds,
 		log:   log,
 	}
 }
@@ -136,6 +142,9 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	if out.Code == Allowed && out.Err == nil {
 		out.Result = call.Result
 	}
+	if out.Code == PendingApproval {
+		out.Hold = call.Hold
+	}
 	out.TotalUS = time.Since(start).Microseconds() + call.AuthUS
 
 	// Stage 8.
@@ -146,8 +155,16 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 		// No audit row, no result: a governed call that left no trace did not happen.
 		out.Decision = Decision{Code: Error, Reason: "audit unavailable", Err: err}
 		out.Result = nil
+		out.Hold = nil
 	}
 	out.AuditID = id
 	out.StageUS["audit"] = time.Since(t).Microseconds()
+
+	if out.Hold != nil && out.Hold.Created && p.holds != nil {
+		if err := p.holds.LinkAudit(context.WithoutCancel(ctx), call.Scope.Tenant, out.Hold.CallID, id); err != nil {
+			// The hold and its audit row both exist; only the back-link is missing.
+			p.log.Error("link held call to its audit row", "error", err, "call_id", out.Hold.CallID)
+		}
+	}
 	return out
 }

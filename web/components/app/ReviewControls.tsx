@@ -3,6 +3,7 @@
 import { useActionState, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import type { FormAction } from "@/lib/action-state";
 
 /**
@@ -20,6 +21,10 @@ export function ReviewControls({ action, callId }: { action: FormAction; callId:
       {confirming ? (
         <>
           <p className="w-full text-sm text-fg">Reject this call? The agent gets REJECTED and it never runs.</p>
+          <label className="flex w-full max-w-md flex-col gap-1 text-xs text-muted">
+            Reason (optional; the agent can read it)
+            <Input name="reason" maxLength={500} placeholder="Not requested by the account owner" />
+          </label>
           <Button variant="danger" disabled={pending} name="decision" value="rejected">
             Confirm rejection
           </Button>

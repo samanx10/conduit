@@ -79,9 +79,11 @@ def mcp_status(gateway, token: str | None) -> int:
 
 def test_tools_list_is_the_grant_table(gateway):
     agent = create_agent(gateway, "acme", "search_documents")
-    assert list_tools(gateway, agent_token(gateway, agent)) == ["search_documents"]
+    # The grant table, plus get_call_status, which every agent has (ADR-006).
+    tools = list_tools(gateway, agent_token(gateway, agent))
+    assert tools == ["get_call_status", "search_documents"]
     nothing = create_agent(gateway, "acme")
-    assert list_tools(gateway, agent_token(gateway, nothing)) == []
+    assert list_tools(gateway, agent_token(gateway, nothing)) == ["get_call_status"]
 
 
 def test_refusals_carry_the_code_and_leave_an_audit_row(gateway):

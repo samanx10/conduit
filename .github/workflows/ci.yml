@@ -145,6 +145,11 @@ jobs:
       - name: MCP latency (100 calls)
         working-directory: evals
         run: uv run python governance/latency.py
+      # Prompt injection (attack success rate) and the globex canary, as tables.
+      # pytest above already asserts them; this prints the numbers in the log.
+      - name: security suites
+        working-directory: evals
+        run: uv run python security/run.py
 
   web:
     runs-on: ubuntu-latest

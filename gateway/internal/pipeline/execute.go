@@ -10,12 +10,19 @@ import (
 // Stage 7: execute. The tool gets the scope built in stage 2 and arguments
 // that passed stage 4. A "not found" is an allowed call with an empty answer;
 // anything else is the gateway's error and is not shown to the caller.
+//
+// A high-risk tool never runs here, even if a misconfigured pipeline skipped
+// the risk gate: it runs only from an approval (internal/approvals).
 type Execute struct{}
 
 func (Execute) Name() string { return "execute" }
 
 func (Execute) Run(ctx context.Context, call *Call) Decision {
-	result, err := call.Entry.Run(ctx, call.Scope, call.Args)
+	if call.Entry.Risk == "high" {
+		return Decision{Code: Error, Reason: "high-risk tool reached execute without an approval",
+			Err: errors.New("risk gate bypassed")}
+	}
+	result, err := call.Entry.Run(tools.WithCaller(ctx, call.Agent.ID), call.Scope, call.Args)
 	if errors.Is(err, tools.ErrNotFound) {
 		return Decision{Code: Allowed, Reason: "not found", Err: err}
 	}

@@ -47,7 +47,7 @@ async function AgentList({ gatewayUrl }: { gatewayUrl: string }) {
       <EmptyState
         icon={<Bot />}
         title="No agents yet"
-        description="Create one above, then grant it tools on the Grants page. Until then it can authenticate but sees an empty tools/list."
+        description="Create one above, then grant it tools on the Grants page. Until then its tools/list holds only get_call_status, for polling its own held calls."
       />
     );
   }

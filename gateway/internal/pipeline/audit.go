@@ -9,7 +9,9 @@ import (
 
 // Stage 8: audit. Runs for every call that got past authentication (an
 // unauthenticated request has no tenant to file it under and is a 401 at the
-// edge). Arguments are redacted and capped before they are stored.
+// edge). Arguments are redacted and capped before they are stored. A held
+// call's row carries its call_id, so the request, the decision and the
+// execution can be read together.
 type Auditor interface {
 	Write(ctx context.Context, e audit.Event) (int64, error)
 }
@@ -36,6 +38,9 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 	}
 	if call.TraceID != "" {
 		e.TraceID = &call.TraceID
+	}
+	if out.Hold != nil {
+		e.CallID = &out.Hold.CallID
 	}
 	// The audit write must not be lost because the caller hung up mid-call.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

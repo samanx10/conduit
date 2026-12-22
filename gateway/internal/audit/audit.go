@@ -15,27 +15,42 @@ import (
 )
 
 type Event struct {
-	ID       int64            `json:"id"`
-	TenantID string           `json:"tenant_id"`
-	AgentID  string           `json:"agent_id"`
-	Tool     string           `json:"tool"`
-	Args     json.RawMessage  `json:"args"`
-	Decision string           `json:"decision"`
-	Stage    string           `json:"stage"`
-	Reason   *string          `json:"reason"`
-	Error    *string          `json:"error"`
-	TraceID  *string          `json:"trace_id"`
-	StageUS  map[string]int64 `json:"stage_us"`
-	TotalUS  int64            `json:"total_us"`
-	Created  time.Time        `json:"created_at"`
+	ID       int64           `json:"id"`
+	TenantID string          `json:"tenant_id"`
+	AgentID  string          `json:"agent_id"`
+	Tool     string          `json:"tool"`
+	Args     json.RawMessage `json:"args"`
+	Decision string          `json:"decision"`
+	Stage    string          `json:"stage"`
+	Reason   *string         `json:"reason"`
+	Error    *string         `json:"error"`
+	TraceID  *string         `json:"trace_id"`
+	// CallID links the rows of one held call (request, decision, execution).
+	CallID *string `json:"call_id"`
+	// Actor is the person who decided a held call; nil for an agent's own call.
+	Actor   *string          `json:"actor"`
+	StageUS map[string]int64 `json:"stage_us"`
+	TotalUS int64            `json:"total_us"`
+	Created time.Time        `json:"created_at"`
 }
 
 type Log struct{ pool *pgxpool.Pool }
 
 func New(pool *pgxpool.Pool) *Log { return &Log{pool: pool} }
 
+// Querier is a pool or a transaction: a decision on a held call writes its
+// audit row in the same transaction as the decision.
+type Querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // Write appends one event and returns its id.
 func (l *Log) Write(ctx context.Context, e Event) (int64, error) {
+	return WriteWith(ctx, l.pool, e)
+}
+
+// WriteWith appends one event through q.
+func WriteWith(ctx context.Context, q Querier, e Event) (int64, error) {
 	stages, err := json.Marshal(e.StageUS)
 	if err != nil {
 		return 0, err
@@ -45,11 +60,13 @@ func (l *Log) Write(ctx context.Context, e Event) (int64, error) {
 		args = e.Args
 	}
 	var id int64
-	err = l.pool.QueryRow(ctx, `
-		INSERT INTO audit_events (tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id, stage_us, total_us)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	err = q.QueryRow(ctx, `
+		INSERT INTO audit_events (tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id,
+			stage_us, total_us, call_id, actor)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id`,
 		e.TenantID, e.AgentID, e.Tool, args, e.Decision, e.Stage, e.Reason, e.Error, e.TraceID, stages, e.TotalUS,
+		e.CallID, e.Actor,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("audit write: %w", err)
@@ -62,6 +79,7 @@ type Filter struct {
 	Tool     string
 	Decision string
 	TraceID  string
+	CallID   string
 	Since    *time.Time
 	Until    *time.Time
 	// Cursor is the id of the last row of the previous page; rows come newest first.
@@ -96,6 +114,9 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 	if f.TraceID != "" {
 		add("trace_id = ?", f.TraceID)
 	}
+	if f.CallID != "" {
+		add("call_id::text = ?", f.CallID)
+	}
 	if f.Since != nil {
 		add("created_at >= ?", *f.Since)
 	}
@@ -106,7 +127,7 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 		add("id < ?", f.Cursor)
 	}
 	args = append(args, limit+1)
-	query := `SELECT id, tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id, stage_us, total_us, created_at
+	query := `SELECT id, tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id, call_id, actor, stage_us, total_us, created_at
 		FROM audit_events WHERE ` + strings.Join(where, " AND ") + ` ORDER BY id DESC LIMIT $` + strconv.Itoa(len(args))
 
 	rows, err := l.pool.Query(ctx, query, args...)
@@ -117,7 +138,7 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 		var e Event
 		var args, stages []byte
 		err := row.Scan(&e.ID, &e.TenantID, &e.AgentID, &e.Tool, &args, &e.Decision, &e.Stage, &e.Reason, &e.Error,
-			&e.TraceID, &stages, &e.TotalUS, &e.Created)
+			&e.TraceID, &e.CallID, &e.Actor, &stages, &e.TotalUS, &e.Created)
 		if err != nil {
 			return e, err
 		}

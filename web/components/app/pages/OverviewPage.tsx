@@ -7,6 +7,7 @@ import { GatewayUnreachable, NoDocuments } from "@/components/app/pages/Document
 import type { WorkspaceUser } from "@/components/app/WorkspaceGate";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { pendingApprovals } from "@/lib/approvals";
 import { listDocuments } from "@/lib/documents";
 import { formatCount } from "@/lib/format";
 import { product } from "@/lib/product";
@@ -25,7 +26,32 @@ export function OverviewPage({ user, sampleRequested }: { user: WorkspaceUser; s
           <Corpus sampleRequested={sampleRequested} />
         </Suspense>
       </Section>
+      <Section title="Approvals" description="High-risk tool calls held at the risk gate until a person decides.">
+        <Suspense fallback={<Skeleton className="h-16 w-full" />}>
+          <PendingApprovals />
+        </Suspense>
+      </Section>
     </>
+  );
+}
+
+async function PendingApprovals() {
+  const result = await pendingApprovals();
+  if (!result.ok) {
+    return <p className="text-sm text-muted">Couldn&apos;t read the approvals inbox ({result.error}).</p>;
+  }
+  return (
+    <div className="flex flex-col gap-6">
+      <StatStrip stats={[{ label: "Waiting for a decision", value: formatCount(result.data) }]} />
+      <div>
+        <Button asChild size="sm">
+          <Link href="/app/approvals">
+            {result.data > 0 ? "Review held calls" : "Open approvals"}
+            <ArrowRight />
+          </Link>
+        </Button>
+      </div>
+    </div>
   );
 }
 

@@ -50,6 +50,9 @@ type Config struct {
 	RedisURL             string
 	RateLimitPerMinute   int
 	RateLimitBurst       int
+
+	// Approvals (Phase 4): how long a held high-risk call waits for a person.
+	ApprovalTTL time.Duration // APPROVAL_TTL, default 24h
 }
 
 func Load() (Config, error) {
@@ -87,6 +90,9 @@ func Load() (Config, error) {
 	}
 	if c.RateLimitBurst, err = strconv.Atoi(env("RATE_LIMIT_BURST", "20")); err != nil || c.RateLimitBurst <= 0 {
 		return Config{}, fmt.Errorf("RATE_LIMIT_BURST must be a positive integer")
+	}
+	if c.ApprovalTTL, err = time.ParseDuration(env("APPROVAL_TTL", "24h")); err != nil || c.ApprovalTTL < time.Second {
+		return Config{}, fmt.Errorf("APPROVAL_TTL must be a duration of at least 1s")
 	}
 	return c, nil
 }
