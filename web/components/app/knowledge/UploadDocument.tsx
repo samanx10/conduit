@@ -55,6 +55,7 @@ export function UploadDocument() {
         accept={ACCEPT}
         className="sr-only"
         id="document-upload"
+        aria-label="Upload document"
         disabled={pending}
         onChange={(e) => {
           const file = e.target.files?.[0];

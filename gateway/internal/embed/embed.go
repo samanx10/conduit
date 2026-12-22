@@ -13,8 +13,8 @@ import (
 	"unicode"
 )
 
-// Embedder is the seam Vertex AI slots into later: same interface, a model name
-// in the settings row, and a re-embed of the corpus.
+// Embedder is the seam another embeddings model slots into (deferred, ADR-007):
+// same interface, a model name in the settings row, and a re-embed of the corpus.
 type Embedder interface {
 	Model() string
 	Dim() int

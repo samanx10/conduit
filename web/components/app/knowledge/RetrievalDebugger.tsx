@@ -144,7 +144,7 @@ function Results({
               )}
             >
               <header className="flex items-baseline justify-between gap-2 border-b border-line px-3 py-2.5">
-                <h3 className="text-13 font-medium text-fg">{col.label}</h3>
+                <h2 className="text-13 font-medium text-fg">{col.label}</h2>
                 <span className="font-mono text-2xs text-dim">{col.note}</span>
               </header>
               {list === null ? (
@@ -229,7 +229,8 @@ function Row({
         <span className="min-w-0">
           <span className="block truncate text-13 text-fg">{hit.title}</span>
           <span className="block truncate text-2xs text-muted">{hit.section ?? hit.chunk_id}</span>
-          <span className="mt-0.5 flex justify-between gap-2 font-mono text-2xs text-dim">
+          {/* Muted, not dim, on the selected row: dim is 4.4:1 on accent-soft. */}
+          <span className={cn("mt-0.5 flex justify-between gap-2 font-mono text-2xs", active ? "text-muted" : "text-dim")}>
             <span>{trail}</span>
             <span>{hit.score.toFixed(column === "fused" ? 4 : 3)}</span>
           </span>

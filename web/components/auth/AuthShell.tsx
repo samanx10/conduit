@@ -11,7 +11,6 @@ export function AuthShell({ children }: { children: ReactNode }) {
         <Link
           href="/"
           className="inline-flex min-h-11 items-center rounded-sm"
-          aria-label="Home"
         >
           <Logo />
         </Link>

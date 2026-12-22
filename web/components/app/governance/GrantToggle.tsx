@@ -33,7 +33,8 @@ export function GrantToggle({
         size="sm"
         variant={granted ? "secondary" : "ghost"}
         aria-pressed={granted}
-        aria-label={`${granted ? "Remove" : "Grant"} ${tool} for ${agentName}`}
+        // The name starts with the visible text (WCAG 2.5.3); aria-pressed says whether it is on.
+        aria-label={`${granted ? "Granted" : "Grant"} ${tool} for ${agentName}`}
         disabled={pending || disabled}
         className={cn(
           "min-w-28 justify-start font-mono text-xs",

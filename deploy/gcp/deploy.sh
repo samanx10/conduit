@@ -23,6 +23,30 @@ NUM=$(gcloud projects describe "$PROJECT_ID" --format 'value(projectNumber)')
 GATEWAY_URL="https://$GATEWAY_SERVICE-$NUM.$REGION.run.app"
 WEB_URL="${WEB_URL_OVERRIDE:-https://$WEB_SERVICE-$NUM.$REGION.run.app}"
 
+# Uploads: STORAGE=s3 adds the bucket settings (config.sh) and its key pair (secrets) to
+# the gateway, and the read side to the ingest job. UNTESTED like the rest of this file.
+GATEWAY_ENV="AUTH_JWKS_URL=$WEB_URL/api/auth/jwks,AUTH_ISSUER=$WEB_URL,CORS_ORIGINS=$WEB_URL"
+GATEWAY_SECRETS="DATABASE_URL=conduit-db-url:latest"
+INGEST_ENV=""
+INGEST_SECRETS="DATABASE_URL=conduit-db-url:latest"
+if [[ "$STORAGE" == "s3" ]]; then
+  [[ -n "$S3_BUCKET" ]] || { echo "STORAGE=s3 needs S3_BUCKET (config.sh)."; exit 1; }
+  for s in conduit-s3-access-key-id conduit-s3-secret-access-key; do
+    gcloud secrets describe "$s" >/dev/null 2>&1 || { echo "STORAGE=s3 needs secret $s (run setup.sh)."; exit 1; }
+  done
+  s3_env="S3_ENDPOINT=$S3_ENDPOINT,S3_REGION=$S3_REGION,S3_PATH_STYLE=$S3_PATH_STYLE"
+  s3_secrets="AWS_ACCESS_KEY_ID=conduit-s3-access-key-id:latest,AWS_SECRET_ACCESS_KEY=conduit-s3-secret-access-key:latest"
+  GATEWAY_ENV+=",STORAGE=s3,S3_BUCKET=$S3_BUCKET,$s3_env"
+  [[ -n "$S3_PREFIX" ]] && GATEWAY_ENV+=",S3_PREFIX=$S3_PREFIX"
+  GATEWAY_SECRETS+=",$s3_secrets"
+  INGEST_ENV="$s3_env"
+  INGEST_SECRETS+=",$s3_secrets"
+elif [[ "$STORAGE" != "local" ]]; then
+  echo "STORAGE must be local or s3, got '$STORAGE'."; exit 1
+else
+  echo "Warning: STORAGE=local. Uploads stay on one gateway instance and the ingest job can't read them."
+fi
+
 say "Building images $TAG with Cloud Build (no local Docker needed)"
 # The gateway image builds from the repo root (it bundles db/migrations), so it needs a
 # build config to point at gateway/Dockerfile. The upload honours .gitignore.
@@ -51,8 +75,8 @@ say "Deploying the gateway"
 gcloud run deploy "$GATEWAY_SERVICE" --image "$REG/gateway:$TAG" --region "$REGION" \
   --service-account "$GATEWAY_SA@$PROJECT_ID.iam.gserviceaccount.com" \
   --add-cloudsql-instances "$CONN" \
-  --set-secrets DATABASE_URL=conduit-db-url:latest \
-  --set-env-vars "AUTH_JWKS_URL=$WEB_URL/api/auth/jwks,AUTH_ISSUER=$WEB_URL,CORS_ORIGINS=$WEB_URL" \
+  --set-secrets "$GATEWAY_SECRETS" \
+  --set-env-vars "$GATEWAY_ENV" \
   --port 8080 --allow-unauthenticated \
   --min-instances 0 --max-instances 2 --cpu 1 --memory 256Mi --concurrency 80
 
@@ -60,7 +84,8 @@ say "Deploying the ingest worker (Cloud Run job) and its schedule"
 gcloud run jobs deploy "$INGEST_JOB" --image "$REG/ingest:$TAG" --region "$REGION" \
   --service-account "$INGEST_SA@$PROJECT_ID.iam.gserviceaccount.com" \
   --set-cloudsql-instances "$CONN" \
-  --set-secrets DATABASE_URL=conduit-db-url:latest \
+  --set-secrets "$INGEST_SECRETS" \
+  ${INGEST_ENV:+--set-env-vars "$INGEST_ENV"} \
   --max-retries 1 --task-timeout 1800 --memory 1Gi
 # A job only runs when executed. Until the upload endpoint executes it on enqueue, a
 # scheduler drains the queue every 5 minutes; a crashed run leaves its job to the next

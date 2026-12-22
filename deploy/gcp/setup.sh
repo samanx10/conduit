@@ -87,7 +87,9 @@ exists gcloud secrets describe conduit-better-auth-secret ||
 say "Optional secrets (OAuth, email). Press Enter to skip any; re-run setup.sh to add later."
 for pair in GOOGLE_CLIENT_ID:conduit-google-client-id GOOGLE_CLIENT_SECRET:conduit-google-client-secret \
             GITHUB_CLIENT_ID:conduit-github-client-id GITHUB_CLIENT_SECRET:conduit-github-client-secret \
-            RESEND_API_KEY:conduit-resend-api-key; do
+            RESEND_API_KEY:conduit-resend-api-key \
+            AWS_ACCESS_KEY_ID:conduit-s3-access-key-id AWS_SECRET_ACCESS_KEY:conduit-s3-secret-access-key; do
+  # The last two are the uploads bucket's key pair (GCS: an HMAC key), for STORAGE=s3.
   var=${pair%%:*}; name=${pair##*:}
   if exists gcloud secrets describe "$name"; then echo "  $name already set"; continue; fi
   read -r -s -p "  $var (Enter to skip): " value; echo
@@ -109,6 +111,11 @@ done
 grant_secret() { exists gcloud secrets describe "$2" && gcloud secrets add-iam-policy-binding "$2" --member "serviceAccount:$1" --role roles/secretmanager.secretAccessor >/dev/null && echo "  read $2 -> $1" || true; }
 grant_secret "$GATEWAY_SA_EMAIL" conduit-db-url
 grant_secret "$INGEST_SA_EMAIL" conduit-db-url
+# The bucket's key pair: the gateway writes uploads, the worker reads them.
+for s in conduit-s3-access-key-id conduit-s3-secret-access-key; do
+  grant_secret "$GATEWAY_SA_EMAIL" "$s"
+  grant_secret "$INGEST_SA_EMAIL" "$s"
+done
 for s in conduit-db-url-web conduit-better-auth-secret conduit-google-client-id conduit-google-client-secret \
          conduit-github-client-id conduit-github-client-secret conduit-resend-api-key; do
   grant_secret "$WEB_SA_EMAIL" "$s"

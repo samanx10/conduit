@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,6 +29,8 @@ type KeyStore struct {
 	AnthropicBaseURL string
 	AnthropicModel   string
 	OpenAIModel      string
+	GeminiBaseURL    string
+	GeminiModel      string
 }
 
 func NewKeyStore(pool *pgxpool.Pool, box *secrets.Box) *KeyStore {
@@ -36,8 +39,12 @@ func NewKeyStore(pool *pgxpool.Pool, box *secrets.Box) *KeyStore {
 		AnthropicBaseURL: DefaultAnthropicBaseURL,
 		AnthropicModel:   DefaultAnthropicModel,
 		OpenAIModel:      DefaultOpenAIModel,
+		GeminiBaseURL:    DefaultGeminiBaseURL,
+		GeminiModel:      DefaultGeminiModel,
 	}
 }
+
+var geminiModel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // ErrDisabled means the gateway has no secrets key, so it can't store one.
 var ErrDisabled = errors.New("BYOK is disabled: the gateway has no CONDUIT_SECRETS_KEY")
@@ -104,6 +111,17 @@ func (k *KeyStore) Put(ctx context.Context, tenant, subject string, in KeyInput)
 		if in.Model == "" {
 			in.Model = k.AnthropicModel
 		}
+	case ProviderGemini:
+		if in.BaseURL != "" {
+			return KeyInfo{}, ErrInvalidKey{"base_url is only for openai-compatible providers"}
+		}
+		if in.Model == "" {
+			in.Model = k.GeminiModel
+		}
+		// The model name becomes a path segment of the request URL.
+		if !geminiModel.MatchString(in.Model) {
+			return KeyInfo{}, ErrInvalidKey{"gemini model names use letters, digits, '.', '-' and '_'"}
+		}
 	case ProviderOpenAI:
 		if in.Model == "" {
 			in.Model = k.OpenAIModel
@@ -116,7 +134,7 @@ func (k *KeyStore) Put(ctx context.Context, tenant, subject string, in KeyInput)
 		}
 		baseURL = &in.BaseURL
 	default:
-		return KeyInfo{}, ErrInvalidKey{"provider must be anthropic or openai"}
+		return KeyInfo{}, ErrInvalidKey{"provider must be anthropic, openai or gemini"}
 	}
 	if len(in.Model) > 128 {
 		return KeyInfo{}, ErrInvalidKey{"model name is too long"}
@@ -209,6 +227,8 @@ func (k *KeyStore) ModelFor(ctx context.Context, tenant string) (AnswerModel, er
 			u = *baseURL
 		}
 		return OpenAI{BaseURL: u, Model: model, APIKey: string(key)}, nil
+	case ProviderGemini:
+		return Gemini{BaseURL: k.GeminiBaseURL, Model: model, APIKey: string(key)}, nil
 	}
 	return nil, fmt.Errorf("unknown provider %q", provider)
 }

@@ -86,15 +86,16 @@ export function Pipeline() {
 
       <dl className="mt-8 grid gap-x-12 gap-y-6 md:grid-cols-2">
         {pipelineCalls.map((call) => (
-          <div key={call.id} className="flex gap-3.5">
-            <span
-              aria-hidden="true"
-              className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-[3px] ${call.id === "held" ? "bg-accent" : "bg-ink"}`}
-            />
-            <div>
-              <dt className="font-mono text-[0.8125rem] font-medium">{call.tool}</dt>
-              <dd className="mt-1 max-w-[30rem] text-[0.9375rem] leading-6 text-muted">{call.outcome}</dd>
-            </div>
+          // dt and dd sit directly in the item div: a dl allows one wrapper, not two.
+          <div key={call.id}>
+            <dt className="flex items-start gap-3.5 font-mono text-[0.8125rem] font-medium">
+              <span
+                aria-hidden="true"
+                className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-[3px] ${call.id === "held" ? "bg-accent" : "bg-ink"}`}
+              />
+              {call.tool}
+            </dt>
+            <dd className="mt-1 max-w-[30rem] pl-6 text-[0.9375rem] leading-6 text-muted">{call.outcome}</dd>
           </div>
         ))}
       </dl>

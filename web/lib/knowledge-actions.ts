@@ -3,7 +3,8 @@
 import { revalidatePath } from "next/cache";
 
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
-import type { Answer, ModelKey, Provider, Result, SearchDebug } from "@/lib/knowledge";
+import type { Answer, ModelKey, Result, SearchDebug } from "@/lib/knowledge";
+import { isProvider, takesBaseURL } from "@/lib/providers";
 
 // Server actions for the knowledge pages. The browser never holds the gateway
 // token: each action mints one from the session (lib/api.ts) and calls the
@@ -39,15 +40,15 @@ export async function getModelKey(): Promise<Result<ModelKey>> {
 export type KeyFormState = { error: string | null; saved: boolean };
 
 export async function saveModelKey(_prev: KeyFormState, form: FormData): Promise<KeyFormState> {
-  const provider = clean(form.get("provider")) as Provider;
+  const provider = clean(form.get("provider"));
   const apiKey = clean(form.get("api_key"));
-  if (provider !== "anthropic" && provider !== "openai") return { error: "Choose a provider.", saved: false };
+  if (!isProvider(provider)) return { error: "Choose a provider.", saved: false };
   if (apiKey.length < 8) return { error: "Paste the full API key.", saved: false };
   const body = {
     provider,
     api_key: apiKey,
     model: clean(form.get("model")),
-    base_url: provider === "openai" ? clean(form.get("base_url")) : "",
+    base_url: takesBaseURL(provider) ? clean(form.get("base_url")) : "",
   };
   const res = await apiPut<ModelKey>("/v1/settings/model-key", body);
   if (!res.ok) return { error: res.error, saved: false };

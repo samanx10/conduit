@@ -7,12 +7,22 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { clearModelKey, type KeyFormState, saveModelKey } from "@/lib/knowledge-actions";
-import type { ModelKey, Provider } from "@/lib/knowledge";
+import type { ModelKey } from "@/lib/knowledge";
+import { DEFAULT_MODEL, type Provider, PROVIDER_LABEL, takesBaseURL } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
 const PROVIDERS: { value: Provider; label: string; hint: string }[] = [
-  { value: "anthropic", label: "Anthropic", hint: "Messages API. Default model claude-sonnet-5-5." },
-  { value: "openai", label: "OpenAI-compatible", hint: "Chat completions at a base URL you choose (https)." },
+  { value: "anthropic", label: PROVIDER_LABEL.anthropic, hint: `Messages API. Default model ${DEFAULT_MODEL.anthropic}.` },
+  {
+    value: "openai",
+    label: PROVIDER_LABEL.openai,
+    hint: "Chat completions at a base URL you choose (https): OpenAI, OpenRouter, Groq, a local server.",
+  },
+  {
+    value: "gemini",
+    label: PROVIDER_LABEL.gemini,
+    hint: `Gemini API with a Google AI Studio key. Default model ${DEFAULT_MODEL.gemini}.`,
+  },
 ];
 
 /**
@@ -113,11 +123,11 @@ export function ModelKeyForm({ current }: { current: ModelKey }) {
           <Input
             id="model"
             name="model"
-            placeholder={provider === "anthropic" ? "claude-sonnet-5-5" : "gpt-4.1-mini"}
+            placeholder={DEFAULT_MODEL[provider]}
             className="font-mono"
           />
         </div>
-        {provider === "openai" ? (
+        {takesBaseURL(provider) ? (
           <div className="flex flex-col gap-1.5">
             <label htmlFor="base_url" className="text-13 text-muted">
               Base URL <span className="text-dim">(optional)</span>

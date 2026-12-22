@@ -69,7 +69,7 @@ async function request<T>(
   }
 }
 
-/** FastAPI puts a human-readable reason in `detail`; fall back to the status text. */
+/** The gateway puts a human-readable reason in `detail`; fall back to the status text. */
 async function errorDetail(res: Response): Promise<string> {
   try {
     const data = (await res.json()) as { detail?: unknown };

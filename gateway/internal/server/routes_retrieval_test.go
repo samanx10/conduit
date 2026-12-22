@@ -196,7 +196,7 @@ func TestModelKeyIsNeverReturned(t *testing.T) {
 	}
 
 	bad := h.do(t, tenant, http.MethodPut, "/v1/settings/model-key",
-		strings.NewReader(`{"provider":"gemini","api_key":"`+secret+`"}`), "application/json")
+		strings.NewReader(`{"provider":"mistral","api_key":"`+secret+`"}`), "application/json")
 	if bad.Code != http.StatusBadRequest {
 		t.Fatalf("bad provider status %d", bad.Code)
 	}

@@ -20,6 +20,14 @@ test("dev without a provider prints the message instead of sending", async (t) =
 
 test("production without a provider throws instead of dropping the link", async () => {
   await assert.rejects(sendEmail(message, { NODE_ENV: "production" }), /not configured/);
+  await assert.rejects(sendEmail(message, { NODE_ENV: "production", EMAIL_LOG_ONLY: "true" }), /not configured/);
+});
+
+test("production prints only with the explicit EMAIL_LOG_ONLY=1 opt-in", async (t) => {
+  const info = t.mock.method(console, "info", () => {});
+  await sendEmail(message, { NODE_ENV: "production", EMAIL_LOG_ONLY: "1" });
+  assert.equal(info.mock.callCount(), 1);
+  assert.match(String(info.mock.calls[0]?.arguments[0]), /\[email:dev\] to:/);
 });
 
 test("with a provider, posts to Resend with the key and the message", async () => {

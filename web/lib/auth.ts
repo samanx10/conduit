@@ -176,7 +176,7 @@ export const auth = betterAuth({
   },
 
   rateLimit: {
-    // On in production by default; DB storage so limits hold across Cloud Run instances.
+    // On in production by default; DB storage so limits hold across app instances.
     storage: "database",
     window: 60,
     max: 100,

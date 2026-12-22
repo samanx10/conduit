@@ -214,6 +214,62 @@ func TestOpenAIClient(t *testing.T) {
 	}
 }
 
+func TestGeminiClient(t *testing.T) {
+	var got struct {
+		SystemInstruction struct {
+			Parts []struct{ Text string } `json:"parts"`
+		} `json:"systemInstruction"`
+		Contents []struct {
+			Role  string                  `json:"role"`
+			Parts []struct{ Text string } `json:"parts"`
+		} `json:"contents"`
+		GenerationConfig struct {
+			MaxOutputTokens int `json:"maxOutputTokens"`
+		} `json:"generationConfig"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1beta/models/gemini-3.5-flash:generateContent" {
+			t.Errorf("request %s %s", r.Method, r.URL.Path)
+		}
+		// The key travels in a header, never in the URL.
+		if r.Header.Get("x-goog-api-key") != "AIza-test-key" || r.URL.RawQuery != "" {
+			t.Errorf("auth: header %q query %q", r.Header.Get("x-goog-api-key"), r.URL.RawQuery)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[` +
+			`{"text":"Let me think about the refund.","thought":true},` +
+			`{"text":"Within 30 days "},{"text":"[1]."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	out, err := Gemini{BaseURL: srv.URL + "/", Model: DefaultGeminiModel, APIKey: "AIza-test-key", HTTP: srv.Client()}.
+		Answer(context.Background(), "refund window?", passages())
+	if err != nil || out != "Within 30 days [1]." {
+		t.Fatalf("got %q %v", out, err)
+	}
+	if len(got.SystemInstruction.Parts) != 1 || !strings.Contains(got.SystemInstruction.Parts[0].Text, Refusal) ||
+		len(got.Contents) != 1 || got.Contents[0].Role != "user" ||
+		!strings.Contains(got.Contents[0].Parts[0].Text, "Question: refund window?") ||
+		got.GenerationConfig.MaxOutputTokens != maxAnswerTokens {
+		t.Fatalf("request %+v", got)
+	}
+
+	for name, body := range map[string]string{
+		"blocked prompt, no candidates": `{"promptFeedback":{"blockReason":"SAFETY"}}`,
+		"thoughts only":                 `{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true}]}}]}`,
+	} {
+		empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		if _, err := (Gemini{BaseURL: empty.URL, Model: "m", APIKey: "k", HTTP: empty.Client()}).
+			Answer(context.Background(), "q", passages()); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+		empty.Close()
+	}
+}
+
 func TestProviderErrorsDoNotLeakTheKey(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -231,13 +287,18 @@ func TestProviderErrorsDoNotLeakTheKey(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer srv.Close()
-			_, err := Anthropic{BaseURL: srv.URL, Model: "m", APIKey: "sk-secret-key", HTTP: srv.Client()}.
-				Answer(context.Background(), "q", passages())
-			if err == nil {
-				t.Fatal("want an error")
-			}
-			if strings.Contains(err.Error(), "sk-secret-key") {
-				t.Fatalf("error leaks the key: %v", err)
+			for _, m := range []AnswerModel{
+				Anthropic{BaseURL: srv.URL, Model: "m", APIKey: "sk-secret-key", HTTP: srv.Client()},
+				OpenAI{BaseURL: srv.URL, Model: "m", APIKey: "sk-secret-key", HTTP: srv.Client()},
+				Gemini{BaseURL: srv.URL, Model: "m", APIKey: "sk-secret-key", HTTP: srv.Client()},
+			} {
+				_, err := m.Answer(context.Background(), "q", passages())
+				if err == nil {
+					t.Fatalf("%s: want an error", m.Name())
+				}
+				if strings.Contains(err.Error(), "sk-secret-key") {
+					t.Fatalf("%s: error leaks the key: %v", m.Name(), err)
+				}
 			}
 		})
 	}

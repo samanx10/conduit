@@ -11,7 +11,7 @@ export const product = {
   workspaceNoun: "workspace",
   /** JWT claim carrying the tenant id (the API reads the same claim). */
   workspaceClaim: "tenant",
-  /** `aud` on JWTs minted for this product's FastAPI service. */
+  /** `aud` on JWTs minted for this product's Go gateway. */
   apiAudience: "conduit-api",
   /** Tenant every demo user lands in (seeded with the demo corpus, reset nightly). */
   demoWorkspace: "acme",

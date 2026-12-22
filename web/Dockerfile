@@ -14,7 +14,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 # `next build` imports lib/auth.ts, which requires these two. They're server-only and read
 # at runtime, so placeholders are safe here: nothing is inlined into the bundle.
-# The real values come from Secret Manager (or compose) when the container starts.
+# The real values come from the host's secret store (or compose) when the container starts.
 RUN mkdir -p public \
  && BETTER_AUTH_URL=http://build.invalid \
     BETTER_AUTH_SECRET=build-only-placeholder-not-a-secret-000000 \

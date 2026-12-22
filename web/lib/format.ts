@@ -53,7 +53,13 @@ export function formatRelative(iso: string, now: number): string {
   return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
 }
 
-/** `2026-12-01 16:47 UTC`: the absolute value behind every relative time. */
+/**
+ * `2026-12-01 16:47 UTC`: the absolute value behind every relative time. Converted to UTC
+ * first, so an offset timestamp (`…T22:17:00+05:30`) isn't shown as its local wall time
+ * labelled UTC. Not a timestamp: `—`.
+ */
 export function formatTimestamp(iso: string): string {
-  return `${iso.slice(0, 16).replace("T", " ")} UTC`;
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "—";
+  return `${new Date(t).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }

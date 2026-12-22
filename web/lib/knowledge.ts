@@ -1,6 +1,8 @@
 // Shapes of the gateway's knowledge routes (gateway/internal/retrieval,
 // gateway/internal/answer). Types only, so client components can import them.
 
+import type { Provider } from "@/lib/providers";
+
 export type Hit = {
   chunk_id: string;
   document_id: string;
@@ -44,7 +46,7 @@ export type Answer = {
   refused: boolean;
 };
 
-export type Provider = "anthropic" | "openai";
+export type { Provider };
 
 /** `GET /v1/settings/model-key`. The key itself is never returned, only its last 4. */
 export type ModelKey = {

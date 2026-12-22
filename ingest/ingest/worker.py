@@ -31,7 +31,6 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 
 import psycopg
 from psycopg.types.json import Json
@@ -41,6 +40,7 @@ from ingest.db import Settings, connect, read_settings
 from ingest.embed import get_embedder, to_pgvector
 from ingest.extract import ExtractionError, Page, extract
 from ingest.quality import report
+from ingest.storage import local_copy
 
 log = logging.getLogger("ingest.worker")
 
@@ -214,8 +214,9 @@ class Heartbeat:
 def process(
     conn: psycopg.Connection, job: Job, settings: Settings, beat: Heartbeat | None = None
 ) -> None:
-    path = Path(job.source_uri)
-    pages: list[Page] = extract(path)
+    # A local path or s3://bucket/key, whichever storage the gateway uses.
+    with local_copy(job.source_uri) as path:
+        pages: list[Page] = extract(path)
     chunks = chunk_pages(pages)
     quality = report(pages, chunks)
 
@@ -358,7 +359,7 @@ def run_once(conn: psycopg.Connection, settings: Settings) -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Conduit ingest worker")
     parser.add_argument(
-        "--drain", action="store_true", help="process the queue once, then exit (Cloud Run job)"
+        "--drain", action="store_true", help="process the queue once, then exit (job runners)"
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")

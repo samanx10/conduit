@@ -1,6 +1,7 @@
 # Conduit ingest worker image. Build from ingest/:  docker build -t conduit-ingest .
-# Runs as a Cloud Run job: drain the queue, then exit. Compose overrides the
-# command to poll forever (`python -m ingest.worker`).
+# The default drains the queue once and exits, for hosts that run the worker as
+# a scheduled job. Compose (and any long-running host) overrides the command to
+# poll forever: `python -m ingest.worker`.
 FROM python:3.13-slim
 
 # uv, pinned so image builds are reproducible.

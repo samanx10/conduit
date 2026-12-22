@@ -35,3 +35,15 @@ WEB_URL_OVERRIDE="${WEB_URL_OVERRIDE:-}"
 
 # Sender for account email (Resend). Must be on a domain you verified in Resend.
 EMAIL_FROM="${EMAIL_FROM:-}"
+
+# Uploads. Cloud Run instances share no disk, so a real deployment needs STORAGE=s3:
+# any S3-compatible bucket (here GCS through its XML interoperability API, with an HMAC
+# key pair). The key pair goes in Secret Manager (setup.sh asks for it); the rest is
+# plain config. "local" keeps uploads on the gateway's own disk (single instance only,
+# and the ingest job can't read them): fine for a smoke test, not for use.
+STORAGE="${STORAGE:-local}"                                 # local | s3
+S3_ENDPOINT="${S3_ENDPOINT:-https://storage.googleapis.com}"
+S3_REGION="${S3_REGION:-auto}"
+S3_BUCKET="${S3_BUCKET:-}"                                  # required when STORAGE=s3
+S3_PREFIX="${S3_PREFIX:-}"
+S3_PATH_STYLE="${S3_PATH_STYLE:-false}"

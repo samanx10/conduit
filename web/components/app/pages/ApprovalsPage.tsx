@@ -143,16 +143,16 @@ function PendingCard({ call }: { call: HeldCall }) {
   return (
     <article className="rounded-lg border border-line bg-surface" aria-labelledby={`call-${call.call_id}`}>
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
-        <h3 id={`call-${call.call_id}`} className="min-w-0 text-sm text-fg">
+        <h2 id={`call-${call.call_id}`} className="min-w-0 text-sm text-fg">
           <span className="font-mono">{call.tool}</span>
           <span className="text-dim"> · </span>
           <span>{call.agent_name ?? call.agent_id.slice(0, 8)}</span>
-        </h3>
+        </h2>
         <DecisionBadge decision="PENDING_APPROVAL" />
       </header>
       <div className="grid gap-4 px-4 py-4 md:grid-cols-[minmax(0,1fr)_14rem]">
         <div className="min-w-0">
-          <h4 className="text-xs text-muted">Arguments that will run</h4>
+          <h3 className="text-xs text-muted">Arguments that will run</h3>
           <pre className="mt-1.5 max-h-64 overflow-auto rounded-sm bg-sunken p-3 font-mono text-xs text-fg">{prettyArgs(call.args)}</pre>
         </div>
         <dl className="grid grid-cols-2 content-start gap-3 md:grid-cols-1">
@@ -208,7 +208,7 @@ function HistoryList({ calls }: { calls: HeldCall[] }) {
               </summary>
               <div className="grid gap-5 border-t border-line bg-sunken px-3 py-4 md:grid-cols-2">
                 <div className="min-w-0">
-                  <h4 className="text-xs font-medium text-fg">Arguments</h4>
+                  <p className="text-xs font-medium text-fg">Arguments</p>
                   <pre className="mt-2 max-h-48 overflow-auto rounded-sm bg-surface p-2 font-mono text-2xs text-fg">{prettyArgs(call.args)}</pre>
                   <p className="mt-2 font-mono text-2xs text-muted">
                     call {call.call_id}
@@ -216,7 +216,7 @@ function HistoryList({ calls }: { calls: HeldCall[] }) {
                   </p>
                 </div>
                 <div className="min-w-0">
-                  <h4 className="text-xs font-medium text-fg">What happened</h4>
+                  <p className="text-xs font-medium text-fg">What happened</p>
                   <p className="mt-1 text-xs text-muted">{executionSummary(call)}</p>
                   {call.reason ? <p className="mt-1 text-xs text-muted">Reason: {call.reason}</p> : null}
                   {call.executed_at ? (

@@ -5,14 +5,16 @@
  * no SDK, just one fetch. Without them, outside production, the message is
  * printed to the dev server log so the whole sign-up flow works locally with
  * no email account. In production a missing provider throws: a silently
- * dropped verification link would lock every new user out.
+ * dropped verification link would lock every new user out. EMAIL_LOG_ONLY=1
+ * opts a production build back into printing (the local compose stack only:
+ * whoever can read the log can sign in as anyone who signs up).
  *
  * No path-alias imports here, so the node test runner can load this file as is.
  */
 
 export type EmailMessage = { to: string; subject: string; text: string; html: string };
 
-type EmailEnv = { RESEND_API_KEY?: string; EMAIL_FROM?: string; NODE_ENV?: string };
+type EmailEnv = { RESEND_API_KEY?: string; EMAIL_FROM?: string; NODE_ENV?: string; EMAIL_LOG_ONLY?: string };
 
 const RESEND_URL = "https://api.resend.com/emails";
 
@@ -46,7 +48,7 @@ export async function sendEmail(
     return;
   }
 
-  if (env.NODE_ENV === "production") {
+  if (env.NODE_ENV === "production" && env.EMAIL_LOG_ONLY !== "1") {
     throw new Error("Email is not configured. Set RESEND_API_KEY and EMAIL_FROM.");
   }
 

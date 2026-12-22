@@ -106,7 +106,11 @@ func TestKeyStoreValidation(t *testing.T) {
 		in   KeyInput
 		ok   bool
 	}{
-		{"unknown provider", KeyInput{Provider: "gemini", APIKey: plainKey}, false},
+		{"unknown provider", KeyInput{Provider: "mistral", APIKey: plainKey}, false},
+		{"gemini default model", KeyInput{Provider: "gemini", APIKey: plainKey}, true},
+		{"gemini with base url", KeyInput{Provider: "gemini", APIKey: plainKey, BaseURL: "https://evil.example"}, false},
+		{"gemini model with a path", KeyInput{Provider: "gemini", APIKey: plainKey, Model: "../../v1/files"}, false},
+		{"gemini custom model", KeyInput{Provider: "gemini", APIKey: plainKey, Model: "gemini-3.5-flash-lite"}, true},
 		{"short key", KeyInput{Provider: "anthropic", APIKey: "abc"}, false},
 		{"anthropic with base url", KeyInput{Provider: "anthropic", APIKey: plainKey, BaseURL: "https://evil.example"}, false},
 		{"openai http base url", KeyInput{Provider: "openai", APIKey: plainKey, BaseURL: "http://127.0.0.1:9999/v1"}, false},
@@ -139,5 +143,28 @@ func TestKeyStoreValidation(t *testing.T) {
 	}
 	if m, err := disabled.ModelFor(ctx, tenant); m != nil || err != nil {
 		t.Fatal("without a secrets key every tenant gets the fake")
+	}
+}
+
+func TestKeyStoreGemini(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	tenant := testdb.Tenant(t, pool, "keys_gemini")
+	ks := NewKeyStore(pool, box(t))
+
+	info, err := ks.Put(ctx, tenant, "user_1", KeyInput{Provider: ProviderGemini, APIKey: "AIzaSy-test-key-GEM1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Provider != "gemini" || info.Model != DefaultGeminiModel || info.Last4 != "GEM1" || info.BaseURL != nil {
+		t.Fatalf("info %+v", info)
+	}
+	m, err := ks.ModelFor(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, ok := m.(Gemini)
+	if !ok || g.APIKey != "AIzaSy-test-key-GEM1" || g.BaseURL != DefaultGeminiBaseURL || g.Model != DefaultGeminiModel {
+		t.Fatalf("model %+v", m)
 	}
 }

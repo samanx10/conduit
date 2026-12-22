@@ -24,7 +24,11 @@ _MASK64 = 0xFFFFFFFFFFFFFFFF
 
 
 class Embedder(Protocol):
-    """The seam a Vertex AI model slots into: same shape, different model name."""
+    """The seam another embeddings model slots into: same shape, different model name.
+
+    Which one is deferred (ADR-007, C2): an OpenAI-compatible endpoint chosen by
+    the operator, or per-tenant models. Today only hashing-v1 exists.
+    """
 
     @property
     def model(self) -> str: ...
@@ -99,6 +103,6 @@ def to_pgvector(vector: list[float]) -> str:
 def get_embedder(model: str, dim: int) -> Embedder:
     if model == HASHING_MODEL:
         return HashingEmbedder(dim)
-    # Vertex AI lands with real credentials; until then, failing loudly beats
+    # No other embeddings model is built yet (ADR-007); failing loudly beats
     # silently embedding the corpus with the wrong model.
     raise ValueError(f"unsupported embedding model {model!r}")

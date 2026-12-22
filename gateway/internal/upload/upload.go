@@ -1,10 +1,12 @@
 // Package upload validates uploaded documents and stores their bytes.
 //
-// The bytes go through Storage, a deliberately small interface: a local
-// directory in development, a bucket later (docs/DEPLOYMENT.md lists GCS as a
-// known gap). What the worker sees is the returned URI, written into
-// documents.source_uri; the local implementation returns an absolute path,
-// which is what ingest/extract.py opens today.
+// The bytes go through Storage, a deliberately small interface with two
+// implementations, chosen by STORAGE: LocalStorage (the default, a directory
+// the worker can also see) and S3Storage (any S3-compatible bucket: AWS S3,
+// Cloudflare R2, MinIO, GCS through its interoperability API). What the worker
+// sees is the returned URI, written into documents.source_uri: an absolute
+// path for local disk, s3://bucket/key for a bucket. ingest/ingest/storage.py
+// reads both.
 package upload
 
 import (
@@ -143,15 +145,3 @@ func (l *LocalStorage) Delete(_ context.Context, uri string) error {
 	}
 	return os.Remove(uri)
 }
-
-// Trigger starts ingestion for a queued job. Locally the worker polls the
-// queue, so the default does nothing; on Cloud Run this is where the gateway
-// would execute the ingest job (run.googleapis.com jobs.run), which is not
-// built because production hosting is deferred.
-type Trigger interface {
-	Trigger(ctx context.Context, jobID int64) error
-}
-
-type PollingTrigger struct{}
-
-func (PollingTrigger) Trigger(context.Context, int64) error { return nil }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -17,11 +18,14 @@ import (
 const (
 	ProviderAnthropic = "anthropic"
 	ProviderOpenAI    = "openai"
+	ProviderGemini    = "gemini"
 
 	DefaultAnthropicBaseURL = "https://api.anthropic.com"
 	DefaultAnthropicModel   = "claude-sonnet-5-5"
 	DefaultOpenAIBaseURL    = "https://api.openai.com/v1"
 	DefaultOpenAIModel      = "gpt-4.1-mini"
+	DefaultGeminiBaseURL    = "https://generativelanguage.googleapis.com"
+	DefaultGeminiModel      = "gemini-3.5-flash"
 
 	anthropicVersion = "2023-06-01"
 	maxAnswerTokens  = 600
@@ -122,6 +126,55 @@ func (o OpenAI) Answer(ctx context.Context, question string, passages []Passage)
 		return "", fmt.Errorf("response has no choices")
 	}
 	return out.Choices[0].Message.Content, nil
+}
+
+// Gemini calls the Gemini API's generateContent with an AI Studio key. The
+// key goes in the x-goog-api-key header, not the ?key= query parameter, so it
+// never sits in a URL that a proxy or an error message could log.
+type Gemini struct {
+	BaseURL string
+	Model   string
+	APIKey  string
+	HTTP    *http.Client
+}
+
+func (g Gemini) Name() string { return ProviderGemini }
+
+func (g Gemini) Answer(ctx context.Context, question string, passages []Passage) (string, error) {
+	body := map[string]any{
+		"systemInstruction": map[string]any{"parts": []map[string]string{{"text": systemPrompt}}},
+		"contents": []map[string]any{
+			{"role": "user", "parts": []map[string]string{{"text": userPrompt(question, passages)}}},
+		},
+		"generationConfig": map[string]any{"maxOutputTokens": maxAnswerTokens},
+	}
+	headers := map[string]string{"x-goog-api-key": g.APIKey}
+	var out struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	endpoint := strings.TrimRight(g.BaseURL, "/") + "/v1beta/models/" + url.PathEscape(g.Model) + ":generateContent"
+	if err := postJSON(ctx, g.HTTP, endpoint, headers, body, &out); err != nil {
+		return "", err
+	}
+	var text strings.Builder
+	if len(out.Candidates) > 0 {
+		for _, p := range out.Candidates[0].Content.Parts {
+			if !p.Thought {
+				text.WriteString(p.Text)
+			}
+		}
+	}
+	if text.Len() == 0 {
+		return "", fmt.Errorf("response has no text content")
+	}
+	return text.String(), nil
 }
 
 // postJSON sends one request. Errors carry the status code only: a provider's

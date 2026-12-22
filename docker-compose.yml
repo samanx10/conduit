@@ -1,5 +1,6 @@
-# Local development only. Credentials here are not secrets; prod uses Cloud SQL via Secret Manager.
-# pgvector image because Conduit's retrieval (Day 2+) needs the vector extension.
+# Local development and self-hosting on one machine. Credentials here are not
+# secrets: a real deployment passes its own through the environment.
+# pgvector image because Conduit's retrieval needs the vector extension.
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -30,10 +31,65 @@ services:
       timeout: 3s
       retries: 20
 
+  # S3-compatible object storage for uploads, optional: `--profile s3`.
+  # SeaweedFS (Apache-2.0, github.com/seaweedfs/seaweedfs), the upstream
+  # author's own image, pinned by digest. MinIO's images no longer pull from
+  # Docker Hub or anonymously from Quay (docs/DEPLOYMENT.md, ADR-007).
+  # MINIO_IMAGE overrides the image; it must take the same `weed` arguments.
+  # Any other S3 server works too: point S3_ENDPOINT at it.
+  s3:
+    profiles: [s3]
+    image: ${MINIO_IMAGE:-chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef}
+    # Master, volume, filer and the S3 API in one process. The two AWS_*
+    # variables become its single admin identity.
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-ip.bind=0.0.0.0"]
+    environment:
+      AWS_ACCESS_KEY_ID: conduit-minio
+      AWS_SECRET_ACCESS_KEY: conduit-minio-dev-only
+    ports:
+      - "127.0.0.1:19000:8333"
+    volumes:
+      - s3data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Creates the uploads bucket once the S3 API is up (idempotent).
+  s3-init:
+    profiles: [s3]
+    image: ${MINIO_IMAGE:-chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef}
+    entrypoint: ["sh", "-c", "echo s3.bucket.list | weed shell -master=s3:9333 | grep -q '^  conduit-uploads' || echo 's3.bucket.create -name conduit-uploads' | weed shell -master=s3:9333"]
+    depends_on:
+      s3:
+        condition: service_healthy
+
   # The whole stack in containers: `docker compose --profile full up --build`.
   # Plain `docker compose up` still starts only db and redis. Better Auth's
-  # tables are not created here: run `pnpm auth:migrate` in web/ once against
-  # 127.0.0.1:15433 first. Dev-only values; prod reads Secret Manager.
+  # tables are not created here, and the web app checks for them once at
+  # startup: `docker compose up -d --wait db`, then `pnpm auth:migrate` in web/
+  # against 127.0.0.1:15433, then the full profile. Dev-only values; put real
+  # secrets (BETTER_AUTH_SECRET, CONDUIT_SECRETS_KEY, CONDUIT_AGENT_SIGNING_KEY)
+  # in an env file outside the repo: `--env-file`.
+  #
+  # Uploads default to local disk on the shared `uploads` volume, which the
+  # gateway writes and the worker reads. To keep them in the bundled S3 server
+  # (SeaweedFS, profile s3) instead:
+  #   STORAGE=s3 docker compose --profile full --profile s3 up --build
+  # (the S3_* defaults below point at that service; override them for
+  # AWS S3, R2 or GCS).
+  uploads-init:
+    profiles: [full]
+    build: ./ingest
+    image: conduit-ingest
+    # The gateway runs as distroless nonroot (65532); a fresh volume is
+    # root-owned. The worker reads through group 65532 (group_add below).
+    user: "0:0"
+    command: ["sh", "-c", "chown 65532:65532 /data/uploads && chmod 0750 /data/uploads"]
+    volumes:
+      - uploads:/data/uploads
+
   migrate:
     profiles: [full]
     build:
@@ -52,29 +108,68 @@ services:
     image: conduit-gateway
     environment:
       DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      REDIS_URL: redis://redis:6379/0
       # Keys come from the web container; tokens name the browser-facing origin.
       AUTH_JWKS_URL: http://web:3001/api/auth/jwks
-      AUTH_ISSUER: http://localhost:3001
-      CORS_ORIGINS: http://localhost:3001
+      AUTH_ISSUER: ${WEB_URL:-http://localhost:3001}
+      CORS_ORIGINS: ${WEB_URL:-http://localhost:3001}
+      # Agent tokens (/oauth/token, /mcp): a base64 Ed25519 seed, or
+      # CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1 for a throwaway key. Neither: 503.
+      CONDUIT_AGENT_SIGNING_KEY: ${CONDUIT_AGENT_SIGNING_KEY:-}
+      CONDUIT_DEV_EPHEMERAL_AGENT_KEY: ${CONDUIT_DEV_EPHEMERAL_AGENT_KEY:-}
+      # Seals workspaces' model keys (BYOK). Unset: answers use the offline fake.
+      CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:-}
+      UPLOAD_DIR: /data/uploads
+      STORAGE: ${STORAGE:-local}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://s3:8333}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-conduit-uploads}
+      S3_PATH_STYLE: ${S3_PATH_STYLE:-true}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-conduit-minio}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-conduit-minio-dev-only}
+    volumes:
+      - uploads:/data/uploads
     ports:
       - "127.0.0.1:8001:8080"
     depends_on:
       migrate:
         condition: service_completed_successfully
+      uploads-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      # Only with --profile s3: the bucket exists before the first upload.
+      s3-init:
+        condition: service_completed_successfully
+        required: false
+      # The gateway fetches the web app's JWKS once at startup and backs off
+      # for minutes after a failure, so wait for a JWKS that answers.
       web:
-        condition: service_started
+        condition: service_healthy
     restart: on-failure
 
   ingest:
     profiles: [full]
     build: ./ingest
     image: conduit-ingest
-    # Poll forever; the image default (--drain) is for the Cloud Run job.
+    # Poll forever (the default trigger, works on any host). The image's
+    # --drain default is for hosts that run the worker as a one-shot job.
     command: ["python", "-m", "ingest.worker"]
+    group_add: ["65532"]
     environment:
       DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      # Read-side settings for s3:// URIs; unused for local paths.
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://s3:8333}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_PATH_STYLE: ${S3_PATH_STYLE:-true}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-conduit-minio}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-conduit-minio-dev-only}
+    volumes:
+      - uploads:/data/uploads:ro
     depends_on:
       migrate:
+        condition: service_completed_successfully
+      uploads-init:
         condition: service_completed_successfully
     restart: on-failure
 
@@ -84,14 +179,31 @@ services:
     image: conduit-web
     environment:
       DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
-      BETTER_AUTH_URL: http://localhost:3001
-      BETTER_AUTH_SECRET: local-compose-only-not-a-secret-0000000000
+      # The origin the browser uses. Behind another port or a proxy, set WEB_URL
+      # (and WEB_PORT for the published port) so cookies, redirects and the
+      # token issuer match it.
+      BETTER_AUTH_URL: ${WEB_URL:-http://localhost:3001}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-local-compose-only-not-a-secret-0000000000}
       API_URL: http://gateway:8080
+      # No mail provider here: verification and reset links go to this
+      # container's log (`docker compose logs web`). Local use only.
+      EMAIL_LOG_ONLY: ${EMAIL_LOG_ONLY:-1}
     ports:
-      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:${WEB_PORT:-3001}:3001"
+    # Healthy once the JWKS answers 200, which also needs Better Auth's tables
+    # (`pnpm auth:migrate`, see above): without them it stays unhealthy and
+    # the gateway doesn't start.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/api/auth/jwks"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
     depends_on:
       db:
         condition: service_healthy
 
 volumes:
   pgdata:
+  uploads:
+  s3data:

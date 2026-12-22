@@ -9,9 +9,11 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { askQuestion } from "@/lib/knowledge-actions";
 import { type Answer, splitCitations } from "@/lib/knowledge";
+import { PROVIDER_LABEL } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 
-const PROVIDER_LABEL: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI-compatible" };
+// The answer's `model` is "fake" or a provider name.
+const MODEL_LABEL: Record<string, string> = PROVIDER_LABEL;
 
 /**
  * Ask a question; get an answer whose every claim points at a chunk. Clicking a
@@ -90,7 +92,7 @@ export function AskForm({ model }: { model: string }) {
               <p className="text-sm text-fg">{answer.answer}</p>
               <p className="mt-2 text-xs text-muted">
                 No chunk you can read was close enough to the question, so nothing was sent to a model. Check the
-                question in <Link href="/app/retrieval" className="text-accent underline-offset-4 hover:underline">Retrieval</Link>{" "}
+                question in <Link href="/app/retrieval" className="text-accent underline underline-offset-4">Retrieval</Link>{" "}
                 to see what each channel found.
               </p>
             </div>
@@ -159,7 +161,7 @@ function ModelLabel({ model }: { model: string }) {
           Offline fake model
         </span>
         Quotes the best-matching sentences; no model is called.{" "}
-        <Link href="/app/settings" className="text-accent underline-offset-4 hover:underline">
+        <Link href="/app/settings" className="text-accent underline underline-offset-4">
           Add a provider key
         </Link>
       </p>
@@ -167,7 +169,7 @@ function ModelLabel({ model }: { model: string }) {
   }
   return (
     <p className="text-xs text-muted">
-      Answered by your <span className="text-fg">{PROVIDER_LABEL[model] ?? model}</span> key, one call per question.
+      Answered by your <span className="text-fg">{MODEL_LABEL[model] ?? model}</span> key, one call per question.
     </p>
   );
 }

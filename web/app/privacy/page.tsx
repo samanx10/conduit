@@ -71,11 +71,14 @@ export default function PrivacyPage() {
       <h2>Third parties</h2>
       <ul>
         <li>
-          <strong>Google Cloud</strong> hosts the service (Cloud Run) and its database (Cloud SQL).
+          <strong>Our hosting provider</strong> runs the service, its database and the storage for uploaded files.
         </li>
         <li>
-          <strong>Vertex AI (Google Cloud)</strong> creates the embeddings used for search and writes cited answers.
-          Document text and questions are sent to Vertex AI for that purpose.
+          <strong>The model provider you choose</strong>, only if your workspace stores a provider key (Anthropic,
+          Google Gemini, or an OpenAI-compatible endpoint you set). Each question and the passages retrieved for it
+          are sent to that provider, under your account with them, to write the cited answer. Without a key, answers
+          are written on our servers and nothing is sent to a model provider. The embeddings used for search are
+          always computed on our servers.
         </li>
         <li>
           <strong>Google and GitHub</strong> handle sign-in when you choose them. We receive only the profile

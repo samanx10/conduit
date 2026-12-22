@@ -32,7 +32,10 @@ type Config struct {
 	// Retrieval and answers (Phase 2).
 	RRFK             int     // RRF_K, default 60 (ADR-005)
 	Reranker         string  // RERANKER: off (default) or overlap
+	Storage          string  // STORAGE: local (default) or s3
 	UploadDir        string  // UPLOAD_DIR, local storage for uploads
+	S3               S3      // S3_*, when STORAGE=s3
+	IngestTrigger    string  // INGEST_TRIGGER: poll (default)
 	MaxUploadBytes   int64   // UPLOAD_MAX_MB, default 20
 	AnswerMinScore   float64 // ANSWER_MIN_SCORE, evidence threshold
 	SecretsKey       string  // CONDUIT_SECRETS_KEY, base64 32 bytes; empty disables BYOK
@@ -40,6 +43,8 @@ type Config struct {
 	AnthropicBaseURL string  // ANTHROPIC_BASE_URL
 	AnthropicModel   string  // ANTHROPIC_MODEL, default claude-sonnet-5-5
 	OpenAIModel      string  // OPENAI_MODEL
+	GeminiBaseURL    string  // GEMINI_BASE_URL
+	GeminiModel      string  // GEMINI_MODEL
 
 	// Machine auth and the governed tool path (/oauth/token, /mcp).
 	AgentSigningKey      string // CONDUIT_AGENT_SIGNING_KEY: base64 Ed25519 seed or PEM
@@ -53,6 +58,19 @@ type Config struct {
 
 	// Approvals (Phase 4): how long a held high-risk call waits for a person.
 	ApprovalTTL time.Duration // APPROVAL_TTL, default 24h
+}
+
+// S3 selects an S3-compatible bucket for uploads. The credentials use the
+// standard AWS variable names, so the ingest worker reads the same ones.
+type S3 struct {
+	Endpoint     string // S3_ENDPOINT; empty means AWS S3 in Region
+	Region       string // S3_REGION, default us-east-1 ("auto" for R2)
+	Bucket       string // S3_BUCKET
+	Prefix       string // S3_PREFIX, optional key prefix
+	PathStyle    bool   // S3_PATH_STYLE=true for MinIO and most self-hosted stores
+	AccessKeyID  string // AWS_ACCESS_KEY_ID
+	SecretKey    string // AWS_SECRET_ACCESS_KEY
+	SessionToken string // AWS_SESSION_TOKEN, optional
 }
 
 func Load() (Config, error) {
@@ -130,10 +148,31 @@ func loadRetrieval(c *Config) error {
 	}
 	c.Reranker = env("RERANKER", "off")
 	c.UploadDir = env("UPLOAD_DIR", "../.data/uploads")
+	c.Storage = env("STORAGE", "local")
+	if c.Storage != "local" && c.Storage != "s3" {
+		return fmt.Errorf("STORAGE must be local or s3")
+	}
+	pathStyle, err := strconv.ParseBool(env("S3_PATH_STYLE", "false"))
+	if err != nil {
+		return fmt.Errorf("S3_PATH_STYLE must be true or false")
+	}
+	c.S3 = S3{
+		Endpoint:     env("S3_ENDPOINT", ""),
+		Region:       env("S3_REGION", "us-east-1"),
+		Bucket:       env("S3_BUCKET", ""),
+		Prefix:       env("S3_PREFIX", ""),
+		PathStyle:    pathStyle,
+		AccessKeyID:  env("AWS_ACCESS_KEY_ID", ""),
+		SecretKey:    env("AWS_SECRET_ACCESS_KEY", ""),
+		SessionToken: env("AWS_SESSION_TOKEN", ""),
+	}
+	c.IngestTrigger = env("INGEST_TRIGGER", "poll")
 	c.SecretsKey = env("CONDUIT_SECRETS_KEY", "")
 	c.Dev = env("CONDUIT_DEV", "") == "1"
 	c.AnthropicBaseURL = env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 	c.AnthropicModel = env("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 	c.OpenAIModel = env("OPENAI_MODEL", "gpt-4.1-mini")
+	c.GeminiBaseURL = env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")
+	c.GeminiModel = env("GEMINI_MODEL", "gemini-3.5-flash")
 	return nil
 }

@@ -91,7 +91,7 @@ func run(log *slog.Logger) error {
 	}
 
 	// Let in-flight calls finish: an agent's tool call should not die because
-	// Cloud Run moved traffic to a new revision.
+	// a rolling deploy moved traffic to a new instance.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	log.Info("shutting down")
@@ -139,7 +139,11 @@ func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retri
 		retrieval.WithRRFK(cfg.RRFK),
 		retrieval.WithReranker(reranker))
 
-	storage, err := upload.NewLocalStorage(cfg.UploadDir)
+	storage, err := newStorage(cfg, log)
+	if err != nil {
+		return nil, server.RetrievalDeps{}, err
+	}
+	trigger, err := upload.NewTrigger(cfg.IngestTrigger)
 	if err != nil {
 		return nil, server.RetrievalDeps{}, err
 	}
@@ -158,11 +162,43 @@ func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retri
 	keys.AnthropicBaseURL = cfg.AnthropicBaseURL
 	keys.AnthropicModel = cfg.AnthropicModel
 	keys.OpenAIModel = cfg.OpenAIModel
+	keys.GeminiBaseURL = cfg.GeminiBaseURL
+	keys.GeminiModel = cfg.GeminiModel
 
 	return repo, server.RetrievalDeps{
 		Storage:        storage,
+		Trigger:        trigger,
 		MaxUploadBytes: cfg.MaxUploadBytes,
 		Answers:        answer.NewService(repo, keys, cfg.AnswerMinScore),
 		Keys:           keys,
 	}, nil
+}
+
+// newStorage picks where uploaded bytes live: a local directory (default; the
+// worker must see the same path) or any S3-compatible bucket.
+func newStorage(cfg config.Config, log *slog.Logger) (upload.Storage, error) {
+	if cfg.Storage != "s3" {
+		st, err := upload.NewLocalStorage(cfg.UploadDir)
+		if err == nil {
+			log.Info("uploads", "storage", "local", "dir", st.Dir)
+		}
+		return st, err
+	}
+	st, err := upload.NewS3Storage(upload.S3Config{
+		Endpoint:  cfg.S3.Endpoint,
+		Region:    cfg.S3.Region,
+		Bucket:    cfg.S3.Bucket,
+		Prefix:    cfg.S3.Prefix,
+		PathStyle: cfg.S3.PathStyle,
+		Creds: upload.Credentials{
+			AccessKeyID:     cfg.S3.AccessKeyID,
+			SecretAccessKey: cfg.S3.SecretKey,
+			SessionToken:    cfg.S3.SessionToken,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	log.Info("uploads", "storage", st.Describe())
+	return st, nil
 }

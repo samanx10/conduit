@@ -39,6 +39,14 @@ test("scores, plurals, timestamps", () => {
   assert.equal(formatTimestamp("2026-12-01T16:47:12.123Z"), "2026-12-01 16:47 UTC");
 });
 
+test("timestamps with an offset are converted to UTC, not relabelled", () => {
+  // Postgres timestamptz through Go can arrive in the server's zone.
+  assert.equal(formatTimestamp("2026-12-01T22:17:12.5+05:30"), "2026-12-01 16:47 UTC");
+  assert.equal(formatTimestamp("2026-12-01T20:47:00-08:00"), "2026-12-02 04:47 UTC");
+  assert.equal(formatTimestamp(""), "—");
+  assert.equal(formatTimestamp("not a date"), "—");
+});
+
 test("relative time", () => {
   const now = Date.parse("2026-12-01T12:00:00Z");
   assert.equal(formatRelative("2026-12-01T11:59:58Z", now), "now");

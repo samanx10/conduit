@@ -10,7 +10,8 @@ export function Connect() {
       <div className="relative isolate overflow-hidden rounded-2xl bg-night text-white">
         <div className="grid gap-x-10 gap-y-10 px-4 pt-12 pb-10 sm:px-10 md:pt-16 lg:grid-cols-12 lg:px-12 lg:pt-20 xl:px-[6.5rem]">
           <div className="reveal lg:col-span-6">
-            <p className="micro text-white/70">MCP · Streamable HTTP</p>
+            {/* `!`: .micro is unlayered CSS and would otherwise win with its muted grey (contrast 3.2 on night). */}
+            <p className="micro text-white/80!">MCP · Streamable HTTP</p>
             <h2 id="connect-title" className="display mt-4 text-[clamp(2.125rem,4.6vw,3.5rem)]">
               Point an MCP client at one URL.
             </h2>
@@ -41,7 +42,7 @@ export function Connect() {
                   <span aria-hidden="true" className="font-semibold text-honey">{"{}"}</span>
                   mcp.json
                 </span>
-                <span className="flex items-center px-3.5 font-mono text-white/45 max-sm:hidden">.cursor / .claude / any MCP client</span>
+                <span className="flex items-center px-3.5 font-mono text-white/65 max-sm:hidden">.cursor / .claude / any MCP client</span>
                 <span className="ml-auto flex items-center pr-2">
                   <CopyButton text={mcpConfig} />
                 </span>
@@ -54,7 +55,7 @@ export function Connect() {
                 <code>
                   {mcpConfig.split("\n").map((line, i) => (
                     <span key={i} className="flex">
-                      <span aria-hidden="true" className="w-11 shrink-0 pr-4 text-right text-white/30 select-none">
+                      <span aria-hidden="true" className="w-11 shrink-0 pr-4 text-right text-white/55 select-none">
                         {i + 1}
                       </span>
                       <span className="pr-5 whitespace-pre text-white/90 max-sm:break-words max-sm:whitespace-pre-wrap">{line}</span>
@@ -73,11 +74,11 @@ export function Connect() {
         {/* Many agents in, one gate, one governed line out. Drawn as a dither field. */}
         <div aria-hidden="true" className="relative h-28 border-t border-white/10 sm:h-36 [--dither-light:#ffffff] [--dither-tint:var(--color-honey)]">
           <Dither className="absolute inset-0 size-full" />
-          <span className="absolute bottom-3 left-4 font-mono text-2xs text-white/45 sm:left-10 lg:left-12 xl:left-[6.5rem]">
+          <span className="absolute bottom-3 left-4 font-mono text-2xs text-white/65 sm:left-10 lg:left-12 xl:left-[6.5rem]">
             agents
           </span>
           <span className="absolute top-3 left-[58%] -translate-x-1/2 font-mono text-2xs text-honey">conduit</span>
-          <span className="absolute right-4 bottom-3 font-mono text-2xs text-white/45 sm:right-10 lg:right-12 xl:right-[6.5rem]">
+          <span className="absolute right-4 bottom-3 font-mono text-2xs text-white/65 sm:right-10 lg:right-12 xl:right-[6.5rem]">
             granted tools only
           </span>
         </div>
