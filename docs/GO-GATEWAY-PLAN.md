@@ -2,6 +2,8 @@
 
 How the decision in [ADR-002](adr/002-go-gateway-python-ingestion.md) changes the build. Read this before starting any Conduit backend work.
 
+> **2026-12-22:** where this plan names Cloud Run, a Cloud Run job trigger or Vertex AI, [ADR-007](adr/007-vendor-neutral-infrastructure.md) supersedes it: any container host, polling ingest by default, uploads on local disk or any S3-compatible bucket, BYOK answers (Anthropic, OpenAI-compatible, Gemini), and `hashing-v1` embeddings until C2 is revisited.
+
 ## What Conduit is (and isn't)
 
 | | Tracebase | Conduit |

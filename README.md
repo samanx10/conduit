@@ -65,7 +65,7 @@ This is not "RAG with a login page". It handles the problems retrieval demos ski
                         │  tools/list · tools/call   (Streamable HTTP)
                         ▼
   ┌───────────────────────────────────────────────────────────────────────────────────────┐
-  │  Conduit gateway (Go, Cloud Run)                                                      │
+  │  Conduit gateway (Go, any container host)                                             │
   │                                                                                       │
   │  1 Authenticate ─▶ 2 Tenant scope ─▶ 3 Grant check ─▶ 4 Validate args ─▶ 5 Rate limit │
   │    JWT via JWKS      pin tenant        granted to       JSON Schema        token      │
@@ -96,18 +96,18 @@ This is not "RAG with a login page". It handles the problems retrieval demos ski
   Ingestion  (Python worker)                           Retrieval  (Go gateway: search_documents · Ask)
 
   upload ──▶ ingest_jobs ──▶ worker (SKIP LOCKED)      query
-      │                                                  │
-      ▼                                                  ├────────────────────┬─────────────────────┐
+  disk or S3 bucket                                      │
+      │                                                  ├────────────────────┬─────────────────────┐
   extract (PyMuPDF) ──▶ quality report                   ▼                    ▼                     │
       │                 pages, empty pages,          pgvector HNSW        Postgres FTS              │
       ▼                 duplicate chunks             cosine, top 50       ts_rank, top 50           │
   chunk (structure-aware, overlap)                       │                    │                     │
       │                                                  └─────────┬──────────┘                     │
       ▼                                                            ▼                                │
-  embed (Vertex AI) ──▶ chunks table                    Reciprocal Rank Fusion  (k = 60)            │
+  embed (hashing-v1) ─▶ chunks table                    Reciprocal Rank Fusion  (k = 60)            │
                         embedding  vector                          │                                │
                         tsv        tsvector  (GIN)                 ▼                                │
-                        tenant_id, acl                   rerank top 20 (Vertex AI ranking)          │
+                        tenant_id, acl                   rerank (optional, off by default)          │
                                                                    │                                │
                         every query filters on ───────▶  tenant_id + ACL in ONE repository fn ◀─────┘
                                                                    │
@@ -135,17 +135,18 @@ This is not "RAG with a login page". It handles the problems retrieval demos ski
 |---|---|---|
 | **Gateway** | Go, `net/http`, `log/slog`, pgx | Every agent call passes the pipeline, so the request path is built for many small concurrent calls: goroutine per request, one static binary, fast cold starts (ADR-002) |
 | **MCP server** | Official MCP Go SDK, Streamable HTTP | Standard protocol, works with any MCP client, `tools/list` filtered per agent |
-| **Ingestion** | Python 3.11+, PyMuPDF, Vertex AI SDK | A worker with no HTTP surface that claims jobs from Postgres; PDF extraction is where Python's libraries are strongest (ADR-002) |
+| **Ingestion** | Python 3.11+, PyMuPDF | A worker with no HTTP surface that polls Postgres for jobs and reads uploads from local disk or an S3-compatible bucket; PDF extraction is where Python's libraries are strongest (ADR-002) |
 | **Vector search** | Postgres 17 + pgvector (HNSW) | Vectors live next to tenant ids and ACLs, so isolation is a `WHERE` clause, not a sync job (ADR-003) |
 | **Keyword search** | Postgres full-text search (`tsvector`, GIN) | Exact identifiers, error codes and policy numbers that embeddings blur |
-| **Fusion + rerank** | Reciprocal Rank Fusion, Vertex AI ranking | RRF merges rank lists without calibrating score scales; the reranker fixes the top of the list (ADR-005) |
-| **Embeddings + answers** | Vertex AI (Go and Python SDKs) | One embedding model, pinned in the database, used by the worker for chunks and the gateway for queries; Gemini for cited answers |
+| **Fusion + rerank** | Reciprocal Rank Fusion, optional reranker behind an interface | RRF merges rank lists without calibrating score scales; the reranker is off by default, with an offline `overlap` reranker to switch on (ADR-005) |
+| **Embeddings** | `hashing-v1`, in-process in Go and Python | One embedding model, pinned in the database, used by the worker for chunks and the gateway for queries; lexical, not semantic, and a pluggable embeddings provider is deferred (ADR-003, ADR-007) |
+| **Answers** | Bring your own key: Anthropic, any OpenAI-compatible endpoint, or Gemini; an offline fake by default | One model call per question over plain HTTP; each workspace's key is sealed with AES-256-GCM and never returned. The platform holds no model key (ADR-007) |
 | **Schema** | Plain SQL migrations (goose) | One owner for a schema two languages read |
 | **Rate limits** | Redis, GCRA via go-redis | Per agent and per tool, one Redis call, shared across gateway instances |
 | **Admin web** | Next.js 16, React 19, Tailwind CSS v4 | Approvals inbox, retrieval debugger, grants, audit log |
 | **Human auth** | Better Auth: Google, GitHub, email + password with verification, anonymous demo | Sessions, OAuth, scrypt password hashing and a JWT plugin in one library |
 | **Machine auth** | Client-credentials JWTs issued by Conduit | Agents get their own identity, revocable per agent, separate from any human (ADR-004) |
-| **Runtime** | Cloud Run service (gateway) + Cloud Run job (ingest), Cloud SQL, Memorystore | The ingest job runs only when there is work; the gateway scales to zero |
+| **Runtime** | Any container host, Postgres 17 + pgvector, Redis; uploads on local disk or any S3-compatible bucket (AWS S3, R2, MinIO, GCS) | Three containers and two backing services, no vendor required; Docker Compose is the reference, Google Cloud one optional target (ADR-007) |
 | **Email** | Resend over HTTP | Verification, reset and security notices; no SDK, one `fetch` |
 
 ---
@@ -169,25 +170,26 @@ Every tool call, read or write, passes the same stages in the same order. A call
 
 ### Hybrid Retrieval You Can Inspect
 
-- **Two retrievers, one ranking.** pgvector (HNSW, cosine) and Postgres full-text search each return their top 50; Reciprocal Rank Fusion merges them; a reranker reorders the top 20.
+- **Two retrievers, one ranking.** pgvector (HNSW, cosine) and Postgres full-text search each return their top 50; Reciprocal Rank Fusion merges them; an optional reranker reorders the top of the list.
 - **The retrieval debugger** shows one query ranked four ways (vector, keyword, fused, reranked) side by side, with the relevant chunk highlighted in every column. You see which channel found it and which one buried it.
 - **Measured, not assumed.** The retrieval eval set has 30 questions, including ACL cases and questions with no answer in the corpus. It reports recall@5 and MRR for the vector-only baseline against hybrid, and the numbers are committed with the method next to them.
 
 ### Cited Answers
 
-- **Every sentence points back to a source.** The Ask view and `search_documents` return answers with numbered citations to the document, page or section, and chunk id.
+- **Every sentence points back to a source.** The Ask view returns answers with numbered citations to the document, section and chunk id; `search_documents` returns the cited passages themselves.
+- **Your model, your key.** A workspace stores its own Anthropic, OpenAI-compatible or Gemini key; without one, an offline extractive model answers, labelled as such.
 - **No citation, no claim.** If retrieval finds nothing relevant, the answer says so instead of improvising.
 
 ### Ingestion with a Quality Report
 
-- **Upload, extract, chunk, embed.** PDFs and Markdown are extracted with PyMuPDF, chunked along headings and paragraphs with overlap, embedded with Vertex AI, and indexed for both vector and keyword search in one transaction.
+- **Upload, extract, chunk, embed.** Uploads land on local disk or in any S3-compatible bucket, and a polling worker picks them up. PDFs and Markdown are extracted with PyMuPDF, chunked along headings and paragraphs with overlap, embedded, and indexed for both vector and keyword search in one transaction.
 - **Quality report per document:** page count, empty or image-only pages, very short chunks, near-duplicate chunks. Bad extractions are visible before they become bad answers.
 
 ### Tools, Grants and Approvals
 
 - **Tools are granted, not discovered.** An agent's `tools/list` contains only its granted tools. An ungranted tool isn't hidden behind an error: it simply doesn't exist for that agent.
-- **Each grant carries a scope and a risk level.** `lookup_user` runs as a SQL template on a read-only Postgres role, capped at 30 calls a minute. `reset_password` is high risk and always held.
-- **Approvals inbox.** Held calls show the agent, the tool, the exact arguments as sent, the stage they stopped at, and the audit and trace ids. Approve runs the call exactly once; deny closes it. The agent receives `PENDING_APPROVAL` immediately and the final result when a human decides.
+- **Each tool carries a risk level, and every call a rate limit.** `lookup_user` runs as a SQL template on a read-only Postgres role. `reset_password` is high risk and always held.
+- **Approvals inbox.** Held calls show the agent, the tool, the exact arguments as sent, the stage they stopped at, and the audit and trace ids. Exactly one decision wins; an approved call runs once with the stored arguments, and reject closes it. The agent receives `PENDING_APPROVAL` with a `call_id` immediately and polls `get_call_status` for the result (ADR-006).
 
 ### Prompt Injection, Treated as Untrusted Input
 
@@ -235,7 +237,7 @@ conduit/
 ├── web/                       # Next.js 16: landing, human auth, admin app
 │   ├── app/                   # Routes: /, /login, /signup, /app/(ask|documents|retrieval|grants|approvals|audit|agents)
 │   ├── components/landing/    # Product UI drawn in code: approvals card, pipeline, debugger
-│   ├── components/auth/       # Shared auth kit forms (synced from ../kit)
+│   ├── components/auth/       # Auth forms (copied from the shared kit; this copy is the source)
 │   └── lib/                   # auth.ts, session.ts, api.ts (JWT bridge), email.ts
 ├── gateway/                   # Go: everything an agent or the admin UI calls
 │   ├── cmd/gateway/           # main: config, wiring, graceful shutdown
@@ -244,13 +246,16 @@ conduit/
 │   ├── internal/mcp/          # MCP server, tools/list filtering, _meta trace propagation
 │   ├── internal/retrieval/    # pgvector, FTS, RRF fusion, reranker, the one repository fn
 │   ├── internal/tools/        # search_documents, get_passage, lookup_user, reset_password
-│   ├── internal/approvals/    # held calls, exactly-once approve
+│   ├── internal/approvals/    # held calls, exactly-once decision, get_call_status
+│   ├── internal/answer/       # cited answers: offline fake, Anthropic, OpenAI-compatible, Gemini
+│   ├── internal/upload/       # uploads: local disk or S3-compatible (own SigV4), ingest trigger
 │   └── internal/audit/        # one row per call, every decision
 ├── ingest/                    # Python worker: extract, chunk, embed, quality report
 ├── evals/                     # Python: retrieval set, isolation canary, injection suite (black-box over HTTP)
 ├── db/migrations/             # Plain SQL, the single schema owner
 ├── docs/adr/                  # Architecture decision records
-└── docker-compose.yml         # Postgres + pgvector, Redis
+├── deploy/gcp/                # One optional target (Cloud Run + Cloud SQL); any container host works
+└── docker-compose.yml         # Postgres + pgvector, Redis; profile `full`: the whole stack; profile `s3`: a local S3 server
 ```
 
 ---
@@ -277,7 +282,7 @@ conduit/
 
 The problems that were harder than expected:
 
-**Fused scores lie if you read them as confidence.** RRF ranks well, but its scores are tiny, compressed numbers that mean nothing on their own. Using them to decide "nothing relevant found" didn't work; that threshold had to come from the reranker's score instead.
+**Fused scores lie if you read them as confidence.** RRF ranks well, but its scores are tiny, compressed numbers that mean nothing on their own. Using them to decide "nothing relevant found" didn't work; the evidence gate reads the vector score and how much of the question the best chunk covers instead.
 
 **`tools/list` filtering is a security boundary, not a UX nicety.** Returning `DENIED` for ungranted tools still tells the agent (and whoever controls its prompt) what exists. Filtering the list per agent removed that surface entirely, and every later stage still checks the grant in case a client calls a tool it never listed.
 
@@ -297,9 +302,9 @@ The problems that were harder than expected:
 | `DENIED` | 2–3 | Tenant mismatch, or the tool isn't granted to this agent | Error `DENIED` |
 | `INVALID_ARGS` | 4 | Arguments failed the tool's JSON Schema | Error with the failing field |
 | `RATE_LIMITED` | 5 | Token bucket empty for this agent and tool | Error with `retry_after` |
-| `PENDING_APPROVAL` | 6 | High-risk call held; approval and audit rows written | `PENDING_APPROVAL` + approval id |
-| `APPROVED` | 6 → 7 | An admin approved; the call executes exactly once | Final tool result |
-| `REJECTED` | 6 | An admin denied the held call | Error `REJECTED` |
+| `PENDING_APPROVAL` | 6 | High-risk call held; held-call and audit rows written | `PENDING_APPROVAL` + `call_id` |
+| `APPROVED` | 6 → 7 | A person approved; the call executes once with the stored arguments | Final tool result via `get_call_status` |
+| `REJECTED` | 6 | A person rejected the held call | `rejected` via `get_call_status` |
 
 ---
 
@@ -307,19 +312,19 @@ The problems that were harder than expected:
 
 ```bash
 docker compose up -d --wait                        # Postgres + pgvector on 127.0.0.1:15433, Redis
-goose -dir db/migrations postgres "$DATABASE_URL" up
+cd gateway && go run ./cmd/migrate up && cd ..     # goose, as a library
 
 cd web && cp .env.example .env.local               # set BETTER_AUTH_SECRET
 pnpm install && pnpm auth:migrate && pnpm dev      # http://localhost:3001
 
-cd ../gateway && go run ./cmd/gateway              # REST + MCP at :8001/mcp
+cd ../gateway && go run ./cmd/gateway              # REST + MCP at :8001/mcp (STORAGE=s3 for a bucket)
 
 cd ../ingest && uv sync
 uv run python -m ingest.seed acme                  # demo corpus + the globex canary tenant
 uv run python -m ingest.worker --drain             # process queued uploads
 ```
 
-Google, GitHub and email delivery need credentials; everything else runs with none. Full guide: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+Google, GitHub and email delivery need credentials; everything else runs with none. The whole stack also runs in containers (`docker compose --profile full up --build`). Full guide: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); hosting: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ---
 

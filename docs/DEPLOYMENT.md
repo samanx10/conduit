@@ -1,15 +1,144 @@
 # Deploying Conduit
 
-> **Status: deferred and untested.** Production hosting is a separate decision
-> (docs/SHIP-PLAN.md, decision 2). Development runs on Docker Postgres + Redis. The
-> scripts in `deploy/gcp/` are adapted from Tracebase's working ones, but nobody has
-> run them against a Conduit project. Expect to fix things on the first run. Nothing in
-> this repo calls `gcloud` automatically.
+Conduit is three containers and two backing services. Nothing in it needs a
+particular cloud: it runs on any host that runs containers (a VM with Docker
+Compose, Kubernetes, Fly.io, Render, ECS, Cloud Run, ...), with:
+
+- **Postgres 17 with the pgvector extension** (any managed Postgres that offers
+  pgvector, or the `pgvector/pgvector:pg17` image),
+- **Redis** (rate limits; any Redis 6+),
+- optionally an **S3-compatible bucket** for uploads (AWS S3, Cloudflare R2,
+  MinIO, Google Cloud Storage through its S3 interoperability API).
+
+Model calls are bring-your-own-key: each workspace stores its own Anthropic,
+OpenAI-compatible or Gemini key in Settings, and without one answers come from
+an offline fake. The platform holds no model key and pays for no model call.
+Embeddings are computed in-process (`hashing-v1`, ADR-003); a pluggable
+embeddings provider is deferred (ADR-007).
+
+> **Status.** Compose is the reference path. The whole `full` profile was brought up
+> end to end on 2026-12-22, with local uploads and again with the `s3` profile: migrate,
+> gateway `/healthz`, sign-up with the link from the log, onboarding, an upload through the
+> UI ingested by the worker, a cited answer from the offline model, an agent with grants
+> calling `/mcp` `search_documents`, and a held `reset_password` approved in the Approvals
+> page. No production host has been chosen (docs/SHIP-PLAN.md, decision 2). The Google
+> Cloud scripts below are one optional target, adapted from Tracebase's and **never run**
+> against Conduit.
+
+## The pieces
+
+| Image | Build | Runs | Needs |
+| --- | --- | --- | --- |
+| `conduit-gateway` | `docker build -f gateway/Dockerfile .` (repo root) | `/usr/local/bin/gateway` on `:8080`; `/usr/local/bin/migrate -dir /migrations up` once per release | Postgres, Redis, the web app's JWKS URL |
+| `conduit-ingest` | `docker build ingest` | `python -m ingest.worker` (polls forever) or `--drain` (one pass, for job runners) | Postgres, and the uploads (same disk or the bucket) |
+| `conduit-web` | `docker build web` | Next.js standalone on `:3001` | Postgres (Better Auth tables, `pnpm auth:migrate` once), the gateway's URL |
+
+The browser never talks to the gateway's admin API directly: the web server mints a
+15-minute JWT from the session and calls the gateway, which checks it against the web
+app's public keys (`/api/auth/jwks`). Agents call the gateway's `/mcp` directly.
+
+## Configuration that decides where things live
+
+| Variable (gateway unless noted) | Default | What it does |
+| --- | --- | --- |
+| `DATABASE_URL` (all three) | local dev DB | Postgres 17 + pgvector |
+| `REDIS_URL` | `redis://127.0.0.1:16379/0` | Rate limits. Down: calls fail closed |
+| `STORAGE` | `local` | `local`: uploads go to `UPLOAD_DIR`, which the worker must also see (same host, or a shared volume). `s3`: uploads go to a bucket and the worker reads `s3://bucket/key` |
+| `UPLOAD_DIR` | `../.data/uploads` | Local storage directory |
+| `S3_ENDPOINT` (gateway + worker) | AWS S3 in `S3_REGION` | e.g. `https://<account>.r2.cloudflarestorage.com`, `https://storage.googleapis.com`, `http://s3:8333` (the compose `s3` service) |
+| `S3_REGION` (gateway + worker) | `us-east-1` | `auto` for R2 |
+| `S3_BUCKET`, `S3_PREFIX` | none | Bucket (required for `s3`) and an optional key prefix |
+| `S3_PATH_STYLE` (gateway + worker) | `false` | `true` for MinIO and most self-hosted stores |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (gateway + worker) | none | The bucket's access key pair (GCS: HMAC keys). Static keys only; instance roles and workload identity are not read |
+| `INGEST_TRIGGER` | `poll` | `poll`: the worker polls the queue, which works on every host. `cloudrun-job` is reserved and not built (startup refuses it) |
+| `CONDUIT_SECRETS_KEY` | none | base64 32 bytes; seals the workspaces' model keys. Unset: BYOK off, answers use the fake |
+| `CONDUIT_AGENT_SIGNING_KEY` | none | Ed25519 key for agent tokens. Unset: `/oauth/token` and `/mcp` answer 503 |
+| `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `*_MODEL` | provider defaults | Where the BYOK providers are called and their default models |
+
+## Run it with Docker Compose (any machine)
+
+```bash
+docker compose up -d --wait                    # db + redis only, for development
+docker compose --profile full up --build       # + migrate, gateway, ingest, web
+```
+
+The whole stack, in order:
+
+```bash
+# 1. Secrets in a file outside the repo (never commit it):
+#    BETTER_AUTH_SECRET=<openssl rand -base64 32>
+#    CONDUIT_SECRETS_KEY=<openssl rand -base64 32>        # BYOK model keys; unset = fake model only
+#    CONDUIT_AGENT_SIGNING_KEY=<openssl rand -base64 32>  # agent tokens; or CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1
+# 2. Better Auth's tables. The web app checks for them once at startup, so this comes first:
+docker compose up -d --wait db
+(cd web && DATABASE_URL=postgres://conduit:conduit@127.0.0.1:15433/conduit pnpm auth:migrate)
+# 3. Everything else:
+docker compose --env-file ~/conduit.env --profile full up -d --build --wait
+```
+
+The web container is healthy once its JWKS answers, and the gateway waits for that (it
+fetches the keys once at startup and backs off for minutes after a failure). Without the
+auth tables the web app stays unhealthy and the gateway never starts: run step 2 and
+restart `web`. There is no mail provider in compose (`EMAIL_LOG_ONLY=1`): verification and
+reset links are printed by `docker compose logs web`. That is for a local stack only;
+anyone who can read the log can confirm any address.
+
+**Another port or host.** The browser's origin must match `BETTER_AUTH_URL`: Better Auth
+trusts only that origin, so a sign-in posted from anywhere else is refused with
+`403 INVALID_ORIGIN` and no session is set (this is why the demo sign-in "didn't keep a
+session" on port 3014 with `BETTER_AUTH_URL=http://localhost:3001`). The same URL is the
+issuer of the API tokens, which the gateway checks (`AUTH_ISSUER`) and allows for CORS. In
+compose, set both with `WEB_URL=http://localhost:3014 WEB_PORT=3014`; elsewhere set
+`BETTER_AUTH_URL` on the web app and `AUTH_ISSUER` + `CORS_ORIGINS` on the gateway to the
+same origin.
+
+Uploads default to local disk on the shared `uploads` volume: the gateway (uid 65532)
+writes, the worker reads through group 65532 (`uploads-init` sets the volume's owner
+once). To keep uploads in an S3-compatible bucket instead, run the bundled S3 server and
+switch the gateway to it:
+
+```bash
+STORAGE=s3 docker compose --profile full --profile s3 up --build
+```
+
+`s3-init` creates the `conduit-uploads` bucket, and the gateway waits for it. For a real
+bucket, set `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_PATH_STYLE` and the two `AWS_*`
+keys in the environment and leave out `--profile s3`.
+
+**Which S3 server compose bundles, and why.** The `s3` profile runs **SeaweedFS**
+(`chrislusf/seaweedfs:4.59`, pinned by digest
+`sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef`). Checked on
+2026-12-22: the image is published by SeaweedFS's author, its OCI labels name
+`github.com/seaweedfs/seaweedfs` as the source (Apache-2.0), it is a long-running,
+widely used project, and both of Conduit's SigV4 clients pass against it (the Go and
+Python real-server tests, and the compose stack with the gateway writing and the worker
+reading). What was ruled out: `minio/minio` (Docker Hub, no longer published),
+`quay.io/minio/minio` (401 without a login), `bitnami/minio` (not found); `pgsty/silo`
+pulls, and the earlier tests passed against it (a MinIO fork by the Pigsty project, AGPL-3.0, labels point at
+`github.com/pgsty/silo`) but is a young community fork; `rustfs/rustfs` pulls but its image
+carries no source label and the project is newer. `MINIO_IMAGE` still overrides the image
+(the name is kept for existing setups); it has to accept the same `weed server` arguments.
+To test against any other S3 server, start it yourself and point `S3_TEST_ENDPOINT` (tests)
+or `S3_ENDPOINT` (stack) at it.
+
+## Anywhere else
+
+1. Provision Postgres 17 with pgvector and a Redis.
+2. Run the gateway image's `migrate` once per release, before the new gateway starts.
+   Write migrations the previous release can live with (add columns; don't rename).
+3. Run the gateway and web containers behind HTTPS, and one or more worker containers
+   (`python -m ingest.worker`). Workers can scale freely: jobs are claimed with
+   `FOR UPDATE SKIP LOCKED` under a lease.
+4. If gateway and workers don't share a disk (most platforms), set `STORAGE=s3`.
+5. Run `pnpm auth:migrate` from `web/` against the database once.
+6. Pass secrets through the platform's secret store as environment variables.
+
+## Optional target: Google Cloud (`deploy/gcp/`)
 
 What you would run, why, and what happens when you do. After the first time, a release
 is one command (`bash deploy/gcp/deploy.sh`).
 
-## The shape of it
+### The shape of it on Google Cloud
 
 ```
  browser ──► conduit-web (Cloud Run, Next.js :3001) ──JWT──► conduit-gateway (Cloud Run, Go)
@@ -37,7 +166,7 @@ is one command (`bash deploy/gcp/deploy.sh`).
   a 15-minute JWT from the session and calls the gateway itself; the gateway checks it
   against the web app's public keys (`/api/auth/jwks`).
 
-## Accounts you need (one-time)
+### Accounts you need (one-time)
 
 | Account | What for | Cost |
 | --- | --- | --- |
@@ -51,19 +180,19 @@ is one command (`bash deploy/gcp/deploy.sh`).
 OAuth callback URLs, once the web URL is known: `<WEB_URL>/api/auth/callback/google` and
 `<WEB_URL>/api/auth/callback/github`.
 
-## Step 1. Sign in
+### Step 1. Sign in
 
 ```bash
 gcloud auth login
 gcloud auth application-default login     # used by the Cloud SQL proxy
 ```
 
-## Step 2. Edit `deploy/gcp/config.sh`
+### Step 2. Edit `deploy/gcp/config.sh`
 
 Set `PROJECT_ID` and `REGION`. `DOMAIN` is the placeholder `conduit.samanp.xyz`; set
 `WEB_URL_OVERRIDE=https://$DOMAIN` only after the domain is mapped to `conduit-web`.
 
-## Step 3. One-time setup: `bash deploy/gcp/setup.sh`
+### Step 3. One-time setup: `bash deploy/gcp/setup.sh`
 
 Safe to re-run. In order:
 
@@ -84,12 +213,12 @@ Safe to re-run. In order:
    each with Cloud SQL access and only its own secrets.
 9. Creates a budget alert. A budget alerts; it doesn't stop spending.
 
-## Step 4. Auth tables: `bash deploy/gcp/auth-migrate.sh`
+### Step 4. Auth tables: `bash deploy/gcp/auth-migrate.sh`
 
 Reads the password from Secret Manager, starts the Cloud SQL proxy, waits until it
 listens, runs `pnpm auth:migrate` through it and stops the proxy.
 
-## Step 5. Deploy: `bash deploy/gcp/deploy.sh`
+### Step 5. Deploy: `bash deploy/gcp/deploy.sh`
 
 Run from a clean commit; the image tag is the commit hash.
 
@@ -106,12 +235,22 @@ Run from a clean commit; the image tag is the commit hash.
 6. Deploys the web app on port 3001 with its secrets and `API_URL` pointing at the gateway.
 7. Smoke test: `GET /healthz` on the gateway and `/login` on the web app.
 
-## Known gaps before this is real
+### Known gaps before this is real
 
 - **Untested end to end.** See the banner.
-- **Uploads have nowhere to live.** `documents.source_uri` is a local path today. The
-  upload endpoint (Phase 2) needs a bucket (or Postgres large objects) that the ingest
-  job can read, and should execute the job on enqueue instead of waiting for the schedule.
+- **Uploads need a bucket here.** Cloud Run instances don't share a disk, so set
+  `STORAGE=s3` in `config.sh` with `S3_BUCKET` (defaults: endpoint
+  `https://storage.googleapis.com`, region `auto`, virtual-hosted style), and give
+  `setup.sh` an HMAC key pair for the bucket (stored as `conduit-s3-access-key-id` and
+  `conduit-s3-secret-access-key`, readable by the gateway and ingest service accounts).
+  `deploy.sh` then passes the settings as env vars and the keys as secrets to the gateway
+  and the ingest job, and refuses to deploy if the bucket or a key secret is missing. Like
+  the rest of these scripts, never run. Creating the bucket and the HMAC key is manual.
+- **Agent tokens and BYOK keys.** `deploy.sh` doesn't pass `CONDUIT_AGENT_SIGNING_KEY` or
+  `CONDUIT_SECRETS_KEY` yet, so `/mcp` answers 503 and answers use the offline fake.
+- **The ingest job runs on a schedule.** `INGEST_TRIGGER=cloudrun-job` (execute the
+  job on each upload) is reserved but not built; use a polling worker (min instances 1)
+  or the 5-minute schedule.
 - **One database login for all three services** (Tracebase TB-030/TB-043). Split into
   per-service roles before real tenants.
 - **The gateway is public.** `/mcp` must be reachable by agents, but the admin API could
@@ -122,7 +261,7 @@ Run from a clean commit; the image tag is the commit hash.
 - **Auth migrations run from a laptop** (TB-041). Move them into a job built from the
   same tag.
 
-## Rolling back
+### Rolling back
 
 ```bash
 gcloud run revisions list --service conduit-web --region <REGION>
@@ -131,7 +270,7 @@ gcloud run services update-traffic conduit-web --region <REGION> --to-revisions 
 
 Same for `conduit-gateway`. Migrations don't roll back automatically.
 
-## Costs (rough, us-central1)
+### Costs (rough, us-central1)
 
 | Piece | Idle | Notes |
 | --- | --- | --- |
@@ -139,16 +278,6 @@ Same for `conduit-gateway`. Migrations don't roll back automatically.
 | Cloud Run services and jobs | ~$0 | Scale to zero; the ingest job runs for seconds when the queue is empty |
 | Cloud Scheduler | ~$0 | 3 free jobs per account |
 | Artifact Registry, Cloud Build | cents | Delete old images now and then |
-
-## Local alternative (what actually runs today)
-
-```bash
-docker compose up -d --wait                    # db + redis only
-docker compose --profile full up --build       # + migrate, gateway, ingest, web
-```
-
-The `full` profile needs Better Auth's tables first: `cd web && pnpm auth:migrate` against
-`postgres://conduit:conduit@127.0.0.1:15433/conduit`.
 
 ## CI
 

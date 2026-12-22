@@ -44,6 +44,25 @@ pnpm dev                                    # http://localhost:3001
 Sign in with "Continue as demo" and `/app` lists the documents the worker
 ingested, with each one's quality report.
 
+### Uploads in an S3-compatible bucket (optional)
+
+Uploads go to `UPLOAD_DIR` by default. To try the bucket path locally:
+
+```bash
+docker compose --profile s3 up -d --wait s3 s3-init   # SeaweedFS S3 API on :19000
+export STORAGE=s3 S3_ENDPOINT=http://127.0.0.1:19000 S3_BUCKET=conduit-uploads S3_PATH_STYLE=true \
+       AWS_ACCESS_KEY_ID=conduit-minio AWS_SECRET_ACCESS_KEY=conduit-minio-dev-only
+# then start the gateway and the worker in this shell; the worker reads the same S3_* / AWS_* names
+```
+
+The S3 tests against a real server are opt-in (they skip otherwise):
+
+```bash
+export S3_TEST_ENDPOINT=http://127.0.0.1:19000 S3_TEST_ACCESS_KEY=conduit-minio S3_TEST_SECRET_KEY=conduit-minio-dev-only
+cd gateway && go test -run S3 ./internal/upload/
+cd ingest  && uv run pytest tests/test_storage.py
+```
+
 ## The contracts that must not drift
 
 Two languages read the same database, so three things are pinned rather than
