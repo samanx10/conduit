@@ -66,10 +66,10 @@ services:
         condition: service_healthy
 
   # The whole stack in containers: `docker compose --profile full up --build`.
-  # Plain `docker compose up` still starts only db and redis. Better Auth's
-  # tables are not created here, and the web app checks for them once at
-  # startup: `docker compose up -d --wait db`, then `pnpm auth:migrate` in web/
-  # against 127.0.0.1:15433, then the full profile. Dev-only values; put real
+  # Plain `docker compose up` still starts only db and redis. The full profile
+  # creates Better Auth's tables itself (`auth-migrate`, below) before the web
+  # app starts, because the web app checks for them once at startup. Dev-only
+  # values; put real
   # secrets (BETTER_AUTH_SECRET, CONDUIT_SECRETS_KEY, CONDUIT_AGENT_SIGNING_KEY)
   # in an env file outside the repo: `--env-file`.
   #
@@ -173,6 +173,23 @@ services:
         condition: service_completed_successfully
     restart: on-failure
 
+  # Better Auth's tables. The runtime image is standalone and has no CLI, so this
+  # runs from the web build stage (same Dockerfile, cached layers).
+  auth-migrate:
+    profiles: [full]
+    build:
+      context: ./web
+      target: build
+    image: conduit-web-build
+    command: ["pnpm", "auth:migrate"]
+    environment:
+      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      BETTER_AUTH_URL: ${WEB_URL:-http://localhost:3001}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-local-compose-only-not-a-secret-0000000000}
+    depends_on:
+      db:
+        condition: service_healthy
+
   web:
     profiles: [full]
     build: ./web
@@ -191,7 +208,7 @@ services:
     ports:
       - "127.0.0.1:${WEB_PORT:-3001}:3001"
     # Healthy once the JWKS answers 200, which also needs Better Auth's tables
-    # (`pnpm auth:migrate`, see above): without them it stays unhealthy and
+    # (`auth-migrate` above): without them it stays unhealthy and
     # the gateway doesn't start.
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/api/auth/jwks"]
@@ -200,8 +217,8 @@ services:
       retries: 40
       start_period: 5s
     depends_on:
-      db:
-        condition: service_healthy
+      auth-migrate:
+        condition: service_completed_successfully
 
 volumes:
   pgdata:
