@@ -176,7 +176,17 @@ function AuditRow({ event, agentName }: { event: AuditEvent; agentName: string |
           <span className="font-mono text-xs text-fg">{event.tool}</span>
         </span>
         <span className="min-w-0 truncate font-mono text-xs text-muted">{event.trace_id ?? "—"}</span>
-        <span>{isDecision(event.decision) ? <DecisionBadge decision={event.decision} /> : <Tag className="font-mono">{event.decision}</Tag>}</span>
+        <span className="flex flex-wrap items-center gap-1">
+          {isDecision(event.decision) ? <DecisionBadge decision={event.decision} /> : <Tag className="font-mono">{event.decision}</Tag>}
+          {/* ALLOWED means the gateway let the call through; the tool itself can
+              still come back empty (NOT_FOUND). Say so in the row, not only in
+              the expanded detail, so it never reads as a clean success. */}
+          {event.decision === "ALLOWED" && event.error ? (
+            <Tag className="font-mono text-warn">
+              {/not found/i.test(event.error) ? "tool: not found" : "tool error"}
+            </Tag>
+          ) : null}
+        </span>
         <span className="font-mono text-xs text-muted md:text-right">{formatMicros(event.total_us)}</span>
         <span className="font-mono text-xs text-muted md:text-right">{formatMicros(overheadMicros(event.stage_us))}</span>
       </summary>

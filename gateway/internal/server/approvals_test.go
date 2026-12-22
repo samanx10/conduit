@@ -446,3 +446,53 @@ func TestHeldCallRowsGuardThemselves(t *testing.T) {
 		}
 	}
 }
+
+// A self-serve workspace has no directory of its own. Its first agent brings
+// in the sample company's people and accounts, so the planted-invoice story
+// ends with an executed reset instead of NOT_FOUND. A workspace that already
+// has a directory (tenant A here) gets nothing added.
+func TestNewWorkspaceGetsSampleDirectory(t *testing.T) {
+	e := newEnv(t, generous)
+	ctx := context.Background()
+	tenant := "wor_" + randHex(6)
+	t.Cleanup(func() {
+		for _, table := range []string{"mock_accounts", "directory_users"} {
+			_, _ = e.st.Pool().Exec(context.Background(), `DELETE FROM `+table+` WHERE tenant_id = $1`, tenant)
+		}
+	})
+	agent := e.createAgent(tenant, resetTool, "lookup_user")
+	e.createAgent(tenant) // a second agent seeds nothing twice
+	cs := e.session(e.agentToken(agent))
+
+	if code, u := callTool(t, cs, "lookup_user", map[string]any{"email": "dana.lee@acme.example"}, ""); code != "ALLOWED" || u["name"] != "Dana Lee" {
+		t.Fatalf("lookup_user in a new workspace: %s %v", code, u)
+	}
+	const target = "finance-admin@acme.example"
+	id := hold(t, cs, target, "trace-sample")
+	status, body := e.decide(tenant, id, "approve", nil)
+	a := approval(t, body)
+	if status != 200 || a["error"] != nil || a["result"].(map[string]any)["status"] != "reset_link_sent" {
+		t.Fatalf("approve in a new workspace: %d %v", status, a)
+	}
+	if n := e.resetCount(tenant, target); n != 1 {
+		t.Fatalf("reset ran %d times", n)
+	}
+
+	var accounts, people, tenantA int
+	if err := e.st.Pool().QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM mock_accounts WHERE tenant_id = $1),
+		       (SELECT count(*) FROM directory_users WHERE tenant_id = $1)`,
+		tenant).Scan(&accounts, &people); err != nil {
+		t.Fatal(err)
+	}
+	if accounts != 6 || people != 4 {
+		t.Fatalf("sample directory: %d accounts, %d people", accounts, people)
+	}
+	e.createAgent(e.tenantA)
+	if err := e.st.Pool().QueryRow(ctx, `SELECT count(*) FROM mock_accounts WHERE tenant_id = $1`, e.tenantA).Scan(&tenantA); err != nil {
+		t.Fatal(err)
+	}
+	if tenantA != 1 {
+		t.Fatalf("a workspace with its own directory got the sample one: %d accounts", tenantA)
+	}
+}

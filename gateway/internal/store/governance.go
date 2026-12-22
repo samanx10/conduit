@@ -46,14 +46,31 @@ func (s *Store) CreateAgent(ctx context.Context, tenant, name, clientID, secretH
 	if tenant == "" {
 		return Agent{}, ErrNoTenant
 	}
-	row := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Agent{}, fmt.Errorf("create agent: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	a, err := scanAgent(tx.QueryRow(ctx, `
 		WITH a AS (
 			INSERT INTO agents (tenant_id, name, client_id, secret_hash, created_by)
 			VALUES ($1, $2, $3, $4, $5)
 			RETURNING *)
 		SELECT a.id, a.tenant_id, a.name, a.client_id, a.created_by, a.created_at, a.revoked_at, '{}'::text[] FROM a`,
-		tenant, name, clientID, secretHash, createdBy)
-	return scanAgent(row)
+		tenant, name, clientID, secretHash, createdBy))
+	if err != nil {
+		return Agent{}, err
+	}
+	// A new workspace gets the sample company's mock directory and accounts,
+	// so lookup_user and reset_password work in the samples (a no-op for a
+	// workspace that already has its own).
+	if _, err := tx.Exec(ctx, `SELECT seed_sample_directory($1)`, tenant); err != nil {
+		return Agent{}, fmt.Errorf("seed sample directory: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, fmt.Errorf("create agent: %w", err)
+	}
+	return a, nil
 }
 
 func (s *Store) Agents(ctx context.Context, tenant string) ([]Agent, error) {
