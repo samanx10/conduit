@@ -55,6 +55,10 @@ type Config struct {
 	RedisURL             string
 	RateLimitPerMinute   int
 	RateLimitBurst       int
+	// /oauth/token limits, applied per client IP and per client_id.
+	OAuthRatePerMinute int  // OAUTH_RATE_PER_MINUTE, default 10
+	OAuthRateBurst     int  // OAUTH_RATE_BURST, default 5
+	TrustProxy         bool // TRUST_PROXY=1: client IP from X-Forwarded-For
 
 	// Approvals (Phase 4): how long a held high-risk call waits for a person.
 	ApprovalTTL time.Duration // APPROVAL_TTL, default 24h
@@ -103,6 +107,18 @@ func Load() (Config, error) {
 	if c.AgentTokenTTL, err = time.ParseDuration(env("AGENT_TOKEN_TTL", "10m")); err != nil {
 		return Config{}, fmt.Errorf("AGENT_TOKEN_TTL: %w", err)
 	}
+	// Revocation is checked per call, but a leaked token is still a bearer
+	// credential until it expires: no day-long (or negative) lifetimes.
+	if c.AgentTokenTTL < time.Minute || c.AgentTokenTTL > 24*time.Hour {
+		return Config{}, fmt.Errorf("AGENT_TOKEN_TTL must be between 1m and 24h, got %s", c.AgentTokenTTL)
+	}
+	if c.OAuthRatePerMinute, err = strconv.Atoi(env("OAUTH_RATE_PER_MINUTE", "10")); err != nil || c.OAuthRatePerMinute <= 0 {
+		return Config{}, fmt.Errorf("OAUTH_RATE_PER_MINUTE must be a positive integer")
+	}
+	if c.OAuthRateBurst, err = strconv.Atoi(env("OAUTH_RATE_BURST", "5")); err != nil || c.OAuthRateBurst <= 0 {
+		return Config{}, fmt.Errorf("OAUTH_RATE_BURST must be a positive integer")
+	}
+	c.TrustProxy = env("TRUST_PROXY", "") == "1"
 	if c.RateLimitPerMinute, err = strconv.Atoi(env("RATE_LIMIT_PER_MINUTE", "120")); err != nil || c.RateLimitPerMinute <= 0 {
 		return Config{}, fmt.Errorf("RATE_LIMIT_PER_MINUTE must be a positive integer")
 	}

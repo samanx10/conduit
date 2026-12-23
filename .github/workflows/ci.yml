@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # Phase branches are pushed without a PR; they get the same checks.
+    branches: [main, "phase-*"]
   pull_request:
 
 permissions:
@@ -46,6 +47,10 @@ jobs:
       - name: migrations apply
         working-directory: gateway
         run: go run ./cmd/migrate up
+      # Every Down section runs once, then the schema comes back for the tests.
+      - name: migrations roll back and reapply
+        working-directory: gateway
+        run: go run ./cmd/migrate reset && go run ./cmd/migrate up
       - name: gofmt
         working-directory: gateway
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }

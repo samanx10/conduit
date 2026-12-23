@@ -47,13 +47,13 @@ func (s *Server) WithRetrieval(d RetrievalDeps) *Server {
 // internal/retrieval, and Scope is built from the verified token only.
 func (s *Server) registerRetrieval(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/documents", s.requireHuman(s.documents))
-	mux.HandleFunc("POST /v1/documents", s.requireHuman(s.uploadDocument))
+	mux.HandleFunc("POST /v1/documents", s.requireHuman(s.requireMember(s.uploadDocument)))
 	mux.HandleFunc("POST /v1/search", s.requireHuman(s.search))
 	mux.HandleFunc("POST /v1/search/debug", s.requireHuman(s.searchDebug))
 	mux.HandleFunc("POST /v1/answer", s.requireHuman(s.answer))
 	mux.HandleFunc("GET /v1/settings/model-key", s.requireHuman(s.getModelKey))
-	mux.HandleFunc("PUT /v1/settings/model-key", s.requireHuman(s.putModelKey))
-	mux.HandleFunc("DELETE /v1/settings/model-key", s.requireHuman(s.deleteModelKey))
+	mux.HandleFunc("PUT /v1/settings/model-key", s.requireHuman(s.requireMember(s.putModelKey)))
+	mux.HandleFunc("DELETE /v1/settings/model-key", s.requireHuman(s.requireMember(s.deleteModelKey)))
 }
 
 // scopeOf is the only place a retrieval Scope is built. Note what is not here:

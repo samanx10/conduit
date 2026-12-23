@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lestrrat-go/httprc/v3"
@@ -89,6 +90,19 @@ func (v *HumanVerifier) Verify(ctx context.Context, token string) (Principal, er
 	if err != nil {
 		return Principal{}, fmt.Errorf("%w: %w", ErrKeysUnavailable, err)
 	}
+	// A kid we have never seen usually means the web app rotated its signing
+	// key since our last fetch. Refetch once instead of refusing every user
+	// until the background refresh comes round. A known kid with a bad
+	// signature is a forgery, not a rotation, so it never triggers a fetch.
+	if kid, ok := sigs[0].ProtectedHeaders().KeyID(); ok && kid != "" {
+		if _, known := set.LookupKeyID(kid); !known {
+			if r, ok := v.keys.(Refresher); ok {
+				if fresh, err := r.Refresh(ctx); err == nil {
+					set = fresh
+				}
+			}
+		}
+	}
 
 	parsed, err := jwt.Parse([]byte(token),
 		jwt.WithKeySet(set),
@@ -142,11 +156,26 @@ func BearerToken(r *http.Request) (string, bool) {
 	return strings.TrimSpace(token), true
 }
 
+// Refresher is a KeySource that can refetch its keys on demand, used when a
+// token names a kid the cached set doesn't have.
+type Refresher interface {
+	Refresh(ctx context.Context) (jwk.Set, error)
+}
+
+// refreshEvery caps on-demand refetches. Anyone can send a token with a made-up
+// kid, so without a cap each one would cost a request to the web app.
+const refreshEvery = 30 * time.Second
+
 // RemoteKeySet caches the web app's JWKS and refreshes it in the background,
 // so a key rotation does not need a redeploy and every request does not need a fetch.
 type RemoteKeySet struct {
 	cache *jwk.Cache
 	url   string
+
+	// mu makes on-demand refreshes single-flight: callers that arrive during a
+	// fetch wait for it and then reuse its result instead of fetching again.
+	mu          sync.Mutex
+	lastRefresh time.Time
 }
 
 func NewRemoteKeySet(ctx context.Context, url string) (*RemoteKeySet, error) {
@@ -162,6 +191,18 @@ func NewRemoteKeySet(ctx context.Context, url string) (*RemoteKeySet, error) {
 
 func (r *RemoteKeySet) Keys(ctx context.Context) (jwk.Set, error) {
 	return r.cache.Lookup(ctx, r.url)
+}
+
+// Refresh refetches the JWKS, at most once per refreshEvery. Inside that
+// window it returns the cached set.
+func (r *RemoteKeySet) Refresh(ctx context.Context) (jwk.Set, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if time.Since(r.lastRefresh) < refreshEvery {
+		return r.cache.Lookup(ctx, r.url)
+	}
+	r.lastRefresh = time.Now()
+	return r.cache.Refresh(ctx, r.url)
 }
 
 // StaticKeySet is a fixed set of keys (tests, and any future pinned key).

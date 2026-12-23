@@ -26,6 +26,8 @@ type Server struct {
 	corsOrigins map[string]bool
 	rt          RetrievalDeps // routes_retrieval.go
 	gov         *Governance   // set by SetGovernance (routes_governance.go)
+	// hashSlots caps concurrent /oauth/token secret checks (set by SetGovernance).
+	hashSlots chan struct{}
 }
 
 func New(st *store.Store, verifier *auth.HumanVerifier, repo *retrieval.Repository, log *slog.Logger, origins []string) *Server {
@@ -83,6 +85,23 @@ func (s *Server) requireHuman(next func(http.ResponseWriter, *http.Request, auth
 	}
 }
 
+// demoReadOnly is what a demo sign-in gets on any change. Every visitor shares
+// the demo workspace, so one of them must not be able to revoke its agents,
+// decide its held calls or swap its model key for everyone else.
+const demoReadOnly = "The demo workspace is read-only. Sign up to make changes."
+
+// requireMember refuses demo sign-ins on mutating routes. Reads, search, the
+// retrieval debugger and answers stay open: they are the demo.
+func (s *Server) requireMember(next func(http.ResponseWriter, *http.Request, auth.Principal)) func(http.ResponseWriter, *http.Request, auth.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+		if p.Role == "demo" {
+			writeJSON(w, http.StatusForbidden, errorBody(demoReadOnly))
+			return
+		}
+		next(w, r, p)
+	}
+}
+
 func (s *Server) me(w http.ResponseWriter, _ *http.Request, p auth.Principal) {
 	// The claim is called "tenant" here because that is what Conduit calls a
 	// workspace; the web app mints it under the same name (lib/product.ts).
@@ -127,10 +146,22 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the connection (per-route deadlines).
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// writeJSON encodes before writing the status: encoding after WriteHeader sent
+// a 200 with an empty body when a value could not be encoded (a NaN score).
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	b, err := json.Marshal(body)
 	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		slog.Error("encode response", "error", err, "status", status)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"detail":"Could not encode the response"}` + "\n"))
+		return
+	}
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(append(b, '\n'))
 }
 
 // The web app reads `detail` for the human-readable reason (lib/api.ts).

@@ -1,5 +1,7 @@
 // Illustrative data for the hero product mock (the admin approvals view).
-// Sample values for the demo tenant `acme`, not measurements or real traffic.
+// Sample values for the demo tenant `acme`, not real traffic. The only latencies shown are
+// the measured MCP search_documents p50 and p95 (STATUS.md, Measured numbers); tools
+// without a measurement show none.
 
 import type { StageId } from "@/lib/pipeline";
 
@@ -28,11 +30,11 @@ export const heldCall: StreamCall = {
 
 export const callStream: readonly StreamCall[] = [
   heldCall,
-  { id: "tr_7c1e0a91", time: "14:07:29", tool: "search_documents", principal: "agent:it-triage", decision: "allowed", stopsAt: "audit", latency: "212 ms" },
-  { id: "tr_7c1e0a8f", time: "14:07:12", tool: "get_passage", principal: "agent:it-triage", decision: "allowed", stopsAt: "audit", latency: "38 ms" },
-  { id: "tr_7c1e0a8c", time: "14:06:58", tool: "lookup_user", principal: "agent:it-triage", decision: "allowed", stopsAt: "audit", latency: "91 ms" },
+  { id: "tr_7c1e0a91", time: "14:07:29", tool: "search_documents", principal: "agent:it-triage", decision: "allowed", stopsAt: "audit", latency: "2.47 ms" },
+  { id: "tr_7c1e0a8f", time: "14:07:12", tool: "get_passage", principal: "agent:it-triage", decision: "allowed", stopsAt: "audit", latency: null },
+  { id: "tr_7c1e0a8c", time: "14:06:58", tool: "lookup_user", principal: "agent:it-triage", decision: "allowed", stopsAt: "audit", latency: null },
   { id: "tr_7c1e0a88", time: "14:06:40", tool: "reset_password", principal: "agent:billing-bot", decision: "denied", stopsAt: "grant-check", latency: null },
-  { id: "tr_7c1e0a87", time: "14:06:37", tool: "search_documents", principal: "agent:billing-bot", decision: "allowed", stopsAt: "audit", latency: "187 ms" },
+  { id: "tr_7c1e0a87", time: "14:06:37", tool: "search_documents", principal: "agent:billing-bot", decision: "allowed", stopsAt: "audit", latency: "2.80 ms" },
 ];
 
 export type AdminNavIcon = "ask" | "documents" | "retrieval" | "grants" | "approvals" | "audit" | "agents";

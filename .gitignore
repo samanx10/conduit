@@ -15,3 +15,8 @@ __pycache__/
 
 # Local uploads (UPLOAD_DIR default)
 /.data/
+
+# Secrets: compose reads ./.env on its own
+.env
+.env.*
+!.env.example

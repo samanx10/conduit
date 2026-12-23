@@ -150,7 +150,7 @@ func (s *Service) Hold(ctx context.Context, r pipeline.HoldRequest) (pipeline.Ho
 		// An expired twin must not block a fresh hold.
 		if _, err := s.pool.Exec(ctx, `
 			UPDATE tool_calls SET status = 'expired', decided_at = now()
-			WHERE tenant_id = $1 AND agent_id::text = $2 AND tool_name = $3 AND args_hash = $4
+			WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4
 			  AND status = 'pending' AND expires_at <= now()`,
 			r.Tenant, r.AgentID, r.Tool, hash); err != nil {
 			return pipeline.Hold{}, fmt.Errorf("hold: expire: %w", err)
@@ -173,7 +173,7 @@ func (s *Service) Hold(ctx context.Context, r pipeline.HoldRequest) (pipeline.Ho
 		h.Created = false
 		err = s.pool.QueryRow(ctx, `
 			SELECT id, expires_at FROM tool_calls
-			WHERE tenant_id = $1 AND agent_id::text = $2 AND tool_name = $3 AND args_hash = $4 AND status = 'pending'`,
+			WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4 AND status = 'pending'`,
 			r.Tenant, r.AgentID, r.Tool, hash,
 		).Scan(&h.CallID, &h.ExpiresAt)
 		if err == nil {
@@ -187,10 +187,33 @@ func (s *Service) Hold(ctx context.Context, r pipeline.HoldRequest) (pipeline.Ho
 }
 
 func (s *Service) LinkAudit(ctx context.Context, tenant, callID string, auditID int64) error {
+	if !ValidID(callID) {
+		return ErrNotFound
+	}
 	_, err := s.pool.Exec(ctx, `
 		UPDATE tool_calls SET requested_audit_id = $3
-		WHERE id::text = $1 AND tenant_id = $2 AND requested_audit_id IS NULL`, callID, tenant, auditID)
+		WHERE id = $1::uuid AND tenant_id = $2 AND requested_audit_id IS NULL`, callID, tenant, auditID)
 	return err
+}
+
+var _ pipeline.HoldCanceler = (*Service)(nil)
+
+// CancelHold withdraws a hold whose request left no audit row: stage 8 failed
+// after the risk gate stored the call. Nobody decided it, so it becomes
+// expired, with the reason. Only a pending call that no audit row links to is
+// touched; a re-send that was audited keeps it.
+func (s *Service) CancelHold(ctx context.Context, tenant, callID, reason string) error {
+	if !ValidID(callID) {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE tool_calls SET status = 'expired', decided_at = now(), reason = $3
+		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'pending' AND requested_audit_id IS NULL`,
+		callID, tenant, reason)
+	if err != nil {
+		return fmt.Errorf("cancel hold: %w", err)
+	}
+	return nil
 }
 
 // expireDue marks the tenant's overdue pending calls expired. Lazy expiry:
@@ -299,7 +322,7 @@ func (s *Service) Get(ctx context.Context, tenant, id string) (Call, error) {
 }
 
 func (s *Service) get(ctx context.Context, tenant, id string) (Call, error) {
-	c, err := scanCall(s.pool.QueryRow(ctx, `SELECT `+callColumns+callFrom+` WHERE c.id::text = $1 AND c.tenant_id = $2`, id, tenant))
+	c, err := scanCall(s.pool.QueryRow(ctx, `SELECT `+callColumns+callFrom+` WHERE c.id = $1::uuid AND c.tenant_id = $2`, id, tenant))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Call{}, ErrNotFound
 	}
@@ -330,6 +353,8 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 	if approve {
 		// Approving runs the tool as the agent. If the agent has since lost
 		// the grant (or the tool is gone), refuse; the person can reject.
+		// This is the quick answer; the check that holds is repeated, with
+		// locks, inside the decision's transaction below.
 		if _, ok := s.registry.Get(current.Tool); !ok {
 			return current, ErrUnavailable
 		}
@@ -358,10 +383,31 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 		return Call{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if approve {
+		// Lock the grant, the tool and the agent until the decision commits.
+		// A revoke, grant delete or tool disable that commits first leaves no
+		// row here (FOR SHARE re-reads a row a concurrent writer changed); one
+		// that starts later waits for this decision. A plain EXISTS in the
+		// UPDATE would not be enough under READ COMMITTED.
+		var one int
+		err := tx.QueryRow(ctx, `
+			SELECT 1 FROM grants g
+				JOIN tools t ON t.name = g.tool_name
+				JOIN agents a ON a.id = g.agent_id
+			WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND g.tool_name = $3
+				AND t.enabled AND a.revoked_at IS NULL
+			FOR SHARE OF g, t, a`, tenant, current.AgentID, current.Tool).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return current, ErrUnavailable
+		}
+		if err != nil {
+			return Call{}, fmt.Errorf("grant check: %w", err)
+		}
+	}
 	var won bool
 	err = tx.QueryRow(ctx, `
 		UPDATE tool_calls SET status = $3, decided_by = $4, decided_at = now(), reason = $5
-		WHERE id::text = $1 AND tenant_id = $2 AND status = 'pending' AND expires_at > now()
+		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'pending' AND expires_at > now()
 		RETURNING true`, id, tenant, status, by, why).Scan(&won)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Someone else decided first, or it expired a moment ago.
@@ -443,7 +489,7 @@ func (s *Service) execute(ctx context.Context, c Call, by string) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 	tag, err := tx.Exec(ctx, `
 		UPDATE tool_calls SET executed_at = now(), result = $3, error = $4
-		WHERE id::text = $1 AND tenant_id = $2 AND status = 'approved' AND executed_at IS NULL`,
+		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'approved' AND executed_at IS NULL`,
 		c.ID, c.tenant, result, errCode)
 	if err != nil {
 		return err
@@ -523,7 +569,7 @@ func (s *Service) StatusTool() tools.Func {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return nil, err
 		}
-		if !ValidID(args.CallID) {
+		if !ValidID(args.CallID) || !ValidID(agent) {
 			return nil, tools.ErrNotFound
 		}
 		if err := s.expireDue(ctx, scope.Tenant); err != nil {
@@ -533,7 +579,7 @@ func (s *Service) StatusTool() tools.Func {
 		var result []byte
 		err := s.pool.QueryRow(ctx, `
 			SELECT id, tool_name, status, executed_at IS NOT NULL, result, error, reason, created_at, expires_at, decided_at, executed_at
-			FROM tool_calls WHERE id::text = $1 AND tenant_id = $2 AND agent_id::text = $3`,
+			FROM tool_calls WHERE id = $1::uuid AND tenant_id = $2 AND agent_id = $3::uuid`,
 			args.CallID, scope.Tenant, agent,
 		).Scan(&v.CallID, &v.Tool, &v.Status, &v.Executed, &result, &v.Error, &v.Reason, &v.RequestedAt, &v.ExpiresAt,
 			&v.DecidedAt, &v.ExecutedAt)

@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/samanx10/conduit/gateway/internal/audit"
@@ -25,6 +26,11 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 		StageUS:  out.StageUS,
 		TotalUS:  out.TotalUS,
 	}
+	if out.Code == InvalidArgs && call.Entry != nil {
+		// Arguments that failed validation may carry keys the tool does not
+		// have, holding anything at all: store only the schema's own keys.
+		e.Args = audit.RedactKeep(call.Args, schemaKeys(call.Entry.InputSchema))
+	}
 	if call.Agent != nil {
 		e.AgentID = call.Agent.ID
 		e.TenantID = call.Agent.Tenant
@@ -46,4 +52,18 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return p.audit.Write(ctx, e)
+}
+
+// schemaKeys is the set of top-level properties a tool's input schema names.
+// A schema that can't be read names none, so nothing unknown is stored.
+func schemaKeys(schema json.RawMessage) map[string]bool {
+	var s struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	_ = json.Unmarshal(schema, &s)
+	keys := make(map[string]bool, len(s.Properties))
+	for k := range s.Properties {
+		keys[k] = true
+	}
+	return keys
 }

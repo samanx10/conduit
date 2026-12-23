@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -23,8 +24,9 @@ type KeyStore struct {
 	pool *pgxpool.Pool
 	box  *secrets.Box
 	// AllowHTTP permits a plain-http base URL (local OpenAI-compatible
-	// servers in development). Off in production: the key would cross the
-	// network in the clear.
+	// servers in development) and lets provider clients dial internal
+	// addresses. Off in production: the key would cross the network in the
+	// clear, and a base_url could reach the private network.
 	AllowHTTP        bool
 	AnthropicBaseURL string
 	AnthropicModel   string
@@ -192,6 +194,15 @@ func (k *KeyStore) checkBaseURL(raw string) error {
 	return nil
 }
 
+// httpClient is the provider client for this store: the internal-address
+// guard is lifted only in dev mode, alongside plain http.
+func (k *KeyStore) httpClient() *http.Client {
+	if k.AllowHTTP {
+		return devHTTP
+	}
+	return defaultHTTP
+}
+
 // ModelFor returns the tenant's provider client, or nil when it has no key
 // (or the gateway can't decrypt keys), meaning the offline fake.
 func (k *KeyStore) ModelFor(ctx context.Context, tenant string) (AnswerModel, error) {
@@ -220,15 +231,15 @@ func (k *KeyStore) ModelFor(ctx context.Context, tenant string) (AnswerModel, er
 	}
 	switch provider {
 	case ProviderAnthropic:
-		return Anthropic{BaseURL: k.AnthropicBaseURL, Model: model, APIKey: string(key)}, nil
+		return Anthropic{BaseURL: k.AnthropicBaseURL, Model: model, APIKey: string(key), HTTP: k.httpClient()}, nil
 	case ProviderOpenAI:
 		u := DefaultOpenAIBaseURL
 		if baseURL != nil {
 			u = *baseURL
 		}
-		return OpenAI{BaseURL: u, Model: model, APIKey: string(key)}, nil
+		return OpenAI{BaseURL: u, Model: model, APIKey: string(key), HTTP: k.httpClient()}, nil
 	case ProviderGemini:
-		return Gemini{BaseURL: k.GeminiBaseURL, Model: model, APIKey: string(key)}, nil
+		return Gemini{BaseURL: k.GeminiBaseURL, Model: model, APIKey: string(key), HTTP: k.httpClient()}, nil
 	}
 	return nil, fmt.Errorf("unknown provider %q", provider)
 }

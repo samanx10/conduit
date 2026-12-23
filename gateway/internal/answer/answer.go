@@ -28,9 +28,22 @@ import (
 )
 
 // Refusal is the exact text returned when the documents don't support an
-// answer. Provider prompts ask for the same sentence so the check is one
-// string comparison.
+// answer. Provider prompts ask for the same sentence; isRefusal also catches
+// it with typographic quotes or inside a longer reply.
 const Refusal = "I can't answer that from the documents."
+
+// Who refused, so the UI can say whether passages were sent to a model.
+const (
+	RefusedByGate  = "gate"  // the evidence gate: no model was called
+	RefusedByModel = "model" // the model was called and declined or cited nothing
+)
+
+// Refusal reasons, for the API and the eval reports.
+const (
+	ReasonNoEvidence = "no_evidence"
+	ReasonDeclined   = "model_declined"
+	ReasonUncited    = "no_valid_citation"
+)
 
 // Passage is one numbered source handed to a model.
 type Passage struct {
@@ -60,6 +73,13 @@ type Result struct {
 	Citations []Citation `json:"citations"`
 	Model     string     `json:"model"`
 	Refused   bool       `json:"refused"`
+	// RefusedBy is "gate" or "model" on a refusal, empty otherwise.
+	RefusedBy string `json:"refused_by,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func refusal(model, by, reason string) Result {
+	return Result{Answer: Refusal, Citations: []Citation{}, Model: model, Refused: true, RefusedBy: by, Reason: reason}
 }
 
 // Searcher is the slice of the retrieval repository this package needs.
@@ -125,7 +145,7 @@ func (s *Service) Answer(ctx context.Context, scope retrieval.Scope, question st
 	}
 
 	if !Supported(question, hits, s.MinScore, s.MinCoverage) {
-		return Result{Answer: Refusal, Citations: []Citation{}, Model: model.Name(), Refused: true}, nil
+		return refusal(model.Name(), RefusedByGate, ReasonNoEvidence), nil
 	}
 
 	passages := make([]Passage, len(hits))
@@ -137,10 +157,30 @@ func (s *Service) Answer(ctx context.Context, scope retrieval.Scope, question st
 		return Result{}, fmt.Errorf("%w: %s: %w", ErrModel, model.Name(), err)
 	}
 	text = strings.TrimSpace(text)
-	if text == "" || strings.HasPrefix(text, strings.TrimSuffix(Refusal, ".")) {
-		return Result{Answer: Refusal, Citations: []Citation{}, Model: model.Name(), Refused: true}, nil
+	if text == "" || isRefusal(text) {
+		return refusal(model.Name(), RefusedByModel, ReasonDeclined), nil
 	}
-	return Result{Answer: text, Citations: Cited(text, passages), Model: model.Name()}, nil
+	// An answer that cites no passage it was given is not grounded, whatever
+	// it says. Its text stays out of the response: it may be outside knowledge
+	// or a paraphrased refusal, and either way the UI would show it as cited.
+	cited := Cited(text, passages)
+	if len(cited) == 0 {
+		return refusal(model.Name(), RefusedByModel, ReasonUncited), nil
+	}
+	return Result{Answer: text, Citations: cited, Model: model.Name()}, nil
+}
+
+var refusalKey = normalise(strings.TrimSuffix(Refusal, "."))
+
+// isRefusal finds the refusal sentence anywhere in the reply, ignoring case
+// and curly apostrophes ("I can’t answer that from the documents").
+func isRefusal(text string) bool {
+	return strings.Contains(normalise(text), refusalKey)
+}
+
+func normalise(s string) string {
+	s = strings.NewReplacer("\u2019", "'", "\u2018", "'", "\u02bc", "'", "`", "'").Replace(s)
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }
 
 // Supported reports whether the retrieved chunks are evidence enough to
@@ -175,7 +215,29 @@ func Coverage(terms map[string]bool, text string) float64 {
 	return float64(n) / float64(len(terms))
 }
 
-var marker = regexp.MustCompile(`\[(\d{1,2})\]`)
+// marker matches [1], a list [1, 2] and a range [1-3] (hyphen or en dash).
+var marker = regexp.MustCompile(`\[(\d{1,2}(?:\s*[,\x{2013}-]\s*\d{1,2})*)\]`)
+
+// markerNumbers expands one marker's inside ("1, 3-4") into passage
+// numbers. A range is capped at max so "[1-99]" can't cite more passages
+// than were given; a backwards range counts as nothing.
+func markerNumbers(inner string, max int) []int {
+	var out []int
+	for _, part := range strings.Split(inner, ",") {
+		part = strings.TrimSpace(part)
+		lo, hi, isRange := strings.Cut(strings.ReplaceAll(part, "\u2013", "-"), "-")
+		a, _ := strconv.Atoi(strings.TrimSpace(lo))
+		if !isRange {
+			out = append(out, a)
+			continue
+		}
+		b, _ := strconv.Atoi(strings.TrimSpace(hi))
+		for n := a; n <= min(b, max); n++ {
+			out = append(out, n)
+		}
+	}
+	return out
+}
 
 // Cited returns the passages the answer actually cites, in order of n. A
 // marker that points at no passage is ignored rather than invented into a
@@ -183,8 +245,9 @@ var marker = regexp.MustCompile(`\[(\d{1,2})\]`)
 func Cited(text string, passages []Passage) []Citation {
 	seen := map[int]bool{}
 	for _, m := range marker.FindAllStringSubmatch(text, -1) {
-		n, _ := strconv.Atoi(m[1])
-		seen[n] = true
+		for _, n := range markerNumbers(m[1], len(passages)) {
+			seen[n] = true
+		}
 	}
 	out := []Citation{}
 	for _, p := range passages {

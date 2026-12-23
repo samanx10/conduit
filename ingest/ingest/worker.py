@@ -40,13 +40,24 @@ from ingest.db import Settings, connect, read_settings
 from ingest.embed import get_embedder, to_pgvector
 from ingest.extract import ExtractionError, Page, extract
 from ingest.quality import report
-from ingest.storage import local_copy
+from ingest.storage import StorageUnavailable, local_copy
 
 log = logging.getLogger("ingest.worker")
 
 # A worker that stops heartbeating loses its job after this long.
 LEASE_SECONDS = int(os.environ.get("INGEST_LEASE_SECONDS", "60"))
 MAX_ATTEMPTS = 3
+# Above this a document fails rather than holding its chunks in memory.
+MAX_CHUNKS = int(os.environ.get("INGEST_MAX_CHUNKS", "20000"))
+# Chunks are embedded and inserted this many at a time, so the worker's
+# peak memory is one batch of vectors, not the whole document's.
+EMBED_BATCH = 256
+# While object storage is down a job waits, doubling from the first delay
+# up to the cap. These waits don't use up the job's attempts: an outage or
+# missing credentials is not the document's fault, and with no cap on the
+# count the backlog simply resumes once storage is back.
+STORAGE_BACKOFF_SECONDS = 5.0
+STORAGE_BACKOFF_MAX_SECONDS = 300.0
 IDLE_SLEEP_SECONDS = 2.0
 
 
@@ -80,7 +91,7 @@ SET status = 'running',
 WHERE j.id = (
     SELECT id
     FROM ingest_jobs
-    WHERE status = 'queued'
+    WHERE (status = 'queued' AND (not_before IS NULL OR not_before <= now()))
        OR (status = 'running' AND lease_until < now())
     ORDER BY id
     FOR UPDATE SKIP LOCKED
@@ -218,23 +229,37 @@ def process(
     with local_copy(job.source_uri) as path:
         pages: list[Page] = extract(path)
     chunks = chunk_pages(pages)
-    quality = report(pages, chunks)
 
     if not chunks:
         # No text at all. Recording it as failed with the report attached is
         # more useful than a "ready" document that can never answer anything.
         raise ExtractionError("no text extracted")
+    if len(chunks) > MAX_CHUNKS:
+        raise ExtractionError(
+            f"document too large: {len(chunks)} chunks, the limit is {MAX_CHUNKS}"
+        )
+    quality = report(pages, chunks)
 
     embedder = get_embedder(settings.embedding_model, settings.embedding_dim)
-    vectors = embedder.embed([c.text for c in chunks])
 
     if beat is not None and beat.lost.is_set():
         raise LeaseLost(f"job {job.id} lease lost")
 
     try:
         with conn.cursor() as cur:
+            # One transaction for the delete, every batch and the done mark, so
+            # a crash still leaves either the old chunks or exactly one new set.
             _fence(cur, job)
-            write_chunks(cur, job, chunks, vectors)
+            delete_chunks(cur, job)
+            for start in range(0, len(chunks), EMBED_BATCH):
+                batch = chunks[start : start + EMBED_BATCH]
+                vectors = embedder.embed([c.text for c in batch])
+                if beat is not None and beat.lost.is_set():
+                    raise LeaseLost(f"job {job.id} lease lost")
+                # The heartbeat waits on the row lock this transaction holds,
+                # so renew the lease here instead.
+                _fence(cur, job)
+                write_chunks(cur, job, batch, vectors)
             mark_done(cur, job, len(pages), quality)
         if beat is not None:
             beat.stop()
@@ -254,12 +279,15 @@ def process(
     )
 
 
-def write_chunks(
-    cur: psycopg.Cursor, job: Job, chunks: list[Chunk], vectors: Sequence[list[float]]
-) -> None:
+def delete_chunks(cur: psycopg.Cursor, job: Job) -> None:
     # Re-ingesting a document replaces its chunks rather than appending, so a
     # retry after a partial failure can't double the corpus.
     cur.execute("DELETE FROM chunks WHERE document_id = %s", (job.document_id,))
+
+
+def write_chunks(
+    cur: psycopg.Cursor, job: Job, chunks: list[Chunk], vectors: Sequence[list[float]]
+) -> None:
     cur.executemany(
         "INSERT INTO chunks (tenant_id, document_id, ord, text, page, section, acl, embedding) "
         "VALUES (%s, %s, %s, %s, %s, %s, "
@@ -288,7 +316,8 @@ def mark_done(cur: psycopg.Cursor, job: Job, page_count: int, quality: dict) -> 
     )
     cur.execute(
         "UPDATE ingest_jobs SET status = 'done', last_error = NULL, lease_token = NULL, "
-        "lease_owner = NULL, lease_until = NULL, updated_at = now() WHERE id = %s",
+        "lease_owner = NULL, lease_until = NULL, not_before = NULL, storage_retries = 0, "
+        "updated_at = now() WHERE id = %s",
         (job.id,),
     )
 
@@ -323,6 +352,36 @@ def finish_failed(conn: psycopg.Connection, job: Job, error: str, give_up: bool)
         log.warning("job %s: lease lost, not recording failure: %s", job.id, error)
 
 
+def requeue_later(conn: psycopg.Connection, job: Job, error: str) -> None:
+    """Put the job back after a storage outage, with a growing delay.
+
+    The attempt this claim took is handed back, so an outage can't fail the
+    backlog; storage_retries counts the waits for the backoff.
+    """
+    try:
+        with conn.cursor() as cur:
+            _fence(cur, job)
+            cur.execute(
+                "UPDATE ingest_jobs SET status = 'queued', last_error = %(error)s, "
+                "attempts = GREATEST(attempts - 1, 0), "
+                "not_before = now() + make_interval(secs => "
+                "    LEAST(%(base)s * power(2, LEAST(storage_retries, 20)), %(cap)s)), "
+                "storage_retries = storage_retries + 1, "
+                "lease_token = NULL, lease_owner = NULL, lease_until = NULL, "
+                "updated_at = now() WHERE id = %(id)s",
+                {
+                    "error": error,
+                    "base": STORAGE_BACKOFF_SECONDS,
+                    "cap": STORAGE_BACKOFF_MAX_SECONDS,
+                    "id": job.id,
+                },
+            )
+        conn.commit()
+    except LeaseLost:
+        conn.rollback()
+        log.warning("job %s: lease lost, not requeueing: %s", job.id, error)
+
+
 def run_once(conn: psycopg.Connection, settings: Settings) -> bool:
     """Claim and process one job. Returns False when the queue is empty."""
     job = claim(conn)
@@ -343,6 +402,11 @@ def run_once(conn: psycopg.Connection, settings: Settings) -> bool:
         # Another worker owns the job now; whatever we were writing is its job.
         conn.rollback()
         log.warning("%s", exc)
+    except StorageUnavailable as exc:
+        # The store is down or misconfigured, not the file: wait and retry.
+        conn.rollback()
+        log.warning("job %s: storage unavailable, retrying later: %s", job.id, exc)
+        requeue_later(conn, job, str(exc))
     except ExtractionError as exc:
         # The file itself is the problem: retrying cannot help.
         conn.rollback()

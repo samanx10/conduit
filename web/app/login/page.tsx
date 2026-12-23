@@ -36,7 +36,7 @@ export default function LoginPage({ searchParams }: PageProps<"/login">) {
         <Link href="/privacy" className="text-fg underline underline-offset-4">
           Privacy Policy
         </Link>
-        . From Google or GitHub we only read your name, email address and avatar. Demo workspaces reset every night.
+        . From Google or GitHub we only read your name, email address and avatar. The demo workspace is read-only.
       </p>
     </AuthShell>
   );

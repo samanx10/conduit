@@ -91,9 +91,14 @@ export function AskForm({ model }: { model: string }) {
             <div className="rounded-lg border border-line bg-surface p-4">
               <p className="text-sm text-fg">{answer.answer}</p>
               <p className="mt-2 text-xs text-muted">
-                No chunk you can read was close enough to the question, so nothing was sent to a model. Check the
-                question in <Link href="/app/retrieval" className="text-accent underline underline-offset-4">Retrieval</Link>{" "}
-                to see what each channel found.
+                {answer.refused_by === "model"
+                  ? answer.reason === "no_valid_citation"
+                    ? "The closest passages were sent to the model, but its reply cited none of them, so it isn't shown. "
+                    : "The closest passages were sent to the model, and it found no answer in them. "
+                  : "No chunk you can read was close enough to the question, so nothing was sent to a model. "}
+                Check the question in{" "}
+                <Link href="/app/retrieval" className="text-accent underline underline-offset-4">Retrieval</Link> to see
+                what each channel found.
               </p>
             </div>
           ) : (

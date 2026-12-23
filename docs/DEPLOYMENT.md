@@ -54,6 +54,12 @@ app's public keys (`/api/auth/jwks`). Agents call the gateway's `/mcp` directly.
 | `CONDUIT_SECRETS_KEY` | none | base64 32 bytes; seals the workspaces' model keys. Unset: BYOK off, answers use the fake |
 | `CONDUIT_AGENT_SIGNING_KEY` | none | Ed25519 key for agent tokens. Unset: `/oauth/token` and `/mcp` answer 503 |
 | `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `*_MODEL` | provider defaults | Where the BYOK providers are called and their default models |
+| `OAUTH_RATE_PER_MINUTE`, `OAUTH_RATE_BURST` | `10`, `5` | Limits on `/oauth/token`, per client IP and then per `client_id` (Redis GCRA). Over: 429 with `Retry-After`. At most 2 × GOMAXPROCS secret hashes run at once (503 with `Retry-After: 1` beyond that) |
+| `TRUST_PROXY` | off | `1`: take the client IP for those limits from the last `X-Forwarded-For` entry. Set it only behind a proxy that sets that header; without one, clients choose their own IP |
+| `AGENT_TOKEN_TTL` | `10m` | Agent token lifetime. Startup refuses anything outside 1m..24h |
+| `INGEST_MAX_CHARS`, `INGEST_MAX_PAGES`, `INGEST_MAX_CHUNKS` (worker) | `5000000`, `2000`, `20000` | Per-document caps; over any of them the document fails with "document too large". A plain-text file over about 5 MB is refused by the character cap although uploads allow 20 MB (`UPLOAD_MAX_MB`) |
+| `RESEND_API_KEY`, `EMAIL_FROM` (web) | none | Email delivery. Compose passes both through |
+| `EMAIL_LOG_ONLY` (web) | `1` in compose | Print verification and reset links to the log instead of sending them. Refused when `BETTER_AUTH_URL` is a public https origin, as is the placeholder `BETTER_AUTH_SECRET` |
 
 ## Run it with Docker Compose (any machine)
 
@@ -81,7 +87,9 @@ fetches the keys once at startup and backs off for minutes after a failure). Wit
 auth tables the web app stays unhealthy and the gateway never starts: run step 2 and
 restart `web`. There is no mail provider in compose (`EMAIL_LOG_ONLY=1`): verification and
 reset links are printed by `docker compose logs web`. That is for a local stack only;
-anyone who can read the log can confirm any address.
+anyone who can read the log can confirm any address. On a public https origin the web app
+refuses `EMAIL_LOG_ONLY` or the placeholder `BETTER_AUTH_SECRET`: set
+`RESEND_API_KEY` and `EMAIL_FROM` (compose passes them through) and a real secret.
 
 **Another port or host.** The browser's origin must match `BETTER_AUTH_URL`: Better Auth
 trusts only that origin, so a sign-in posted from anywhere else is refused with
@@ -132,6 +140,13 @@ or `S3_ENDPOINT` (stack) at it.
 4. If gateway and workers don't share a disk (most platforms), set `STORAGE=s3`.
 5. Run `pnpm auth:migrate` from `web/` against the database once.
 6. Pass secrets through the platform's secret store as environment variables.
+7. Put the web app behind exactly one reverse proxy that sets `X-Forwarded-For`. Better
+   Auth keys its sign-in, reset-email and demo rate limits on that header: with no proxy
+   a client can spoof it, and behind two appending hops every client shares one limit.
+   On the gateway, set `TRUST_PROXY=1` only behind such a proxy.
+8. On SIGTERM the gateway drains for up to 40 s (an approved call can execute for 30 s).
+   Set the platform's stop grace period to at least 45 s (`stop_grace_period` in compose,
+   `terminationGracePeriodSeconds` on Kubernetes).
 
 ## Optional target: Google Cloud (`deploy/gcp/`)
 

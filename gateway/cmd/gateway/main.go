@@ -69,10 +69,16 @@ func run(log *slog.Logger) error {
 	defer closeGov()
 	api.SetGovernance(gov)
 
+	// Whole-request limits so a slow client can't hold a connection forever.
+	// 2 min covers a 20 MB upload on a slow link; /oauth/token sets a tighter
+	// read deadline of its own.
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           api.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -92,10 +98,21 @@ func run(log *slog.Logger) error {
 
 	// Let in-flight calls finish: an agent's tool call should not die because
 	// a rolling deploy moved traffic to a new instance.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// 40 s is longer than approvals' 30 s execute timeout, so an approved call
+	// that is running gets to finish and write its audit row.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	log.Info("shutting down")
-	return srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Some connections outlived the grace period; that is a slow
+			// client, not a failed deploy.
+			log.Warn("shutdown grace period over; closing remaining connections", "error", err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // checkContract refuses to start when the gateway's idea of the embedding model
@@ -103,6 +120,16 @@ func run(log *slog.Logger) error {
 // corpus returns plausible nonsense and no error, which is the worst kind of
 // bug; this turns it into a failed deploy.
 func checkContract(ctx context.Context, st *store.Store, cfg config.Config) error {
+	// Queries are embedded by embed.NewHashing whatever EMBEDDING_MODEL says, so
+	// a database and config that agree on another model would still be wrong.
+	if model := embed.NewHashing(cfg.EmbeddingDim).Model(); cfg.EmbeddingModel != model {
+		return fmt.Errorf("EMBEDDING_MODEL is %q but this gateway embeds queries with %q only", cfg.EmbeddingModel, model)
+	}
+	// chunks.tsv is GENERATED with a literal 'english' config (db/migrations);
+	// any other query config stems differently from the index and misses.
+	if cfg.TextSearchConfig != "english" {
+		return fmt.Errorf("TEXT_SEARCH_CONFIG is %q but chunks.tsv is built with 'english' (change the migration first)", cfg.TextSearchConfig)
+	}
 	settings, err := st.Settings(ctx)
 	if err != nil {
 		return err

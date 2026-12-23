@@ -152,6 +152,12 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	id, err := p.record(ctx, call, out)
 	if err != nil {
 		p.log.Error("audit write failed; withholding the result", "error", err, "tool", call.Tool)
+		if out.Hold != nil && out.Hold.Created {
+			// The risk gate stored the call before this write failed. Left
+			// alone it would sit in the inbox, approvable, with nothing in the
+			// log saying an agent asked for it.
+			p.cancelHold(ctx, call.Scope.Tenant, out.Hold.CallID)
+		}
 		// No audit row, no result: a governed call that left no trace did not happen.
 		out.Decision = Decision{Code: Error, Reason: "audit unavailable", Err: err}
 		out.Result = nil
@@ -160,11 +166,33 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	out.AuditID = id
 	out.StageUS["audit"] = time.Since(t).Microseconds()
 
-	if out.Hold != nil && out.Hold.Created && p.holds != nil {
+	// A re-send that found a pending twin links too: if the request that
+	// created the hold could not be linked, this one is the first audit row of
+	// the call. LinkAudit only ever sets the link once.
+	if out.Hold != nil && p.holds != nil {
 		if err := p.holds.LinkAudit(context.WithoutCancel(ctx), call.Scope.Tenant, out.Hold.CallID, id); err != nil {
 			// The hold and its audit row both exist; only the back-link is missing.
 			p.log.Error("link held call to its audit row", "error", err, "call_id", out.Hold.CallID)
 		}
 	}
 	return out
+}
+
+// HoldCanceler is a Holder that can withdraw a hold it just created. The
+// approvals service is one; a Holder that is not leaves the hold in place.
+type HoldCanceler interface {
+	CancelHold(ctx context.Context, tenant, callID, reason string) error
+}
+
+func (p *Pipeline) cancelHold(ctx context.Context, tenant, callID string) {
+	c, ok := p.holds.(HoldCanceler)
+	if !ok {
+		p.log.Error("held call has no audit row and could not be withdrawn", "call_id", callID)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := c.CancelHold(ctx, tenant, callID, "audit unavailable"); err != nil {
+		p.log.Error("withdraw held call with no audit row", "error", err, "call_id", callID)
+	}
 }

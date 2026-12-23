@@ -17,6 +17,15 @@ test("splitCitations separates markers from text", () => {
   assert.deepEqual(splitCitations("Array[index] stays text"), ["Array[index] stays text"]);
 });
 
+test("splitCitations expands lists and ranges like the gateway", () => {
+  assert.deepEqual(splitCitations("A [1, 2]."), ["A ", 1, 2, "."]);
+  assert.deepEqual(splitCitations("A [1-3]"), ["A ", 1, 2, 3]);
+  assert.deepEqual(splitCitations("A [1\u20132]"), ["A ", 1, 2]);
+  assert.deepEqual(splitCitations("A [1, 3-4]"), ["A ", 1, 3, 4]);
+  assert.deepEqual(splitCitations("A [2-99]", 4), ["A ", 2, 3, 4]);
+  assert.deepEqual(splitCitations("A [3-1]"), ["A "]);
+});
+
 test("ranksOf finds a chunk in every column", () => {
   const hit = (id: string, rank: number) => ({
     chunk_id: id, document_id: "d", title: "t", text: "", page: null, section: null, score: 0, rank,

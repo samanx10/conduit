@@ -195,6 +195,20 @@ func TestHybridFindsWhatEachChannelFinds(t *testing.T) {
 func TestTermlessQueryReturnsNoVectorHits(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
+	// A stored chunk with no terms has a zero embedding: its cosine score
+	// would be NaN, which JSON can't encode. It must never come back.
+	insertDoc(t, testdb.Open(t), f.acme, "Divider", nil, "ready", "*** --- ***")
+	for _, mode := range []retrieval.Mode{retrieval.ModeVector, retrieval.ModeHybrid} {
+		hits, err := f.repo.Search(ctx, retrieval.Scope{Tenant: f.acme}, retrieval.Query{Text: "refund policy", Mode: mode, Limit: 50})
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		for _, h := range hits {
+			if h.Score != h.Score || (h.VectorScore != nil && *h.VectorScore != *h.VectorScore) {
+				t.Fatalf("%s: NaN score for %+v", mode, h)
+			}
+		}
+	}
 	for _, q := range []string{"*", "!!!", "--"} {
 		for _, mode := range []retrieval.Mode{retrieval.ModeVector, retrieval.ModeHybrid} {
 			hits, err := f.repo.Search(ctx, retrieval.Scope{Tenant: f.acme}, retrieval.Query{Text: q, Mode: mode})

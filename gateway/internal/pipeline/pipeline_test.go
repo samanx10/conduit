@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -182,6 +183,9 @@ type fakeHolds struct {
 	err    error
 	reqs   []pipeline.HoldRequest
 	linked map[string]int64
+	// twin: every hold finds an identical call already pending.
+	twin     bool
+	canceled []string
 }
 
 func (f *fakeHolds) Hold(_ context.Context, r pipeline.HoldRequest) (pipeline.Hold, error) {
@@ -189,15 +193,81 @@ func (f *fakeHolds) Hold(_ context.Context, r pipeline.HoldRequest) (pipeline.Ho
 		return pipeline.Hold{}, f.err
 	}
 	f.reqs = append(f.reqs, r)
-	return pipeline.Hold{CallID: "call-1", Created: len(f.reqs) == 1, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	return pipeline.Hold{CallID: "call-1", Created: !f.twin && len(f.reqs) == 1, ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
+// LinkAudit sets the link once, like the real one (requested_audit_id IS NULL).
 func (f *fakeHolds) LinkAudit(_ context.Context, _, callID string, auditID int64) error {
 	if f.linked == nil {
 		f.linked = map[string]int64{}
 	}
-	f.linked[callID] = auditID
+	if _, ok := f.linked[callID]; !ok {
+		f.linked[callID] = auditID
+	}
 	return nil
+}
+
+func (f *fakeHolds) CancelHold(_ context.Context, _, callID, reason string) error {
+	if reason != "audit unavailable" {
+		return errors.New("unexpected reason " + reason)
+	}
+	f.canceled = append(f.canceled, callID)
+	return nil
+}
+
+func holdPipeline(t *testing.T, holds *fakeHolds, sink *memAudit) *pipeline.Pipeline {
+	t.Helper()
+	rows := []store.Tool{{Name: "reset", Description: "r", Risk: "high", Enabled: true,
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"email":{"type":"string"}},"additionalProperties":false}`)}}
+	reg, err := tools.NewRegistry(rows, map[string]tools.Func{"reset": func(context.Context, retrieval.Scope, json.RawMessage) (any, error) {
+		t.Fatal("a held call executed")
+		return nil, nil
+	}}, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pipeline.New(reg, fakeGrants{"acme/a1/reset": true}, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 600, Burst: 10}}, holds, sink, quiet)
+}
+
+// GW-4: a hold the risk gate created is withdrawn when its request's audit
+// row can't be written, so nothing approvable is left without a trace.
+func TestHoldWithdrawnWhenAuditFails(t *testing.T) {
+	holds, sink := &fakeHolds{}, &memAudit{fail: true}
+	out := holdPipeline(t, holds, sink).Run(context.Background(), call("reset", `{"email":"x@y.z"}`))
+	if out.Code != pipeline.Error || out.Hold != nil {
+		t.Fatalf("got %s hold=%v", out.Code, out.Hold)
+	}
+	if len(holds.canceled) != 1 || holds.canceled[0] != "call-1" {
+		t.Fatalf("canceled %v", holds.canceled)
+	}
+	if len(holds.linked) != 0 {
+		t.Fatalf("linked %v", holds.linked)
+	}
+}
+
+// A re-send that finds a pending twin is not the twin's creator: a failed
+// audit write must not withdraw it.
+func TestTwinNotWithdrawnWhenAuditFails(t *testing.T) {
+	holds, sink := &fakeHolds{twin: true}, &memAudit{fail: true}
+	holdPipeline(t, holds, sink).Run(context.Background(), call("reset", `{"email":"x@y.z"}`))
+	if len(holds.canceled) != 0 {
+		t.Fatalf("canceled %v", holds.canceled)
+	}
+}
+
+// GW-4: a hold left unlinked (its creator's link failed) is linked by the
+// first audited re-send, and only once.
+func TestTwinLinksUnlinkedHold(t *testing.T) {
+	holds, sink := &fakeHolds{twin: true}, &memAudit{}
+	p := holdPipeline(t, holds, sink)
+	for range 2 {
+		if out := p.Run(context.Background(), call("reset", `{"email":"x@y.z"}`)); out.Code != pipeline.PendingApproval {
+			t.Fatalf("got %s", out.Code)
+		}
+	}
+	if holds.linked["call-1"] != 1 {
+		t.Fatalf("linked %v", holds.linked)
+	}
 }
 
 func TestRiskGate(t *testing.T) {
@@ -439,6 +509,43 @@ func TestMemoryLimiterRefills(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 	if r, _ := m.Allow(ctx, "k", limit); !r.Allowed {
 		t.Fatal("not refilled")
+	}
+}
+
+// AP-5: secret-looking keys beyond the first list are masked; short words
+// only as whole words, so a tool's own keys are kept.
+func TestRedactMoreSecretKeys(t *testing.T) {
+	in := `{"passwd":"s1","db_pwd":"s2","private_key":"s3","Cookie":"s4","session_id":"s5","otp":"s6",` +
+		`"smsOTP":"s7","Bearer":"s8","footprint":"keep1","query":"keep2","chunk_id":"keep3","email":"keep4","reason":"keep5","call_id":"keep6"}`
+	got := string(audit.Redact(json.RawMessage(in)))
+	for i := 1; i <= 8; i++ {
+		if strings.Contains(got, fmt.Sprintf(`"s%d"`, i)) {
+			t.Fatalf("s%d stored: %s", i, got)
+		}
+	}
+	for i := 1; i <= 6; i++ {
+		if !strings.Contains(got, fmt.Sprintf(`"keep%d"`, i)) {
+			t.Fatalf("keep%d masked: %s", i, got)
+		}
+	}
+}
+
+// AP-5: an INVALID_ARGS row stores only the keys the tool's schema has, and
+// how many others were dropped.
+func TestInvalidArgsStoreSchemaKeysOnly(t *testing.T) {
+	sink := &memAudit{}
+	p := pipeline.New(registry(t, nil), fakeGrants{"acme/a1/echo": true},
+		pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 600, Burst: 10}}, nil, sink, quiet)
+	out := p.Run(context.Background(), call("echo", `{"q":"x","tenant":"globex","hint":"HUNTER2"}`))
+	if out.Code != pipeline.InvalidArgs || len(sink.events) != 1 {
+		t.Fatalf("got %s, %d rows", out.Code, len(sink.events))
+	}
+	var args map[string]any
+	if err := json.Unmarshal(sink.events[0].Args, &args); err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != 2 || args["q"] != "x" || args["_dropped_keys"] != float64(2) {
+		t.Fatalf("stored %s", sink.events[0].Args)
 	}
 }
 

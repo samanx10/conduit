@@ -74,6 +74,9 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	authn := pipeline.Authenticator{Tokens: tokens, Agents: st}
 
 	gov.Tokens, gov.Key = tokens, key
+	gov.TokenLimiter = ratelimit.NewRedis(rdb)
+	gov.TokenLimit = ratelimit.Limit{PerMinute: cfg.OAuthRatePerMinute, Burst: cfg.OAuthRateBurst}
+	gov.TrustProxy = cfg.TrustProxy
 	gov.MCP = http.Handler(mcp.New(authn, st, registry, pipe, log))
 	log.Info("governed tool path ready", "tools", registry.Names(), "agent_kid", key.KeyID(),
 		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst, "approval_ttl", cfg.ApprovalTTL)

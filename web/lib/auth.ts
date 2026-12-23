@@ -53,10 +53,26 @@ const socialProviders = {
 export type SocialProvider = keyof typeof socialProviders;
 export const enabledProviders = Object.keys(socialProviders) as SocialProvider[];
 
+// Placeholders from compose, CI and the image build. Fine on localhost; on a
+// real host they would sign sessions and seal the JWKS key with a public value.
+const PLACEHOLDER_SECRETS = /not-a-secret|not-used-for-anything-real/;
+
+function authSecret(): string {
+  const secret = requiredEnv("BETTER_AUTH_SECRET");
+  if (PLACEHOLDER_SECRETS.test(secret) && isPublicOrigin(baseURL)) {
+    throw new Error("BETTER_AUTH_SECRET is a placeholder. Set a real secret (openssl rand -base64 32) before serving " + baseURL);
+  }
+  return secret;
+}
+
 export const auth = betterAuth({
   appName: product.name,
   baseURL,
-  secret: requiredEnv("BETTER_AUTH_SECRET"),
+  secret: authSecret(),
+  // GET /token would hand the gateway's bearer token to any script on the page.
+  // Server code mints it through auth.api.getToken (lib/api.ts), which this
+  // does not affect.
+  disabledPaths: ["/token"],
   database: db,
   socialProviders,
 
@@ -223,6 +239,16 @@ export const auth = betterAuth({
 });
 
 export type Session = typeof auth.$Infer.Session;
+
+/** True for an https origin that is not this machine. */
+export function isPublicOrigin(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === "https:" && !["localhost", "127.0.0.1", "::1"].includes(hostname);
+  } catch {
+    return false;
+  }
+}
 
 function requiredEnv(name: string): string {
   const value = process.env[name];

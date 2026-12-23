@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -92,6 +94,11 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 	if tenant == "" {
 		return nil, "", fmt.Errorf("audit list: no tenant")
 	}
+	// agent_id and call_id are uuids: anything else matches no row, and is
+	// answered as such rather than as a cast error.
+	if (f.AgentID != "" && !validUUID(f.AgentID)) || (f.CallID != "" && !validUUID(f.CallID)) {
+		return []Event{}, "", nil
+	}
 	limit := f.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -103,7 +110,7 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 		where = append(where, strings.ReplaceAll(cond, "?", "$"+strconv.Itoa(len(args))))
 	}
 	if f.AgentID != "" {
-		add("agent_id::text = ?", f.AgentID)
+		add("agent_id = ?::uuid", f.AgentID)
 	}
 	if f.Tool != "" {
 		add("tool_name = ?", f.Tool)
@@ -115,7 +122,7 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 		add("trace_id = ?", f.TraceID)
 	}
 	if f.CallID != "" {
-		add("call_id::text = ?", f.CallID)
+		add("call_id = ?::uuid", f.CallID)
 	}
 	if f.Since != nil {
 		add("created_at >= ?", *f.Since)
@@ -162,7 +169,92 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 // maxArgsBytes caps what one audit row stores of a call's arguments.
 const maxArgsBytes = 2048
 
-var secretKeys = []string{"password", "secret", "token", "authorization", "api_key", "apikey", "credential"}
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+func validUUID(s string) bool { return uuidPattern.MatchString(s) }
+
+// secretFragments mask a key that contains them anywhere ("db_password",
+// "X-Session-Id", "privateKey"). secretWords are too short for that ("otp" is
+// inside "footprint") and mask a key only when they are a whole word of it
+// ("otp", "user_pwd", "smsOTP"). None of them is inside a key the built-in
+// tools take (query, limit, chunk_id, email, reason, call_id).
+var (
+	secretFragments = []string{"passw", "secret", "token", "authorization", "bearer", "api_key", "apikey",
+		"credential", "private", "cookie", "session"}
+	secretWords = []string{"pwd", "otp"}
+)
+
+func secretKey(k string) bool {
+	lower := strings.ToLower(k)
+	for _, s := range secretFragments {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	for _, w := range keyWords(k) {
+		for _, s := range secretWords {
+			if w == s {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// keyWords splits a key into lower-case words at separators and at
+// lower-to-upper case changes: "smsOTP_code" is sms, otp, code.
+func keyWords(k string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, string(cur))
+			cur = cur[:0]
+		}
+	}
+	prevLower := false
+	for _, r := range k {
+		switch {
+		case unicode.IsUpper(r):
+			if prevLower {
+				flush()
+			}
+			cur = append(cur, unicode.ToLower(r))
+			prevLower = false
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			cur = append(cur, r)
+			prevLower = true
+		default:
+			flush()
+			prevLower = false
+		}
+	}
+	flush()
+	return words
+}
+
+// RedactKeep is Redact for arguments that failed validation: only the
+// top-level keys in keep are stored, so a mistyped or invented key (which can
+// hold anything) never reaches the log. How many were dropped is stored as
+// _dropped_keys. Arguments that are not a JSON object are stored as Redact
+// stores them.
+func RedactKeep(raw json.RawMessage, keep map[string]bool) json.RawMessage {
+	var obj map[string]json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return Redact(raw)
+	}
+	dropped := 0
+	for k := range obj {
+		if !keep[k] {
+			delete(obj, k)
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		obj["_dropped_keys"] = json.RawMessage(strconv.Itoa(dropped))
+	}
+	return Redact(mustJSON(obj))
+}
 
 // Redact masks secret-looking keys at any depth and caps the size. The full
 // arguments were validated and executed; the log keeps what a reviewer needs.
@@ -186,16 +278,9 @@ func redactValue(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, inner := range t {
-			lower := strings.ToLower(k)
-			masked := false
-			for _, s := range secretKeys {
-				if strings.Contains(lower, s) {
-					t[k] = "[redacted]"
-					masked = true
-					break
-				}
-			}
-			if !masked {
+			if secretKey(k) {
+				t[k] = "[redacted]"
+			} else {
 				t[k] = redactValue(inner)
 			}
 		}

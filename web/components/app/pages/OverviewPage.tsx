@@ -17,7 +17,7 @@ export function OverviewPage({ user, sampleRequested }: { user: WorkspaceUser; s
   return (
     <>
       <PageHeader
-        eyebrow={user.isDemo ? "Demo workspace. Resets every night." : capitalize(product.workspaceNoun)}
+        eyebrow={user.isDemo ? "Demo workspace. Read-only." : capitalize(product.workspaceNoun)}
         title={user.workspaceName ?? user.workspaceId}
         description={<span className="font-mono text-xs">tenant {user.workspaceId}</span>}
       />

@@ -1,4 +1,4 @@
-Retrieval eval, 2026-12-22. Corpus: acme (22 answerable + 5 ACL + 3 unanswerable questions). Embeddings: hashing-v1 (lexical): a floor, not a semantic benchmark.
+Retrieval eval, 2026-12-23. Corpus: acme (22 answerable + 5 ACL + 3 unanswerable questions). Embeddings: hashing-v1 (lexical): a floor, not a semantic benchmark.
 
 | Channel | recall@5 | MRR |
 | --- | --- | --- |

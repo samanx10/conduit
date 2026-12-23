@@ -75,6 +75,13 @@ def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
             row = cur.fetchone()
             assert row is not None
             document_id = row[0]
+            # Chunks carry their own copy of the ACL for retrieval. If a job is
+            # already queued the insert below does nothing, so without this the
+            # existing chunks would keep a looser ACL than the document.
+            cur.execute(
+                "UPDATE chunks SET acl = %s WHERE document_id = %s",
+                (acls.get(path.name, []), document_id),
+            )
 
             # The partial unique index allows one open job per document, so a
             # second seed while a job is still queued does nothing.

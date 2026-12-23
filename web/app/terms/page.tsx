@@ -25,7 +25,7 @@ export default function TermsPage() {
         approvals for risky calls and an audit log. It is a free project in active development, provided &ldquo;as
         is&rdquo; without uptime guarantees. Features, limits and availability may change.
       </p>
-      <p>The public demo uses a shared sample workspace that is reset every night, and it has usage limits.</p>
+      <p>The public demo uses a shared sample workspace. It is read-only: you can search, ask and look around, but not upload, approve or change settings. It has usage limits.</p>
 
       <h2>Your account</h2>
       <p>

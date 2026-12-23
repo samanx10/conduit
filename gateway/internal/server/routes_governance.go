@@ -3,8 +3,11 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"mime"
+	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +15,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/audit"
 	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
 )
@@ -27,9 +31,27 @@ type Governance struct {
 	Registry *tools.Registry
 	// Approvals holds high-risk calls; humans decide them on /v1/approvals.
 	Approvals *approvals.Service
+
+	// TokenLimiter meters /oauth/token per client IP and per client_id before
+	// any secret is hashed (argon2id, 19 MiB each). Nil turns it off, for
+	// tests that don't exercise it; the gateway always sets it.
+	TokenLimiter ratelimit.Limiter
+	TokenLimit   ratelimit.Limit // zero means 10 a minute, burst 5
+	// TrustProxy takes the client IP from X-Forwarded-For (TRUST_PROXY=1).
+	// Off by default: anyone can send that header.
+	TrustProxy bool
+	// HashSlots caps concurrent secret checks; 0 means 2*GOMAXPROCS.
+	HashSlots int
 }
 
-func (s *Server) SetGovernance(g *Governance) { s.gov = g }
+func (s *Server) SetGovernance(g *Governance) {
+	s.gov = g
+	n := g.HashSlots
+	if n <= 0 {
+		n = 2 * runtime.GOMAXPROCS(0)
+	}
+	s.hashSlots = make(chan struct{}, n)
+}
 
 // registerGovernance mounts the governed tool path and its admin surface.
 //
@@ -44,12 +66,12 @@ func (s *Server) registerGovernance(mux *http.ServeMux) {
 	mux.HandleFunc("/mcp", s.mcp)
 
 	mux.HandleFunc("GET /v1/agents", s.requireHuman(s.withTenant(s.listAgents)))
-	mux.HandleFunc("POST /v1/agents", s.requireHuman(s.withTenant(s.createAgent)))
-	mux.HandleFunc("POST /v1/agents/{id}/revoke", s.requireHuman(s.withTenant(s.revokeAgent)))
+	mux.HandleFunc("POST /v1/agents", s.requireHuman(s.requireMember(s.withTenant(s.createAgent))))
+	mux.HandleFunc("POST /v1/agents/{id}/revoke", s.requireHuman(s.requireMember(s.withTenant(s.revokeAgent))))
 	mux.HandleFunc("GET /v1/tools", s.requireHuman(s.withTenant(s.listTools)))
 	mux.HandleFunc("GET /v1/grants", s.requireHuman(s.withTenant(s.listGrants)))
-	mux.HandleFunc("POST /v1/grants", s.requireHuman(s.withTenant(s.createGrant)))
-	mux.HandleFunc("DELETE /v1/grants", s.requireHuman(s.withTenant(s.deleteGrant)))
+	mux.HandleFunc("POST /v1/grants", s.requireHuman(s.requireMember(s.withTenant(s.createGrant))))
+	mux.HandleFunc("DELETE /v1/grants", s.requireHuman(s.requireMember(s.withTenant(s.deleteGrant))))
 	mux.HandleFunc("GET /v1/audit", s.requireHuman(s.withTenant(s.listAudit)))
 
 	// Held calls: people decide, agents never can. These are human-only like
@@ -57,8 +79,8 @@ func (s *Server) registerGovernance(mux *http.ServeMux) {
 	// get_call_status (ADR-006).
 	mux.HandleFunc("GET /v1/approvals", s.requireHuman(s.withTenant(s.listApprovals)))
 	mux.HandleFunc("GET /v1/approvals/{id}", s.requireHuman(s.withTenant(s.getApproval)))
-	mux.HandleFunc("POST /v1/approvals/{id}/approve", s.requireHuman(s.withTenant(s.decideApproval(true))))
-	mux.HandleFunc("POST /v1/approvals/{id}/reject", s.requireHuman(s.withTenant(s.decideApproval(false))))
+	mux.HandleFunc("POST /v1/approvals/{id}/approve", s.requireHuman(s.requireMember(s.withTenant(s.decideApproval(true)))))
+	mux.HandleFunc("POST /v1/approvals/{id}/reject", s.requireHuman(s.requireMember(s.withTenant(s.decideApproval(false)))))
 }
 
 func (s *Server) machineAuth() bool { return s.gov != nil && s.gov.Tokens != nil && s.gov.MCP != nil }
@@ -88,6 +110,9 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "temporarily_unavailable"})
 		return
 	}
+	// The body is at most 16 KiB; without this a client trickling it holds the
+	// request for the server-wide read timeout. Unsupported writers are fine.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
 	var grantType, clientID, secret string
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -116,8 +141,23 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported_grant_type"})
 		return
 	}
-	if clientID == "" || secret == "" {
+	if clientID == "" || secret == "" || len(clientID) > 200 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+	// Each check costs an argon2id hash. Meter before hashing, then cap how many
+	// run at once, so a flood can neither pin every core nor exhaust memory.
+	// Unknown ids hash too (BurnSecretCheck), inside the cap: timing stays uniform.
+	if !s.tokenRateOK(w, r, clientID) {
+		return
+	}
+	select {
+	case s.hashSlots <- struct{}{}:
+		defer func() { <-s.hashSlots }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "temporarily_unavailable", "error_description": "Too many token requests in flight"})
 		return
 	}
 
@@ -151,6 +191,51 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		"token_type":   "Bearer",
 		"expires_in":   int(s.gov.Tokens.TTL().Seconds()),
 	})
+}
+
+// tokenRateOK applies the per-IP and per-client_id limits for /oauth/token.
+// A limiter error fails closed, like stage 5 on /mcp.
+func (s *Server) tokenRateOK(w http.ResponseWriter, r *http.Request, clientID string) bool {
+	if s.gov.TokenLimiter == nil {
+		return true
+	}
+	limit := s.gov.TokenLimit
+	if limit.PerMinute <= 0 || limit.Burst <= 0 {
+		limit = ratelimit.Limit{PerMinute: 10, Burst: 5}
+	}
+	for _, key := range []string{"oauth:ip:" + clientIP(r, s.gov.TrustProxy), "oauth:client:" + clientID} {
+		res, err := s.gov.TokenLimiter.Allow(r.Context(), key, limit)
+		if err != nil {
+			s.log.Error("oauth rate limiter", "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "temporarily_unavailable"})
+			return false
+		}
+		if !res.Allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(res.RetryAfter.Seconds())))))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "temporarily_unavailable", "error_description": "Too many token requests; retry later"})
+			return false
+		}
+	}
+	return true
+}
+
+// clientIP is the TCP peer, or behind a trusted proxy the address that proxy
+// appended last to X-Forwarded-For (earlier entries are client-supplied).
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			parts := strings.Split(vals[len(vals)-1], ",")
+			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+				return ip
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // withTenant refuses a human with no workspace yet. Every governance query

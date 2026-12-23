@@ -180,12 +180,15 @@ func (r *Repository) vector(ctx context.Context, scope Scope, text string, limit
 	// cosine distance to everything is NaN: no direction, so no vector hits,
 	// the same as the keyword channel's empty tsquery. (A NaN score also can't
 	// be encoded as JSON, which made /v1/search answer 200 with an empty body.)
+	// The same goes for a stored chunk with no terms, hence the vector_norm
+	// filter: it is checked per row and leaves the ORDER BY to the index.
 	if isZero(vectors[0]) {
 		return nil, nil
 	}
 	hits, err := r.scopedQuery(ctx, scope, `
 		SELECT id, document_id, title, text, page, section, 1 - (embedding <=> $3) AS score
 		FROM visible
+		WHERE vector_norm(embedding) > 0
 		ORDER BY embedding <=> $3, id
 		LIMIT $4`,
 		pgvector.NewVector(vectors[0]), limit)

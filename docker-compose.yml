@@ -202,9 +202,12 @@ services:
       BETTER_AUTH_URL: ${WEB_URL:-http://localhost:3001}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-local-compose-only-not-a-secret-0000000000}
       API_URL: http://gateway:8080
-      # No mail provider here: verification and reset links go to this
-      # container's log (`docker compose logs web`). Local use only.
+      # No mail provider by default: verification and reset links go to this
+      # container's log (`docker compose logs web`). Local use only; the app
+      # refuses it on a public https origin. Set both of these to send mail.
       EMAIL_LOG_ONLY: ${EMAIL_LOG_ONLY:-1}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
     ports:
       - "127.0.0.1:${WEB_PORT:-3001}:3001"
     # Healthy once the JWKS answers 200, which also needs Better Auth's tables

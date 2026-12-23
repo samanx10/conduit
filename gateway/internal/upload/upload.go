@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -85,10 +86,19 @@ func Title(filename string) string {
 	if stem == "" {
 		return "Untitled"
 	}
+	// File names arrive as arbitrary bytes. Work in runes, so a name that
+	// starts with a non-ASCII letter ("événement") or whose 200-byte cut lands
+	// inside a character doesn't become invalid UTF-8, which Postgres refuses.
+	stem = strings.ToValidUTF8(stem, "\uFFFD")
 	if len(stem) > 200 {
-		stem = stem[:200]
+		cut := 200
+		for cut > 0 && !utf8.RuneStart(stem[cut]) {
+			cut--
+		}
+		stem = stem[:cut]
 	}
-	return strings.ToUpper(stem[:1]) + stem[1:]
+	first, size := utf8.DecodeRuneInString(stem)
+	return string(unicode.ToUpper(first)) + stem[size:]
 }
 
 // Storage holds uploaded bytes.

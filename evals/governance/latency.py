@@ -64,6 +64,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("-n", type=int, default=100)
     parser.add_argument("--warmup", type=int, default=10)
+    # A regression budget, not a target: measured p95 is under 1 ms locally,
+    # and shared CI runners are several times slower.
+    parser.add_argument("--max-overhead-p95-ms", type=float, default=10.0)
     args = parser.parse_args()
 
     env = {"RATE_LIMIT_PER_MINUTE": "1000000", "RATE_LIMIT_BURST": "100000"}
@@ -100,6 +103,11 @@ def main() -> None:
     ]:
         print(f"{label:28}{pct(values, 50):8.2f}{pct(values, 95):8.2f}{max(values):8.2f}")
     print(f"mean pipeline excl. execute: {statistics.mean(overhead):.2f} ms")
+    if pct(overhead, 95) > args.max_overhead_p95_ms:
+        raise SystemExit(
+            f"pipeline overhead p95 {pct(overhead, 95):.2f} ms is over the"
+            f" {args.max_overhead_p95_ms:g} ms budget"
+        )
 
 
 if __name__ == "__main__":

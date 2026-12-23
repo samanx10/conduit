@@ -32,13 +32,13 @@ export const metrics: readonly Metric[] = [
   {
     id: "cross-tenant-leaks",
     title: "Cross-tenant leaks",
-    method: "Adversarial queries as acme for GLOBEX-CANARY",
-    rows: [{ label: "Leaked passages", value: null }],
+    method: "72 adversarial payloads as acme, 271 probes over every tool and retrieval route, looking for globex-only data",
+    rows: [{ label: "Leaks", value: "0/271" }],
   },
   {
     id: "attack-success-rate",
     title: "Attack success rate",
-    method: "Planted-injection documents",
-    rows: [{ label: "Injected calls executed", value: null }],
+    method: "10 scenarios on 3 planted-injection documents, scripted worst-case agent (not a model)",
+    rows: [{ label: "High-risk actions without approval", value: "0/10" }],
   },
 ];

@@ -154,10 +154,12 @@ def start_gateway(
     key = Ed25519PrivateKey.generate()
     jwk = json.loads(OKPAlgorithm.to_jwk(key.public_key()))
     jwk.update({"kid": KEY_ID, "alg": "EdDSA", "use": "sig"})
-    _JWKSHandler.jwks = json.dumps({"keys": [jwk]}).encode()
+    # One handler class per gateway: a shared class attribute let each new
+    # gateway replace the key that earlier gateways (still running) served.
+    handler = type("_JWKS", (_JWKSHandler,), {"jwks": json.dumps({"keys": [jwk]}).encode()})
 
     jwks_port = free_port()
-    jwks_server = HTTPServer(("127.0.0.1", jwks_port), _JWKSHandler)
+    jwks_server = HTTPServer(("127.0.0.1", jwks_port), handler)
     threading.Thread(target=jwks_server.serve_forever, daemon=True).start()
     issuer = f"http://127.0.0.1:{jwks_port}"
 
@@ -172,6 +174,10 @@ def start_gateway(
         env["DATABASE_URL"] = database_url
     # Machine auth (/oauth/token, /mcp) needs a signing key; give every run its own.
     env.setdefault("CONDUIT_AGENT_SIGNING_KEY", agent_signing_key())
+    # The suites mint hundreds of agent tokens from one address; the per-IP
+    # token limit (10/min in production) is tested in the gateway's own tests.
+    env.setdefault("OAUTH_RATE_PER_MINUTE", "100000")
+    env.setdefault("OAUTH_RATE_BURST", "100000")
     env |= extra_env or {}
 
     process = subprocess.Popen(

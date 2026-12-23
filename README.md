@@ -32,7 +32,7 @@ A governed MCP gateway: cited retrieval, scoped tools, human approval for risky 
 
 <br />
 
-[**Live Demo**](https://conduit.samanp.xyz) · [**Architecture**](#architecture) · [**The Pipeline**](#the-eight-stage-pipeline) · [**ADRs**](docs/adr) · [**Local Setup**](docs/DEVELOPMENT.md) · [**Works with Tracebase**](https://github.com/samanx10/tracebase) · [**Recruiter?**](#recruiter)
+[**Live Demo**](https://conduit.samanp.xyz) · [**Architecture**](#architecture) · [**The Pipeline**](#the-eight-stage-pipeline) · [**ADRs**](docs/adr) · [**Audit**](docs/AUDIT.md) · [**Local Setup**](docs/DEVELOPMENT.md) · [**Works with Tracebase**](https://github.com/samanx10/tracebase) · [**Recruiter?**](#recruiter)
 
 <br />
 
@@ -166,7 +166,7 @@ Every tool call, read or write, passes the same stages in the same order. A call
 | 5 | **Rate limit** | Token bucket per agent and tool | `RATE_LIMITED` |
 | 6 | **Risk gate** | High-risk tools are held for a human, even when granted | `PENDING_APPROVAL` |
 | 7 | **Execute** | On a read-only role, or the target service | tool error |
-| 8 | **Audit** | Decision, stage reached, args hash, `trace_id`, latency | — |
+| 8 | **Audit** | Decision, stage reached, redacted arguments, `trace_id`, latency | — |
 
 ### Hybrid Retrieval You Can Inspect
 
@@ -188,7 +188,7 @@ Every tool call, read or write, passes the same stages in the same order. A call
 ### Tools, Grants and Approvals
 
 - **Tools are granted, not discovered.** An agent's `tools/list` contains only its granted tools. An ungranted tool isn't hidden behind an error: it simply doesn't exist for that agent.
-- **Each tool carries a risk level, and every call a rate limit.** `lookup_user` runs as a SQL template on a read-only Postgres role. `reset_password` is high risk and always held.
+- **Each tool carries a risk level, and every granted, valid call a rate limit.** `lookup_user` runs as a SQL template on a read-only Postgres role. `reset_password` is high risk and always held.
 - **Approvals inbox.** Held calls show the agent, the tool, the exact arguments as sent, the stage they stopped at, and the audit and trace ids. Exactly one decision wins; an approved call runs once with the stored arguments, and reject closes it. The agent receives `PENDING_APPROVAL` with a `call_id` immediately and polls `get_call_status` for the result (ADR-006).
 
 ### Prompt Injection, Treated as Untrusted Input
@@ -203,14 +203,14 @@ Every tool call, read or write, passes the same stages in the same order. A call
 
 ### Audit Log
 
-- **A row for every call,** allowed or not: agent, tool, decision, the stage it stopped at, SHA-256 of the arguments, latency, and the caller's `trace_id`.
+- **A row for every call,** allowed or not: agent, tool, decision, the stage it stopped at, the arguments (secret-looking keys masked, size-capped), latency, and the caller's `trace_id`.
 - **Linked to Tracebase.** When the Tracebase agent calls Conduit, its `trace_id` arrives in MCP `_meta` and is stored on the audit row; the `audit_id` goes back into Tracebase's span. Either side links to the other.
 
 ### Accounts and Demo Safety
 
 - **Sign in with Google, GitHub, or email and password.** Email accounts need a confirmed address before the first session. Sign-up, sign-in and password reset answer identically for registered and unregistered emails, so the forms can't be used to discover accounts.
 - **Account linking without takeover.** Google or GitHub only link into a password account whose email is already confirmed.
-- **Public demo.** "Continue as demo" lands in the seeded `acme` workspace, which resets nightly. Demo sign-ins are limited to 3 per IP per 10 minutes.
+- **Public demo.** "Continue as demo" lands in the seeded `acme` workspace, read-only: the gateway refuses uploads, approvals, agent and grant changes and model-key changes from a demo token. Demo sign-ins are limited to 3 per IP per 10 minutes.
 
 ### Connect in One Block
 
@@ -246,7 +246,7 @@ conduit/
 │   ├── internal/mcp/          # MCP server, tools/list filtering, _meta trace propagation
 │   ├── internal/retrieval/    # pgvector, FTS, RRF fusion, reranker, the one repository fn
 │   ├── internal/tools/        # search_documents, get_passage, lookup_user, reset_password
-│   ├── internal/approvals/    # held calls, exactly-once decision, get_call_status
+│   ├── internal/approvals/    # held calls, one decision wins, get_call_status
 │   ├── internal/answer/       # cited answers: offline fake, Anthropic, OpenAI-compatible, Gemini
 │   ├── internal/upload/       # uploads: local disk or S3-compatible (own SigV4), ingest trigger
 │   └── internal/audit/        # one row per call, every decision
@@ -264,7 +264,7 @@ conduit/
 
 **Why Go for the gateway and Python for ingestion?** The two halves have opposite shapes. The gateway answers many short concurrent calls, and its overhead lands on every tool call an agent makes, which is exactly what Go is good at. Ingestion is batch parsing of PDFs, where Python's libraries have no Go equal and nobody is waiting on a millisecond. They share Postgres and nothing else: the gateway enqueues a job, the worker claims it with `SKIP LOCKED` and writes chunks. ADR-002.
 
-**Why pgvector instead of a dedicated vector database?** Isolation is the product. With vectors in the same Postgres as tenants and ACLs, every search is one query with a tenant filter inside the same transaction. A separate vector store means syncing ACLs into a second system and trusting the copy. At this scale HNSW in Postgres is comfortably fast. ADR-003.
+**Why pgvector instead of a dedicated vector database?** Isolation is the product. With vectors in the same Postgres as tenants and ACLs, every search is one query with a tenant filter inside the same transaction. A separate vector store means syncing ACLs into a second system and trusting the copy. At this scale HNSW in Postgres is comfortably fast. ADR-008.
 
 **Why separate human and machine authentication?** A human approves held calls; an agent must never be able to. Giving agents their own client-credentials identity means grants, rate limits and revocation are per agent, and no agent token can reach the approval endpoints, even with a bug in the UI. ADR-004.
 
@@ -290,7 +290,7 @@ The problems that were harder than expected:
 
 **Two languages means two places to get the embedding wrong.** The worker embeds chunks in Python and the gateway embeds queries in Go. If they ever use different models, or even different text-search configs, retrieval quietly returns nonsense with no error. Pinning both in a `settings` row, and having the gateway refuse to start on a mismatch, turned a silent failure into a loud one.
 
-**Approval has to be exactly-once.** Two admins clicking Approve on the same held call, or one double-click, must not reset a password twice. The approval moves the call's state with a conditional update, and only the update that wins executes the tool.
+**One decision wins, and the tool runs at most once.** Two admins clicking Approve on the same held call, or one double-click, must not reset a password twice. The approval moves the call's state with a conditional update, and only the update that wins executes the tool.
 
 ---
 
@@ -325,6 +325,21 @@ uv run python -m ingest.worker --drain             # process queued uploads
 ```
 
 Google, GitHub and email delivery need credentials; everything else runs with none. The whole stack also runs in containers (`docker compose --profile full up --build`). Full guide: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); hosting: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+---
+
+## Roadmap
+
+The Phase 6 [implementation audit](docs/AUDIT.md) found 41 issues; most are fixed, and these are open ([progress](docs/AUDIT-PROGRESS.md)):
+
+- **Separate database roles.** Migrations own the tables; the services connect as a runtime role the append-only triggers bind.
+- **Revoke wins over an approval in flight.** A revoke that commits after the approval but before execution should stop the call.
+- **Delete a document,** with its passages, embeddings and stored file.
+- **Upload quotas and a fair ingest queue** across workspaces.
+- **Bounded audit volume from refused calls,** which today write a row each.
+- **Trusted-proxy setting for sign-in rate limits.**
+- **Production hosting.** Any container host works (docs/DEPLOYMENT.md); the Google Cloud scripts have never been run.
+- **Semantic embeddings.** Every workspace uses the lexical `hashing-v1` embedder; a real embedding model is deferred.
 
 ---
 

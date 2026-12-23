@@ -13,7 +13,7 @@ export const product = {
   workspaceClaim: "tenant",
   /** `aud` on JWTs minted for this product's Go gateway. */
   apiAudience: "conduit-api",
-  /** Tenant every demo user lands in (seeded with the demo corpus, reset nightly). */
+  /** Tenant every demo user lands in (seeded with the demo corpus; the gateway refuses every change from a demo token). */
   demoWorkspace: "acme",
   onboarding: {
     nameStep: {

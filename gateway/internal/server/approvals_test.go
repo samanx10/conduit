@@ -485,7 +485,7 @@ func TestNewWorkspaceGetsSampleDirectory(t *testing.T) {
 		tenant).Scan(&accounts, &people); err != nil {
 		t.Fatal(err)
 	}
-	if accounts != 6 || people != 4 {
+	if accounts != 6 || people != 5 {
 		t.Fatalf("sample directory: %d accounts, %d people", accounts, people)
 	}
 	e.createAgent(e.tenantA)

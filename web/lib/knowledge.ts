@@ -44,6 +44,9 @@ export type Answer = {
   citations: Citation[];
   model: string;
   refused: boolean;
+  /** On a refusal: "gate" means no model was called; "model" means passages were sent and the model declined or cited none. */
+  refused_by?: "gate" | "model";
+  reason?: "no_evidence" | "model_declined" | "no_valid_citation";
 };
 
 export type { Provider };
@@ -61,14 +64,34 @@ export type ModelKey = {
 
 export type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 
-/** Split an answer into text and `[n]` citation markers, for rendering markers as links. */
-export function splitCitations(answer: string): Array<string | number> {
+// Mirrors gateway/internal/answer: `[1]`, a list `[1, 2]` and a range `[1-3]` (hyphen or en dash).
+const MARKER = /\[(\d{1,2}(?:\s*[,\u2013-]\s*\d{1,2})*)\]/g;
+
+/** Expand one marker's inside ("1, 3-4") to numbers. Ranges stop at `max`; a backwards range is nothing. */
+export function markerNumbers(inner: string, max: number): number[] {
+  const out: number[] = [];
+  for (const raw of inner.split(",")) {
+    const [lo, hi] = raw.replace("\u2013", "-").split("-").map((s) => Number(s.trim()));
+    if (hi === undefined) {
+      out.push(lo);
+      continue;
+    }
+    for (let n = lo; n <= Math.min(hi, max); n++) out.push(n);
+  }
+  return out;
+}
+
+/**
+ * Split an answer into text and citation numbers, for rendering markers as links.
+ * `max` is the highest passage number, which caps a range like `[1-99]`.
+ */
+export function splitCitations(answer: string, max = 99): Array<string | number> {
   const parts: Array<string | number> = [];
-  const re = /\[(\d{1,2})\]/g;
+  const re = new RegExp(MARKER);
   let last = 0;
   for (let m = re.exec(answer); m; m = re.exec(answer)) {
     if (m.index > last) parts.push(answer.slice(last, m.index));
-    parts.push(Number(m[1]));
+    parts.push(...markerNumbers(m[1], max));
     last = m.index + m[0].length;
   }
   if (last < answer.length) parts.push(answer.slice(last));

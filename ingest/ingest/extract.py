@@ -6,6 +6,7 @@ Markdown and plain text are handled here too so the demo corpus needs no PDFs.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +25,11 @@ class ExtractionError(Exception):
 
 TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
 
+# Caps on one document, so a huge or decompression-bomb file fails with a
+# reason instead of taking the worker's memory (and every retry's) with it.
+MAX_CHARS = int(os.environ.get("INGEST_MAX_CHARS", "5000000"))
+MAX_PAGES = int(os.environ.get("INGEST_MAX_PAGES", "2000"))
+
 
 def extract(path: Path) -> list[Page]:
     suffix = path.suffix.lower()
@@ -39,7 +45,20 @@ def _extract_text(path: Path) -> list[Page]:
         body = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ExtractionError(str(exc)) from exc
+    body = _clean(body)
+    _check_chars(len(body))
     return [Page(number=1, text=body)]
+
+
+def _clean(text: str) -> str:
+    # Postgres text can't hold NUL. The upload check only looks at the first
+    # 512 bytes, so a later NUL would fail the insert on every retry.
+    return text.replace("\x00", "")
+
+
+def _check_chars(count: int) -> None:
+    if count > MAX_CHARS:
+        raise ExtractionError(f"document too large: more than {MAX_CHARS} characters of text")
 
 
 def _extract_pdf(path: Path) -> list[Page]:
@@ -54,10 +73,20 @@ def _extract_pdf(path: Path) -> list[Page]:
             # produce an empty document that looks successfully ingested.
             if doc.needs_pass:
                 raise ExtractionError("pdf is password protected")
-            return [
-                Page(number=i + 1, text=_page_text(doc.load_page(i)))
-                for i in range(doc.page_count)
-            ]
+            if doc.page_count > MAX_PAGES:
+                raise ExtractionError(
+                    f"document too large: {doc.page_count} pages, the limit is {MAX_PAGES}"
+                )
+            pages: list[Page] = []
+            chars = 0
+            for i in range(doc.page_count):
+                text = _clean(_page_text(doc.load_page(i)))
+                # Checked as we go: compressed pages can expand far past
+                # the file's size.
+                chars += len(text)
+                _check_chars(chars)
+                pages.append(Page(number=i + 1, text=text))
+            return pages
     except ExtractionError:
         raise
     except Exception as exc:

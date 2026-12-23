@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestValidate(t *testing.T) {
@@ -56,11 +57,32 @@ func TestTitle(t *testing.T) {
 		"../../etc/passwd.txt":   "Passwd",
 		"expense_policy_2026.md": "Expense policy 2026",
 		".md":                    "Untitled",
+		"événement.md":           "Événement",
+		"日本語.md":                 "日本語",
 	}
 	for in, want := range cases {
 		if got := Title(in); got != want {
 			t.Errorf("Title(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A 200-byte cut that would land inside a multi-byte character backs off to
+// the character boundary instead of producing invalid UTF-8.
+func TestTitleCutsOnRuneBoundary(t *testing.T) {
+	name := "a" + strings.Repeat("é", 150) + ".md" // 1 + 300 bytes
+	got := Title(name)
+	if !utf8.ValidString(got) {
+		t.Fatalf("Title produced invalid UTF-8: %q", got)
+	}
+	if len(got) > 200 || len(got) < 199 {
+		t.Fatalf("len(Title) = %d, want 199 or 200", len(got))
+	}
+	if !strings.HasPrefix(got, "Aé") {
+		t.Fatalf("Title = %q, want it to start with %q", got, "Aé")
+	}
+	if got := Title("\xff\xfebad.md"); !utf8.ValidString(got) {
+		t.Fatalf("Title of invalid bytes produced invalid UTF-8: %q", got)
 	}
 }
 

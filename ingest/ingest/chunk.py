@@ -30,7 +30,12 @@ OVERLAP_CHARS = 150
 # Below this a section is merged forward (matches quality.SHORT_CHUNK_CHARS).
 MIN_CHUNK_CHARS = 120
 
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+# Linear on purpose: the old lazy title followed by optional spaces and #s
+# backtracked cubically on a line like "# a" + spaces + "b", which hung the
+# worker. Closing #s and trailing spaces are trimmed in code instead.
+_HEADING = re.compile(r"^(#{1,6})[ \t]+(\S.*)$")
+# A longer line starting with # is a paragraph, not a heading.
+MAX_HEADING_CHARS = 300
 _FENCE = re.compile(r"^(```|~~~)")
 
 
@@ -132,10 +137,11 @@ def _sections(text: str, stack: list[tuple[int, str]]) -> list[_Section]:
         if in_fence:
             block.append(line)
             continue
-        heading = _HEADING.match(line)
-        if heading:
+        heading = _HEADING.match(line) if len(line) <= MAX_HEADING_CHARS else None
+        title = heading.group(2).rstrip().rstrip("#").rstrip() if heading else ""
+        if heading is not None and title:
             end_block()
-            level, title = len(heading.group(1)), heading.group(2).strip()
+            level = len(heading.group(1))
             while stack and stack[-1][0] >= level:
                 stack.pop()
             stack.append((level, title))

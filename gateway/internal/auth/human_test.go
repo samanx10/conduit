@@ -264,3 +264,41 @@ func TestGroupsClaim(t *testing.T) {
 		})
 	}
 }
+
+// refreshingKeys starts with a stale set and serves the current one on Refresh,
+// the way RemoteKeySet behaves right after the web app rotates its key.
+type refreshingKeys struct {
+	stale, fresh jwk.Set
+	refreshes    int
+}
+
+func (k *refreshingKeys) Keys(context.Context) (jwk.Set, error) { return k.stale, nil }
+
+func (k *refreshingKeys) Refresh(context.Context) (jwk.Set, error) {
+	k.refreshes++
+	return k.fresh, nil
+}
+
+func TestUnknownKidRefreshesKeysOnce(t *testing.T) {
+	s := newSigner(t)
+	keys := &refreshingKeys{stale: jwk.NewSet(), fresh: s.set}
+	v := auth.NewHumanVerifier(keys, issuer, audience, claim)
+	if _, err := v.Verify(context.Background(), s.token(t, nil)); err != nil {
+		t.Fatalf("token signed by the rotated key refused: %v", err)
+	}
+	if keys.refreshes != 1 {
+		t.Fatalf("refreshes = %d, want 1", keys.refreshes)
+	}
+}
+
+func TestKnownKidWithBadSignatureDoesNotRefresh(t *testing.T) {
+	trusted, attacker := newSigner(t), newSigner(t)
+	keys := &refreshingKeys{stale: trusted.set, fresh: trusted.set}
+	v := auth.NewHumanVerifier(keys, issuer, audience, claim)
+	if _, err := v.Verify(context.Background(), attacker.token(t, nil)); err == nil {
+		t.Fatal("foreign signature accepted")
+	}
+	if keys.refreshes != 0 {
+		t.Fatalf("refreshes = %d, want 0 (kid is known)", keys.refreshes)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,13 @@ var (
 	ErrNoTenant  = errors.New("no tenant")
 	errNoPoolRow = pgx.ErrNoRows
 )
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// validUUID guards the uuid comparisons below. They compare natively (so the
+// primary key and agent indexes are used), which would make anything that is
+// not a uuid a cast error; such an id names no agent, so it is "not found".
+func validUUID(s string) bool { return uuidPattern.MatchString(s) }
 
 type Agent struct {
 	ID        string     `json:"id"`
@@ -98,10 +106,13 @@ func (s *Store) RevokeAgent(ctx context.Context, tenant, id string) (Agent, erro
 	if tenant == "" {
 		return Agent{}, ErrNoTenant
 	}
+	if !validUUID(id) {
+		return Agent{}, ErrNotFound
+	}
 	row := s.pool.QueryRow(ctx, `
 		WITH a AS (
 			UPDATE agents SET revoked_at = COALESCE(revoked_at, now())
-			WHERE id::text = $2 AND tenant_id = $1
+			WHERE id = $2::uuid AND tenant_id = $1
 			RETURNING *)
 		SELECT `+agentColumns+` FROM a`, tenant, id)
 	a, err := scanAgent(row)
@@ -133,9 +144,12 @@ func (s *Store) AgentByClientID(ctx context.Context, clientID string) (AgentCred
 // AgentActive is stage 1's revocation check: the agent exists, belongs to the
 // tenant its token names, and has not been revoked.
 func (s *Store) AgentActive(ctx context.Context, id, tenant string) (bool, error) {
+	if !validUUID(id) {
+		return false, nil
+	}
 	var ok bool
 	err := s.pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM agents WHERE id::text = $1 AND tenant_id = $2 AND revoked_at IS NULL)`,
+		`SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1::uuid AND tenant_id = $2 AND revoked_at IS NULL)`,
 		id, tenant).Scan(&ok)
 	return ok, err
 }
@@ -178,10 +192,19 @@ func (s *Store) Grants(ctx context.Context, tenant, agentID string) ([]Grant, er
 	if tenant == "" {
 		return nil, ErrNoTenant
 	}
+	if agentID != "" && !validUUID(agentID) {
+		return []Grant{}, nil
+	}
+	// The agent filter is spelt out rather than ($2 = '' OR ...): a cast of
+	// '' to uuid would fail even when the OR could skip it.
+	where, args := `tenant_id = $1`, []any{tenant}
+	if agentID != "" {
+		where, args = where+` AND agent_id = $2::uuid`, append(args, agentID)
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT agent_id, tool_name, created_by, created_at FROM grants
-		WHERE tenant_id = $1 AND ($2 = '' OR agent_id::text = $2)
-		ORDER BY agent_id, tool_name`, tenant, agentID)
+		WHERE `+where+`
+		ORDER BY agent_id, tool_name`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("grants: %w", err)
 	}
@@ -203,12 +226,15 @@ func (s *Store) CreateGrant(ctx context.Context, tenant, agentID, tool, createdB
 	if tenant == "" {
 		return Grant{}, ErrNoTenant
 	}
+	if !validUUID(agentID) {
+		return Grant{}, ErrNotFound
+	}
 	var g Grant
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO grants (tenant_id, agent_id, tool_name, created_by)
 		SELECT a.tenant_id, a.id, t.name, $4
 		FROM agents a, tools t
-		WHERE a.id::text = $2 AND a.tenant_id = $1 AND t.name = $3
+		WHERE a.id = $2::uuid AND a.tenant_id = $1 AND t.name = $3
 		ON CONFLICT (agent_id, tool_name) DO UPDATE SET tool_name = EXCLUDED.tool_name
 		RETURNING agent_id, tool_name, created_by, created_at`,
 		tenant, agentID, tool, createdBy).Scan(&g.AgentID, &g.ToolName, &g.CreatedBy, &g.CreatedAt)
@@ -226,8 +252,11 @@ func (s *Store) DeleteGrant(ctx context.Context, tenant, agentID, tool string) e
 	if tenant == "" {
 		return ErrNoTenant
 	}
+	if !validUUID(agentID) {
+		return ErrNotFound
+	}
 	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM grants WHERE tenant_id = $1 AND agent_id::text = $2 AND tool_name = $3`, tenant, agentID, tool)
+		`DELETE FROM grants WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3`, tenant, agentID, tool)
 	if err != nil {
 		return err
 	}
@@ -240,9 +269,12 @@ func (s *Store) DeleteGrant(ctx context.Context, tenant, agentID, tool string) e
 // GrantedTools is the set of enabled tools one agent may call. tools/list is
 // built from it, and stage 3 asks HasGrant for the one tool being called.
 func (s *Store) GrantedTools(ctx context.Context, tenant, agentID string) ([]string, error) {
+	if !validUUID(agentID) {
+		return []string{}, nil
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT g.tool_name FROM grants g JOIN tools t ON t.name = g.tool_name
-		WHERE g.tenant_id = $1 AND g.agent_id::text = $2 AND t.enabled
+		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND t.enabled
 		ORDER BY g.tool_name`, tenant, agentID)
 	if err != nil {
 		return nil, err
@@ -250,11 +282,21 @@ func (s *Store) GrantedTools(ctx context.Context, tenant, agentID string) ([]str
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
+// A revoked agent has no grants: revocation keeps its grant rows (so the
+// Grants page and the audit keep their meaning) but they stop counting. Stage
+// 1 already refuses a revoked agent's calls; this is what stops a person from
+// approving a call the agent made before it was revoked.
 func (s *Store) HasGrant(ctx context.Context, tenant, agentID, tool string) (bool, error) {
+	if !validUUID(agentID) {
+		return false, nil
+	}
 	var ok bool
 	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM grants g JOIN tools t ON t.name = g.tool_name
-		WHERE g.tenant_id = $1 AND g.agent_id::text = $2 AND g.tool_name = $3 AND t.enabled)`,
+		SELECT EXISTS (SELECT 1 FROM grants g
+			JOIN tools t ON t.name = g.tool_name
+			JOIN agents a ON a.id = g.agent_id
+		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND g.tool_name = $3
+			AND t.enabled AND a.revoked_at IS NULL)`,
 		tenant, agentID, tool).Scan(&ok)
 	return ok, err
 }
