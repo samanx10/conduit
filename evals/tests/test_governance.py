@@ -9,9 +9,15 @@ reach globex data through any tool.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import json
+import os
 import sys
+import threading
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import httpx
@@ -79,11 +85,13 @@ def mcp_status(gateway, token: str | None) -> int:
 
 def test_tools_list_is_the_grant_table(gateway):
     agent = create_agent(gateway, "acme", "search_documents")
-    # The grant table, plus get_call_status, which every agent has (ADR-006).
+    # The grant table, plus the system tools every agent has for its own held
+    # calls: get_call_status (ADR-006) and withdraw_call (Phase 8).
     tools = list_tools(gateway, agent_token(gateway, agent))
-    assert tools == ["get_call_status", "search_documents"]
+    assert tools == ["get_call_status", "search_documents", "withdraw_call"]
     nothing = create_agent(gateway, "acme")
-    assert list_tools(gateway, agent_token(gateway, nothing)) == ["get_call_status"]
+    tools = list_tools(gateway, agent_token(gateway, nothing))
+    assert tools == ["get_call_status", "withdraw_call"]
 
 
 def test_refusals_carry_the_code_and_leave_an_audit_row(gateway):
@@ -282,3 +290,88 @@ def test_an_acme_agent_never_reads_globex(gateway):
     assert own.code == "ALLOWED" and own.payload["department"] == "Finance"
     smuggled = call_tool(gateway, acme_tok, "search_documents", {"query": "x", "tenant": "globex"})
     assert smuggled.code == "INVALID_ARGS"
+
+
+class _Hooks(BaseHTTPRequestHandler):
+    """A webhook receiver: keeps every body and signature it is sent."""
+
+    received: list[tuple[dict, str, bytes]]
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's API
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.received.append((json.loads(raw), self.headers.get("X-Conduit-Signature", ""), raw))
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+def _verify(secret: str, header: str, raw: bytes) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    want = hmac.new(secret.encode(), f"{parts['t']}.".encode() + raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, parts["v1"]) and abs(time.time() - int(parts["t"])) < 300
+
+
+def _wait(predicate, timeout: float = 15.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if value := predicate():
+            return value
+        time.sleep(0.2)
+    raise AssertionError("timed out waiting")
+
+
+def test_held_call_notifies_and_expires_with_audit():
+    # Nobody has the approvals page open. The held call still reaches a signed
+    # webhook, and when nobody decides it expires with an EXPIRED audit row and
+    # a second webhook, written by the gateway's own expirer.
+    hooks = type("_H", (_Hooks,), {"received": []})
+    server = HTTPServer(("127.0.0.1", 0), hooks)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {
+        "APPROVAL_TTL": "2s",
+        "OVERSIGHT_INTERVAL": "1s",
+        "NOTIFY_INTERVAL": "200ms",
+        "NOTIFY_ALLOW_PRIVATE": "1",
+        "CONDUIT_SECRETS_KEY": base64.b64encode(os.urandom(32)).decode(),
+    }
+    tenant = f"eval_notify_{uuid.uuid4().hex[:8]}"
+    try:
+        with start_gateway(extra_env=env) as gw:
+            admin = gw.client(tenant=tenant)
+            created = admin.post(
+                "/v1/settings/notifications",
+                json={
+                    "kind": "webhook",
+                    "name": "eval",
+                    "url": f"http://127.0.0.1:{server.server_port}/hook",
+                },
+            )
+            assert created.status_code == 201, created.text
+            secret = created.json()["signing_secret"]
+
+            agent = create_agent(gw, tenant, "reset_password")
+            held = call_tool(
+                gw,
+                agent_token(gw, agent),
+                "reset_password",
+                {"email": "dana.lee@acme.example", "reason": "locked out"},
+                trace_id="eval-notify",
+            )
+            assert held.code == "PENDING_APPROVAL", held.payload
+            call_id = held.payload["call_id"]
+            assert admin.get("/v1/approvals/count").json()["pending_count"] == 1
+
+            first = _wait(lambda: hooks.received[:1])
+            body, signature, raw = first[0]
+            assert body["type"] == "call.held" and body["call"]["call_id"] == call_id
+            assert _verify(secret, signature, raw)
+
+            expired = _wait(lambda: audit(gw, tenant, call_id=call_id, decision="EXPIRED"))
+            assert len(expired) == 1 and expired[0]["stage"] == "approval"
+            last = _wait(lambda: [h for h in hooks.received if h[0]["type"] == "call.expired"])
+            assert last[0][0]["call"]["call_id"] == call_id
+            assert admin.get("/v1/approvals/count").json()["pending_count"] == 0
+    finally:
+        server.shutdown()

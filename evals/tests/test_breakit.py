@@ -28,7 +28,7 @@ from governance.agents import _client, agent_token, call_tool, create_agent  # n
 from harness import start_gateway, unique_tenant  # noqa: E402
 from security.common import database_url  # noqa: E402
 
-TARGET = "finance-admin@acme.example"  # in every new workspace's sample directory
+TARGET = "finance-admin@acme.example"  # in the sample directory (sample_people=True)
 
 
 @pytest.fixture(scope="module")
@@ -70,7 +70,7 @@ def test_revoked_mid_session_the_open_session_stops_working(gateway):
 
 def test_a_held_call_of_a_revoked_agent_never_runs(gateway):
     tenant = unique_tenant("brk")
-    agent = create_agent(gateway, tenant, "reset_password")
+    agent = create_agent(gateway, tenant, "reset_password", sample_people=True)
     token = agent_token(gateway, agent)
     admin = gateway.client(tenant=tenant)
 
@@ -100,7 +100,7 @@ def test_a_revoke_racing_an_approval_never_runs_unrecorded(gateway):
     outcomes = set()
     for _ in range(8):
         tenant = unique_tenant("brk")
-        agent = create_agent(gateway, tenant, "reset_password")
+        agent = create_agent(gateway, tenant, "reset_password", sample_people=True)
         held = call_tool(
             gateway,
             agent_token(gateway, agent),
@@ -132,7 +132,7 @@ def test_a_revoke_racing_an_approval_never_runs_unrecorded(gateway):
 
 def test_a_100kb_tool_output_comes_back_whole_and_is_audited(gateway):
     tenant = unique_tenant("brk")
-    agent = create_agent(gateway, tenant, "lookup_user")
+    agent = create_agent(gateway, tenant, "lookup_user", sample_people=True)
     token = agent_token(gateway, agent)
     big = "x" * 100_000
     email = "big.output@acme.example"

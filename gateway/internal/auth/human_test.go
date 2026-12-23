@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"testing"
 	"time"
 
@@ -106,8 +107,77 @@ func TestValidTokenReturnsPrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid token rejected: %v", err)
 	}
-	if p.Subject != "user_123" || p.Role != "user" || p.Tenant != "acme" {
+	if p.Subject != "user_123" || p.Role != auth.RoleMember || p.Tenant != "acme" || p.Kind != auth.KindHuman {
 		t.Fatalf("wrong principal: %+v", p)
+	}
+}
+
+// Contract K1: role, groups, name and email. Tokens minted before roles
+// existed have no role (or "user"): those are members.
+func TestWorkspaceClaims(t *testing.T) {
+	s := newSigner(t)
+	v := verifier(s)
+	for name, tc := range map[string]struct {
+		overrides map[string]any
+		want      auth.Role
+	}{
+		"owner":        {map[string]any{"role": "owner"}, auth.RoleOwner},
+		"admin":        {map[string]any{"role": "admin"}, auth.RoleAdmin},
+		"member":       {map[string]any{"role": "member"}, auth.RoleMember},
+		"demo":         {map[string]any{"role": "demo"}, auth.RoleDemo},
+		"legacy user":  {map[string]any{"role": "user"}, auth.RoleMember},
+		"missing role": {map[string]any{"role": nil}, auth.RoleMember},
+		"empty role":   {map[string]any{"role": ""}, auth.RoleMember},
+		"upper case":   {map[string]any{"role": "Admin"}, auth.RoleAdmin},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := v.Verify(context.Background(), s.token(t, tc.overrides))
+			if err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if p.Role != tc.want {
+				t.Fatalf("role %q, want %q", p.Role, tc.want)
+			}
+		})
+	}
+
+	groups := []any{"hr", "finance", "hr", "", 7}
+	for i := range 30 {
+		groups = append(groups, fmt.Sprintf("team-%02d", i))
+	}
+	p, err := v.Verify(context.Background(), s.token(t, map[string]any{
+		"role": "admin", "name": "  Ann Admin ", "email": "ann@acme.example", "groups": groups,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Name != "Ann Admin" || p.Email != "ann@acme.example" || p.DisplayName() != "Ann Admin" {
+		t.Fatalf("name/email: %+v", p)
+	}
+	// Duplicates, empty and non-string entries dropped, then capped at 20.
+	if len(p.Groups) != auth.MaxGroups || p.Groups[0] != "hr" || p.Groups[1] != "finance" || p.Groups[2] != "team-00" {
+		t.Fatalf("groups: %v", p.Groups)
+	}
+
+	old, err := v.Verify(context.Background(), s.token(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Name != "" || old.Email != "" || old.Groups != nil || old.DisplayName() != "user_123" {
+		t.Fatalf("old token: %+v", old)
+	}
+}
+
+func TestRoleOrder(t *testing.T) {
+	for i, have := range auth.Roles {
+		for j, need := range auth.Roles {
+			if got, want := have.AtLeast(need), i >= j; got != want {
+				t.Errorf("%s.AtLeast(%s) = %v, want %v", have, need, got, want)
+			}
+		}
+	}
+	if auth.Role("root").AtLeast(auth.RoleDemo) || auth.RoleOwner.AtLeast(auth.Role("root")) {
+		t.Fatal("an unknown role must pass nothing")
 	}
 }
 
@@ -162,8 +232,8 @@ func TestInvalidClaimsAreRejected(t *testing.T) {
 		"expired":         {"exp": time.Now().Add(-time.Minute).Unix()},
 		"wrong audience":  {"aud": "tracebase-api"},
 		"wrong issuer":    {"iss": "https://evil.example"},
-		"missing role":    {"role": nil},
-		"empty role":      {"role": ""},
+		"unknown role":    {"role": "superuser"},
+		"role not string": {"role": 3},
 		"missing exp":     {"exp": nil},
 		"missing iat":     {"iat": nil},
 		"missing subject": {"sub": nil},
@@ -300,5 +370,35 @@ func TestKnownKidWithBadSignatureDoesNotRefresh(t *testing.T) {
 	}
 	if keys.refreshes != 0 {
 		t.Fatalf("refreshes = %d, want 0 (kid is known)", keys.refreshes)
+	}
+}
+
+// The "admins" claim feeds the self-approval guard: a whole number, else 0
+// (unknown). A malformed value never fails the token.
+func TestAdminsClaim(t *testing.T) {
+	s := newSigner(t)
+	v := verifier(s)
+	for name, tc := range map[string]struct {
+		value any
+		want  int
+	}{
+		"two":      {2, 2},
+		"one":      {1, 1},
+		"absent":   {nil, 0},
+		"zero":     {0, 0},
+		"negative": {-3, 0},
+		"fraction": {1.5, 0},
+		"string":   {"2", 0},
+		"huge":     {1e9, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := v.Verify(context.Background(), s.token(t, map[string]any{"role": "admin", "admins": tc.value}))
+			if err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if p.AdminCount != tc.want {
+				t.Fatalf("AdminCount %d, want %d", p.AdminCount, tc.want)
+			}
+		})
 	}
 }

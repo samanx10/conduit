@@ -15,11 +15,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The local embeddings sidecar (ADR-009): its vectors must match the
+  # sentence-transformers reference in contracts/embedding-leaf-ir.json. The
+  # model files are fetched at the pinned revision, sha256-checked, and cached
+  # on models.json, so a run after the first needs no Hugging Face download.
+  embedder:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: embedder
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - uses: actions/cache@v4
+        with:
+          path: embedder/.models
+          key: embedder-models-${{ hashFiles('embedder/models.json') }}
+      - name: fetch models
+        run: uv run python -m embedder.fetch
+      - name: lint
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: types
+        run: uv run pyright
+      # EMBEDDER_REQUIRE_MODELS fails the golden test instead of skipping it.
+      - name: test
+        run: EMBEDDER_REQUIRE_MODELS=1 uv run pytest -q
+  docs:
+    # Shell blocks in the docs marked "# ci-check" still run (scripts/docs-lint.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/docs-lint.sh
+
   gateway:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: pgvector/pgvector:1.0.0-pg17
         env:
           POSTGRES_USER: conduit
           POSTGRES_PASSWORD: conduit
@@ -68,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: pgvector/pgvector:1.0.0-pg17
         env:
           POSTGRES_USER: conduit
           POSTGRES_PASSWORD: conduit
@@ -107,7 +141,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: pgvector/pgvector:1.0.0-pg17
         env:
           POSTGRES_USER: conduit
           POSTGRES_PASSWORD: conduit
@@ -163,6 +197,23 @@ jobs:
       - name: security suites
         working-directory: evals
         run: uv run python security/run.py
+      # Last, because it moves acme to the leaf-ir space: the sidecar from
+      # source (the same cached model files as the embedder job), a re-embed
+      # through the worker's code, then the same questions. Hybrid recall and
+      # the calibrated gate are held to the measured numbers.
+      - uses: actions/cache@v4
+        with:
+          path: embedder/.models
+          key: embedder-models-${{ hashFiles('embedder/models.json') }}
+      - name: retrieval eval, leaf-ir space
+        working-directory: evals
+        env:
+          EMBEDDER_URL: http://127.0.0.1:8090
+        run: |
+          (cd ../embedder && uv run python -m embedder.fetch)
+          (cd ../embedder && uv run python -m embedder.server > /tmp/embedder.log 2>&1 &)
+          for i in $(seq 1 60); do curl -fs http://127.0.0.1:8090/healthz && break; sleep 1; done
+          uv run python retrieval/run.py --space leaf-ir-768 --min-recall 0.95 --max-false-refusals 16
 
   web:
     runs-on: ubuntu-latest
@@ -190,13 +241,13 @@ jobs:
       - run: pnpm test
       - run: pnpm build
 
-  # The three images build, and the packaged binaries run: the migrate binary
+  # The four images build, and the packaged binaries run: the migrate binary
   # applies the bundled migrations and the worker drains from inside its image.
   images:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: pgvector/pgvector:1.0.0-pg17
         env:
           POSTGRES_USER: conduit
           POSTGRES_PASSWORD: conduit
@@ -215,6 +266,16 @@ jobs:
         run: docker build -t conduit-ingest:ci ingest
       - name: build web image
         run: docker build -t conduit-web:ci web
+      - name: build embedder image
+        run: docker build -t conduit-embedder:ci embedder
+      - name: embedder image serves offline
+        run: |
+          docker run -d --name embedder --network none conduit-embedder:ci
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' embedder)" = healthy ] && exit 0
+            sleep 2
+          done
+          docker logs embedder; exit 1
       - name: migrate from the gateway image
         run: >-
           docker run --rm --network host -e DATABASE_URL -e INGEST_DB_PASSWORD=ci-ingest

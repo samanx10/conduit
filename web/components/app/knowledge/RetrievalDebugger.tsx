@@ -1,8 +1,10 @@
 "use client";
 
-import { Search } from "lucide-react";
-import { useState, useTransition } from "react";
+import { Search, X } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useRef, useState, useTransition } from "react";
 
+import { SpaceBadge } from "@/components/app/knowledge/SpaceBadge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -19,26 +21,44 @@ const COLUMNS: Column[] = [
   { key: "reranked", label: "Reranked", note: "second stage" },
 ];
 
-const EXAMPLES = [
-  "How long does a customer have to ask for a refund?",
-  "RB-104",
-  "Can I fly in a premium cabin on a long trip?",
-];
-
 /**
  * One query, ranked four ways. Selecting a chunk lights it up in every column, and
  * each row says where the chunk sits in the other lists, so you can see which
  * channel found it and which one buried it.
  */
-export function RetrievalDebugger() {
-  const [query, setQuery] = useState("");
+export function RetrievalDebugger({
+  initialQuery = "",
+  starters = [],
+  only = null,
+}: {
+  /** From `?q=`: filled in and ranked as the page opens. */
+  initialQuery?: string;
+  /** Queries the loaded sample answers, offered before the first run. */
+  starters?: readonly string[];
+  /** From "Search within" on a document: show only its passages, ranks unchanged. */
+  only?: { id: string; title: string } | null;
+}) {
+  const [query, setQuery] = useState(initialQuery);
   const [result, setResult] = useState<SearchDebug | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
+  const ran = useRef(false);
+
+  // A link with ?q= (from Ask, or a shared URL) ranks straight away, once.
+  useEffect(() => {
+    if (ran.current || !initialQuery.trim()) return;
+    ran.current = true;
+    run(initialQuery);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open
+  }, []);
 
   function run(q: string) {
     setQuery(q);
+    // Keep the URL shareable: it reruns this query when opened.
+    const url = new URL(window.location.href);
+    url.searchParams.set("q", q.trim());
+    window.history.replaceState(null, "", url);
     startTransition(async () => {
       const res = await debugSearch(q);
       if (!res.ok) {
@@ -47,7 +67,8 @@ export function RetrievalDebugger() {
       }
       setError(null);
       setResult(res.data);
-      setSelected(res.data.fused[0]?.chunk_id ?? null);
+      const first = only ? res.data.fused.find((h) => h.document_id === only.id) : res.data.fused[0];
+      setSelected(first?.chunk_id ?? null);
     });
   }
 
@@ -80,13 +101,29 @@ export function RetrievalDebugger() {
         {error}
       </p>
 
+      {only ? (
+        <p className="flex flex-wrap items-center gap-2 text-xs text-muted">
+          <span>
+            Only passages from <span className="text-fg">{only.title}</span>. Ranks are still across every document
+            you can read.
+          </span>
+          <Link
+            href={query.trim() ? `/app/retrieval?q=${encodeURIComponent(query.trim())}` : "/app/retrieval"}
+            className="inline-flex items-center gap-1 text-accent underline-offset-4 hover:underline"
+          >
+            <X className="size-3" aria-hidden="true" />
+            Show all documents
+          </Link>
+        </p>
+      ) : null}
+
       {result ? (
-        <Results result={result} selected={selected} onSelect={setSelected} />
-      ) : (
+        <Results result={only ? keepDocument(result, only.id) : result} selected={selected} onSelect={setSelected} />
+      ) : starters.length > 0 ? (
         <div className="rounded-lg border border-dashed border-line-strong px-6 py-10 text-sm text-muted">
-          <p>Try one of these against the sample corpus:</p>
+          <p>Try one of these against the sample documents:</p>
           <ul className="mt-3 flex flex-col gap-1.5">
-            {EXAMPLES.map((q) => (
+            {starters.map((q) => (
               <li key={q}>
                 <button
                   type="button"
@@ -99,9 +136,21 @@ export function RetrievalDebugger() {
             ))}
           </ul>
         </div>
-      )}
+      ) : null}
     </div>
   );
+}
+
+/** The debug result with only one document's passages; ranks stay as the gateway gave them. */
+function keepDocument(result: SearchDebug, documentId: string): SearchDebug {
+  const keep = (list: RankedHit[]) => list.filter((h) => h.document_id === documentId);
+  return {
+    ...result,
+    vector: keep(result.vector),
+    keyword: keep(result.keyword),
+    fused: keep(result.fused),
+    reranked: result.reranked ? keep(result.reranked) : null,
+  };
 }
 
 function Results({
@@ -122,6 +171,7 @@ function Results({
 
   return (
     <div className="flex flex-col gap-4">
+      <SpaceBadge space={result.space} degraded={result.degraded} />
       <p className="text-xs text-muted">
         Keyword query <code className="rounded-xs bg-sunken px-1.5 py-0.5 font-mono text-fg">{result.keyword_query || "(no indexable words)"}</code>
         <span className="text-dim"> · </span>RRF k = <span className="font-mono text-fg">{result.rrf_k}</span>

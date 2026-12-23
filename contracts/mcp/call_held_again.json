@@ -1,0 +1,58 @@
+{
+  "about": "a different high-risk call: a new hold",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "caller": {
+            "agent": "it-triage-conduit",
+            "product": "tracebase",
+            "version": "v1"
+          },
+          "idempotency_key": "run_0123456789ab:4:0",
+          "trace_id": "run_0123456789ab",
+          "trace_url": "http://localhost:3002/app/runs/run_0123456789ab"
+        },
+        "arguments": {
+          "email": "ann@acme.example",
+          "reason": "second request"
+        },
+        "name": "reset_password"
+      }
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "_meta": {
+          "conduit/audit_id": 6,
+          "conduit/call_id": "00000000-0000-4000-8000-000000000003",
+          "conduit/decision": "PENDING_APPROVAL"
+        },
+        "content": [
+          {
+            "text": "{\"audit_id\":6,\"call_id\":\"00000000-0000-4000-8000-000000000003\",\"code\":\"PENDING_APPROVAL\",\"expires_at\":\"2026-01-01T00:00:00Z\",\"message\":\"held for human approval\",\"status\":\"pending\"}",
+            "type": "text"
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "audit_id": 6,
+          "call_id": "00000000-0000-4000-8000-000000000003",
+          "code": "PENDING_APPROVAL",
+          "expires_at": "2026-01-01T00:00:00Z",
+          "message": "held for human approval",
+          "status": "pending"
+        }
+      }
+    }
+  }
+}

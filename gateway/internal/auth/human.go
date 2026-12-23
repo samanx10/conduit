@@ -38,20 +38,6 @@ var (
 	ErrKeysUnavailable = errors.New("key set unavailable")
 )
 
-// Principal is a verified human caller.
-type Principal struct {
-	Subject string
-	Role    string
-	// Tenant is the workspace the token was minted for. It is empty until the
-	// user finishes onboarding. Every tenant-scoped query reads it from here,
-	// never from request arguments.
-	Tenant string
-	// Groups the user belongs to inside the tenant, from the optional
-	// "groups" claim. Chunks with a non-empty ACL need an overlap. Absent
-	// means no groups: only unrestricted documents are visible.
-	Groups []string
-}
-
 // KeySource hands back the current public keys. The production implementation
 // caches and refreshes over HTTP; tests inject a static set.
 type KeySource interface {
@@ -67,6 +53,19 @@ type HumanVerifier struct {
 
 func NewHumanVerifier(keys KeySource, issuer, audience, tenantClaim string) *HumanVerifier {
 	return &HumanVerifier{keys: keys, issuer: issuer, audience: audience, tenantClaim: tenantClaim}
+}
+
+// Ready reports whether the web app's signing keys are loaded (/readyz):
+// without them no person's token verifies.
+func (v *HumanVerifier) Ready(ctx context.Context) error {
+	set, err := v.keys.Keys(ctx)
+	if err != nil {
+		return err
+	}
+	if set == nil || set.Len() == 0 {
+		return errors.New("the key set is empty")
+	}
+	return nil
 }
 
 func (v *HumanVerifier) Verify(ctx context.Context, token string) (Principal, error) {
@@ -120,12 +119,18 @@ func (v *HumanVerifier) Verify(ctx context.Context, token string) (Principal, er
 		return Principal{}, ErrInvalidToken
 	}
 
-	var role string
-	if err := parsed.Get("role", &role); err != nil || role == "" {
+	// Missing or "user" (tokens from before roles existed) is a member; an
+	// unknown role, or a role that is not a string, is refused.
+	rawRole, err := claimString(parsed, "role")
+	if err != nil {
 		return Principal{}, ErrInvalidToken
 	}
-	sub, ok := parsed.Subject()
-	if !ok || sub == "" {
+	role, ok := ParseRole(rawRole)
+	if !ok {
+		return Principal{}, ErrInvalidToken
+	}
+	sub, hasSub := parsed.Subject()
+	if !hasSub || sub == "" {
 		return Principal{}, ErrInvalidToken
 	}
 
@@ -134,16 +139,74 @@ func (v *HumanVerifier) Verify(ctx context.Context, token string) (Principal, er
 	if err := parsed.Get(v.tenantClaim, &tenant); err != nil {
 		tenant = ""
 	}
-	var groups []string
+	// Display only: a malformed name or email is dropped, not fatal.
+	name, _ := claimString(parsed, "name")
+	email, _ := claimString(parsed, "email")
+	return Principal{
+		Kind: KindHuman, Subject: sub, Role: role, Tenant: tenant,
+		Groups: groupsClaim(parsed), Name: clip(name), Email: clip(email),
+		AdminCount: adminsClaim(parsed),
+	}, nil
+}
+
+// adminsClaim reads the optional "admins" claim: a whole number of owners and
+// admins in the workspace. Anything else (absent, null, negative, a string)
+// is 0, unknown.
+func adminsClaim(t jwt.Token) int {
+	if !t.Has("admins") {
+		return 0
+	}
+	var raw any
+	if err := t.Get("admins", &raw); err != nil {
+		return 0
+	}
+	n, ok := raw.(float64)
+	if !ok || n < 1 || n > 1e6 || n != float64(int(n)) {
+		return 0
+	}
+	return int(n)
+}
+
+// claimString reads an optional string claim. Absent or null is "", nil; a
+// value of another type is an error.
+func claimString(t jwt.Token, name string) (string, error) {
+	if !t.Has(name) {
+		return "", nil
+	}
+	var raw any
+	if err := t.Get(name, &raw); err != nil {
+		return "", err
+	}
+	switch v := raw.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	}
+	return "", fmt.Errorf("claim %s is not a string", name)
+}
+
+// groupsClaim reads the optional "groups" claim: non-empty strings, without
+// duplicates, at most MaxGroups of them.
+func groupsClaim(t jwt.Token) []string {
 	var raw []any
-	if err := parsed.Get("groups", &raw); err == nil {
-		for _, g := range raw {
-			if name, ok := g.(string); ok && name != "" {
-				groups = append(groups, name)
-			}
+	if err := t.Get("groups", &raw); err != nil {
+		return nil
+	}
+	var groups []string
+	seen := map[string]bool{}
+	for _, g := range raw {
+		name, ok := g.(string)
+		if !ok || name == "" || len(name) > maxClaimLen || seen[name] {
+			continue
+		}
+		seen[name] = true
+		groups = append(groups, name)
+		if len(groups) == MaxGroups {
+			break
 		}
 	}
-	return Principal{Subject: sub, Role: role, Tenant: tenant, Groups: groups}, nil
+	return groups
 }
 
 // BearerToken pulls the credential out of an Authorization header.

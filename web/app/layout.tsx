@@ -48,6 +48,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="en"
+      // globals.css scrolls smoothly; this tells Next.js to jump, not glide, on route changes.
+      data-scroll-behavior="smooth"
       className={`${newsreader.variable} ${hostGrotesk.variable} ${geistMono.variable} antialiased`}
     >
       <body className="min-h-dvh font-sans">{children}</body>

@@ -43,7 +43,8 @@ async function Verified({ searchParams }: Pick<PageProps<"/auth/verified">, "sea
 
   const user = await getCurrentUser();
   if (user) {
-    redirect(user.workspaceId ? "/app" : "/onboarding");
+    // /app routes someone without a workspace to an open invitation or onboarding.
+    redirect("/app");
   }
 
   // Confirmed, but no session here (e.g. the link was opened in another browser).

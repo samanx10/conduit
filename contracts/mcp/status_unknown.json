@@ -1,0 +1,53 @@
+{
+  "about": "get_call_status of an id this agent never made: NOT_FOUND",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "caller": {
+            "agent": "it-triage-conduit",
+            "product": "tracebase",
+            "version": "v1"
+          },
+          "idempotency_key": "run_0123456789ab:9:0",
+          "trace_id": "run_0123456789ab",
+          "trace_url": "http://localhost:3002/app/runs/run_0123456789ab"
+        },
+        "arguments": {
+          "call_id": "00000000-0000-4000-8000-000000000005"
+        },
+        "name": "get_call_status"
+      }
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "_meta": {
+          "conduit/audit_id": 11,
+          "conduit/decision": "ALLOWED"
+        },
+        "content": [
+          {
+            "text": "{\"audit_id\":11,\"code\":\"NOT_FOUND\",\"message\":\"not found\"}",
+            "type": "text"
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "audit_id": 11,
+          "code": "NOT_FOUND",
+          "message": "not found"
+        }
+      }
+    }
+  }
+}

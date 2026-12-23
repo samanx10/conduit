@@ -3,11 +3,20 @@ import { test } from "node:test";
 
 import {
   auditQuery,
+  callCountsLabel,
+  daysLeft,
+  exampleArgs,
+  exampleCall,
+  grantBlockedReason,
+  lastSeen,
   formatMicros,
-  mcpConfigSnippet,
   orderedStages,
   overheadMicros,
   parseAuditFilters,
+  parseGroups,
+  toggleGroup,
+  unknownGroups,
+  schemaFields,
   suppressedLabel,
 } from "./governance-format.ts";
 
@@ -56,10 +65,79 @@ test("audit filters are parsed defensively and round-trip to a query", () => {
   assert.equal(auditQuery({}), "");
 });
 
-test("the MCP snippet never contains a secret", () => {
-  const { config, token } = mcpConfigSnippet("http://localhost:8001/", "agt_abc");
-  assert.match(config, /"url": "http:\/\/localhost:8001\/mcp"/);
-  assert.match(token, /client_id=agt_abc/);
-  assert.match(token, /\$CONDUIT_CLIENT_SECRET/);
-  assert.doesNotMatch(config + token, /cs_/);
+test("last seen prefers the last call, then the last token", () => {
+  assert.equal(lastSeen({ last_call_at: "b", last_token_at: "a" }), "b");
+  assert.equal(lastSeen({ last_call_at: null, last_token_at: "a" }), "a");
+  assert.equal(lastSeen({ last_call_at: null, last_token_at: null }), null);
+});
+
+test("call counts read as a sentence", () => {
+  assert.equal(callCountsLabel(undefined), "No calls in 24 h");
+  assert.equal(callCountsLabel({ allowed: 0, denied: 0, held: 0 }), "No calls in 24 h");
+  assert.equal(callCountsLabel({ allowed: 1200, denied: 3, held: 0 }), "1,200 allowed · 3 denied");
+  assert.equal(callCountsLabel({ allowed: 1, denied: 0, held: 2 }), "1 allowed · 0 denied · 2 held");
+});
+
+test("groups are split, trimmed and deduped", () => {
+  assert.deepEqual(parseGroups(" hr, finance\nhr,, "), ["hr", "finance"]);
+  assert.deepEqual(parseGroups(""), []);
+});
+
+test("group toggles add and remove one slug, keeping the rest", () => {
+  assert.equal(toggleGroup("", "hr"), "hr");
+  assert.equal(toggleGroup("hr, finance", "it"), "hr, finance, it");
+  assert.equal(toggleGroup("hr, finance", "hr"), "finance");
+  assert.equal(toggleGroup(" hr,,hr ", "finance"), "hr, finance");
+});
+
+test("groups the workspace doesn't have are named", () => {
+  assert.deepEqual(unknownGroups(["hr", "sales", "it"], ["hr", "it"]), ["sales"]);
+  assert.deepEqual(unknownGroups([], []), []);
+});
+
+test("days left on a key", () => {
+  const now = new Date("2026-12-23T00:00:00Z");
+  assert.equal(daysLeft("2027-01-22T00:00:00Z", now), 30);
+  assert.equal(daysLeft("2026-12-22T12:00:00Z", now), -1);
+});
+
+const RESET = {
+  type: "object",
+  properties: {
+    email: { type: "string", minLength: 3, maxLength: 254, pattern: "^[^@\\s]+@[^@\\s]+$" },
+    reason: { type: "string", minLength: 1, maxLength: 300 },
+    limit: { type: "integer", minimum: 1, maximum: 20 },
+    mode: { type: "string", enum: ["fast", "slow"] },
+  },
+  required: ["email", "reason", "mode"],
+};
+
+test("schema fields read as rules", () => {
+  assert.deepEqual(schemaFields(RESET), [
+    { name: "email", type: "string", required: true, rules: "up to 254 characters, matches ^[^@\\s]+@[^@\\s]+$" },
+    { name: "reason", type: "string", required: true, rules: "up to 300 characters" },
+    { name: "limit", type: "integer", required: false, rules: "1 to 20" },
+    { name: "mode", type: "string", required: true, rules: 'one of "fast", "slow"' },
+  ]);
+  assert.deepEqual(schemaFields(null), []);
+});
+
+test("example arguments fill the required fields only", () => {
+  assert.deepEqual(exampleArgs(RESET), { email: "dana.lee@acme.example", reason: "Locked out after a phone change", mode: "fast" });
+  assert.deepEqual(exampleArgs({ properties: { n: { type: "integer", minimum: 3 }, s: { type: "string" } }, required: ["n", "s"] }), {
+    n: 3,
+    s: "…",
+  });
+  const call = JSON.parse(exampleCall("reset_password", RESET));
+  assert.equal(call.method, "tools/call");
+  assert.equal(call.params.name, "reset_password");
+});
+
+test("a grant cell says why it is locked", () => {
+  const ok = { available: true, enabled: true };
+  assert.equal(grantBlockedReason(ok, false, true), null);
+  assert.equal(grantBlockedReason(ok, false, false), "Changing grants needs the admin role");
+  assert.equal(grantBlockedReason({ available: false, enabled: true }, false, true), "This gateway doesn't implement this tool");
+  assert.equal(grantBlockedReason({ available: true, enabled: false }, false, true), "This tool is turned off for every workspace");
+  assert.equal(grantBlockedReason({ available: false, enabled: false }, true, true), null, "an existing grant can be removed");
 });

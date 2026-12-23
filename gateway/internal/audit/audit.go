@@ -7,6 +7,8 @@ package audit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -32,16 +34,41 @@ type Event struct {
 	TraceID  *string         `json:"trace_id"`
 	// CallID links the rows of one held call (request, decision, execution).
 	CallID *string `json:"call_id"`
-	// Actor is the person who decided a held call; nil for an agent's own call.
-	Actor   *string          `json:"actor"`
-	StageUS map[string]int64 `json:"stage_us"`
-	TotalUS int64            `json:"total_us"`
-	Created time.Time        `json:"created_at"`
+	// Actor is the person who decided a held call ("agent:<id>" when the
+	// agent withdrew it); nil for an agent's own call.
+	Actor *string `json:"actor"`
+	// ActorName is the actor's display name when the row was written.
+	ActorName *string `json:"actor_name"`
+	// TraceURL and Caller come from the request's _meta (contract K3): where
+	// the calling product shows this run, and who it says is calling.
+	TraceURL *string          `json:"trace_url"`
+	Caller   json.RawMessage  `json:"caller"`
+	StageUS  map[string]int64 `json:"stage_us"`
+	TotalUS  int64            `json:"total_us"`
+	Created  time.Time        `json:"created_at"`
 	// SuppressedCount is how many later refusals of the same kind (tenant,
 	// agent, tool, decision, minute) were summarised into this row instead of
 	// getting rows of their own. 0 for every row that is not such a summary.
 	SuppressedCount int64 `json:"suppressed_count"`
+	// Samples are the latest summarised refusals (at most 10, newest first),
+	// so a storm can still be joined to the runs that caused it (CPR-20).
+	Samples []RefusalSample `json:"samples,omitempty"`
+	// RepeatCount is how many later status polls of the same call saw the
+	// same state and were counted into this row (XDX-14).
+	RepeatCount int64 `json:"repeat_count"`
 }
+
+// RefusalSample is one refusal summarised into a row: its trace id, the
+// sha256 of its stored (redacted) arguments, a short preview of them, and when.
+type RefusalSample struct {
+	TraceID    *string   `json:"trace_id"`
+	ArgsSHA256 string    `json:"args_sha256"`
+	Preview    string    `json:"preview"`
+	At         time.Time `json:"at"`
+}
+
+// MaxSamples bounds the ring on each summarised refusal row.
+const MaxSamples = 10
 
 type Log struct{ pool *pgxpool.Pool }
 
@@ -68,14 +95,18 @@ func WriteWith(ctx context.Context, q Querier, e Event) (int64, error) {
 	if len(e.Args) > 0 {
 		args = e.Args
 	}
+	var caller any
+	if len(e.Caller) > 0 {
+		caller = e.Caller
+	}
 	var id int64
 	err = q.QueryRow(ctx, `
 		INSERT INTO audit_events (tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id,
-			stage_us, total_us, call_id, actor)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			stage_us, total_us, call_id, actor, actor_name, trace_url, caller)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		RETURNING id`,
 		e.TenantID, e.AgentID, e.Tool, args, e.Decision, e.Stage, e.Reason, e.Error, e.TraceID, stages, e.TotalUS,
-		e.CallID, e.Actor,
+		e.CallID, e.Actor, e.ActorName, e.TraceURL, caller,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("audit write: %w", err)
@@ -102,6 +133,10 @@ const UnknownTool = "*"
 // refusals queue on the count row's key, so exactly one writes the row. A
 // conflicting upsert still draws an id, so audit ids have gaps; nothing reads
 // meaning into them.
+//
+// Each summarised refusal also goes into the row's sample ring: the latest
+// MaxSamples, newest first, each with its trace id, the sha256 of its stored
+// arguments, a 256-character preview and the time (CPR-20).
 func (l *Log) WriteRefusal(ctx context.Context, e Event, toolKey string, at time.Time) (int64, bool, error) {
 	stages, err := json.Marshal(e.StageUS)
 	if err != nil {
@@ -111,28 +146,93 @@ func (l *Log) WriteRefusal(ctx context.Context, e Event, toolKey string, at time
 	if len(e.Args) > 0 {
 		args = e.Args
 	}
+	sample, err := json.Marshal(sampleOf(e, at))
+	if err != nil {
+		return 0, false, err
+	}
 	var id int64
 	var first bool
 	err = l.pool.QueryRow(ctx, `
 		WITH c AS (
 			INSERT INTO audit_refusal_counts AS r (tenant_id, agent_id, tool_name, decision, window_start, first_audit_id)
-			VALUES ($1::text, $2::uuid, $14::text, $5::text, $15::timestamptz, nextval('audit_events_id_seq'))
+			VALUES ($1::text, $2::uuid, $16::text, $5::text, $17::timestamptz, nextval('audit_events_id_seq'))
 			ON CONFLICT (tenant_id, agent_id, tool_name, decision, window_start)
-			DO UPDATE SET suppressed_count = r.suppressed_count + 1, last_at = now()
+			DO UPDATE SET suppressed_count = r.suppressed_count + 1, last_at = now(),
+				samples = jsonb_path_query_array(jsonb_build_array($18::jsonb) || r.samples, '$[0 to `+strconv.Itoa(MaxSamples-1)+`]')
 			RETURNING r.first_audit_id, r.suppressed_count = 0 AS first
 		), a AS (
 			INSERT INTO audit_events (id, tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id,
-				stage_us, total_us, call_id, actor)
+				stage_us, total_us, call_id, actor, trace_url, caller)
 			SELECT c.first_audit_id, $1::text, $2::uuid, $3::text, $4::jsonb, $5::text, $6::text, $7::text, $8::text,
-				$9::text, $10::jsonb, $11::bigint, $12::uuid, $13::text
+				$9::text, $10::jsonb, $11::bigint, $12::uuid, $13::text, $14::text, $15::jsonb
 			FROM c WHERE c.first
 		)
 		SELECT first_audit_id, first FROM c`,
 		e.TenantID, e.AgentID, e.Tool, args, e.Decision, e.Stage, e.Reason, e.Error, e.TraceID, stages, e.TotalUS,
-		e.CallID, e.Actor, toolKey, at.UTC().Truncate(RefusalWindow),
+		e.CallID, e.Actor, e.TraceURL, nullJSON(e.Caller), toolKey, at.UTC().Truncate(RefusalWindow), sample,
 	).Scan(&id, &first)
 	if err != nil {
 		return 0, false, fmt.Errorf("audit write refusal: %w", err)
+	}
+	return id, first, nil
+}
+
+func sampleOf(e Event, at time.Time) RefusalSample {
+	sum := sha256.Sum256(e.Args)
+	return RefusalSample{TraceID: e.TraceID, ArgsSHA256: hex.EncodeToString(sum[:]),
+		Preview: truncate(string(e.Args), 256), At: at.UTC()}
+}
+
+func nullJSON(v json.RawMessage) any {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
+}
+
+// WritePoll records a status poll (get_call_status, withdraw_call) of callID
+// that saw state. The first poll per tenant, agent, call and state gets a
+// full audit row; every later one only counts into that row's repeats. Like
+// WriteRefusal: one statement, the count row first, the audit row with an id
+// drawn from the same sequence only when the count row is new.
+func (l *Log) WritePoll(ctx context.Context, e Event, callID, state string) (int64, bool, error) {
+	if !validUUID(callID) {
+		id, err := l.Write(ctx, e)
+		return id, true, err
+	}
+	stages, err := json.Marshal(e.StageUS)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(state) > 40 {
+		state = state[:40]
+	}
+	var args any
+	if len(e.Args) > 0 {
+		args = e.Args
+	}
+	var id int64
+	var first bool
+	err = l.pool.QueryRow(ctx, `
+		WITH c AS (
+			INSERT INTO audit_poll_counts AS p (tenant_id, agent_id, call_id, state, first_audit_id)
+			VALUES ($1::text, $2::uuid, $16::uuid, $17::text, nextval('audit_events_id_seq'))
+			ON CONFLICT (tenant_id, agent_id, call_id, state)
+			DO UPDATE SET repeats = p.repeats + 1, last_at = now()
+			RETURNING p.first_audit_id, p.repeats = 0 AS first
+		), a AS (
+			INSERT INTO audit_events (id, tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id,
+				stage_us, total_us, call_id, actor, trace_url, caller)
+			SELECT c.first_audit_id, $1::text, $2::uuid, $3::text, $4::jsonb, $5::text, $6::text, $7::text, $8::text,
+				$9::text, $10::jsonb, $11::bigint, $12::uuid, $13::text, $14::text, $15::jsonb
+			FROM c WHERE c.first
+		)
+		SELECT first_audit_id, first FROM c`,
+		e.TenantID, e.AgentID, e.Tool, args, e.Decision, e.Stage, e.Reason, e.Error, e.TraceID, stages, e.TotalUS,
+		e.CallID, e.Actor, e.TraceURL, nullJSON(e.Caller), callID, state,
+	).Scan(&id, &first)
+	if err != nil {
+		return 0, false, fmt.Errorf("audit write poll: %w", err)
 	}
 	return id, first, nil
 }
@@ -143,12 +243,21 @@ type Filter struct {
 	Decision string
 	TraceID  string
 	CallID   string
+	Actor    string
 	Since    *time.Time
 	Until    *time.Time
+	// ExcludeTools drops rows of these tools (the system tools, by default
+	// on the audit page).
+	ExcludeTools []string
 	// Cursor is the id of the last row of the previous page; rows come newest first.
 	Cursor int64
-	Limit  int
+	// After keeps only rows newer than this id (the live tail).
+	After int64
+	Limit int
 }
+
+// MaxListLimit is the largest page List returns.
+const MaxListLimit = 200
 
 // List reads one tenant's events, newest first, keyset-paginated by id.
 func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, string, error) {
@@ -161,9 +270,23 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 		return []Event{}, "", nil
 	}
 	limit := f.Limit
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 || limit > MaxListLimit {
 		limit = 50
 	}
+	events, err := l.page(ctx, tenant, f, limit+1)
+	if err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if len(events) > limit {
+		events = events[:limit]
+		next = strconv.FormatInt(events[len(events)-1].ID, 10)
+	}
+	return events, next, nil
+}
+
+// whereOf is the WHERE clause and arguments for f.
+func whereOf(tenant string, f Filter) (string, []any) {
 	where := []string{"e.tenant_id = $1"}
 	args := []any{tenant}
 	add := func(cond string, v any) {
@@ -185,51 +308,123 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 	if f.CallID != "" {
 		add("e.call_id = ?::uuid", f.CallID)
 	}
+	if f.Actor != "" {
+		add("e.actor = ?", f.Actor)
+	}
 	if f.Since != nil {
 		add("e.created_at >= ?", *f.Since)
 	}
 	if f.Until != nil {
 		add("e.created_at < ?", *f.Until)
 	}
+	if len(f.ExcludeTools) > 0 {
+		add("NOT (e.tool_name = ANY(?))", f.ExcludeTools)
+	}
 	if f.Cursor > 0 {
 		add("e.id < ?", f.Cursor)
 	}
-	args = append(args, limit+1)
-	// A row that later refusals were summarised into carries their count:
-	// one unique-index lookup per row on the page, tenant-checked as well.
+	if f.After > 0 {
+		add("e.id > ?", f.After)
+	}
+	return strings.Join(where, " AND "), args
+}
+
+// CountUpTo counts the rows matching f, stopping at n (an export's cap).
+func (l *Log) CountUpTo(ctx context.Context, tenant string, f Filter, n int) (int, error) {
+	if !ValidFilter(f) {
+		return 0, nil
+	}
+	where, args := whereOf(tenant, f)
+	args = append(args, n)
+	var c int
+	err := l.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM audit_events e WHERE `+where+
+		` LIMIT $`+strconv.Itoa(len(args))+`) x`, args...).Scan(&c)
+	return c, err
+}
+
+// page reads up to n rows matching f, newest first.
+func (l *Log) page(ctx context.Context, tenant string, f Filter, n int) ([]Event, error) {
+	whereSQL, args := whereOf(tenant, f)
+	args = append(args, n)
+	// A row that later refusals or polls were counted into carries the
+	// count: one unique-index lookup per row on the page, tenant-checked too.
 	query := `SELECT e.id, e.tenant_id, e.agent_id, e.tool_name, e.args, e.decision, e.stage, e.reason, e.error,
-			e.trace_id, e.call_id, e.actor, e.stage_us, e.total_us, e.created_at, COALESCE(c.suppressed_count, 0)
+			e.trace_id, e.call_id, e.actor, e.actor_name, e.trace_url, e.caller, e.stage_us, e.total_us, e.created_at,
+			COALESCE(c.suppressed_count, 0), COALESCE(c.samples, '[]'::jsonb), COALESCE(p.repeats, 0)
 		FROM audit_events e
 		LEFT JOIN audit_refusal_counts c ON c.first_audit_id = e.id AND c.tenant_id = e.tenant_id
-		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY e.id DESC LIMIT $` + strconv.Itoa(len(args))
+		LEFT JOIN audit_poll_counts p ON p.first_audit_id = e.id AND p.tenant_id = e.tenant_id
+		WHERE ` + whereSQL + ` ORDER BY e.id DESC LIMIT $` + strconv.Itoa(len(args))
 
 	rows, err := l.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, "", fmt.Errorf("audit list: %w", err)
+		return nil, fmt.Errorf("audit list: %w", err)
 	}
-	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Event, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Event, error) {
 		var e Event
-		var args, stages []byte
+		var args, stages, caller, samples []byte
 		err := row.Scan(&e.ID, &e.TenantID, &e.AgentID, &e.Tool, &args, &e.Decision, &e.Stage, &e.Reason, &e.Error,
-			&e.TraceID, &e.CallID, &e.Actor, &stages, &e.TotalUS, &e.Created, &e.SuppressedCount)
+			&e.TraceID, &e.CallID, &e.Actor, &e.ActorName, &e.TraceURL, &caller, &stages, &e.TotalUS, &e.Created,
+			&e.SuppressedCount, &samples, &e.RepeatCount)
 		if err != nil {
 			return e, err
 		}
 		if len(args) > 0 {
 			e.Args = args
 		}
+		if len(caller) > 0 {
+			e.Caller = caller
+		}
 		_ = json.Unmarshal(stages, &e.StageUS)
+		_ = json.Unmarshal(samples, &e.Samples)
 		return e, nil
 	})
-	if err != nil {
-		return nil, "", err
+}
+
+// ValidFilter reports whether f's uuid filters can match anything.
+func ValidFilter(f Filter) bool {
+	return (f.AgentID == "" || validUUID(f.AgentID)) && (f.CallID == "" || validUUID(f.CallID))
+}
+
+// exportBatch is how many rows Export reads per query.
+const exportBatch = 1000
+
+// Export streams every row matching f, newest first, to each, at most max
+// rows (keyset pages of exportBatch, so memory stays flat whatever the size).
+// It returns how many rows it sent and whether the cap cut the export short.
+func (l *Log) Export(ctx context.Context, tenant string, f Filter, max int, each func(Event) error) (int, bool, error) {
+	if tenant == "" {
+		return 0, false, fmt.Errorf("audit export: no tenant")
 	}
-	next := ""
-	if len(events) > limit {
-		events = events[:limit]
-		next = strconv.FormatInt(events[len(events)-1].ID, 10)
+	if !ValidFilter(f) {
+		return 0, false, nil
 	}
-	return events, next, nil
+	sent := 0
+	for {
+		n := exportBatch
+		if left := max - sent; left < n {
+			n = left
+		}
+		if n <= 0 {
+			// One more row would mean the cap cut it short.
+			more, err := l.page(ctx, tenant, f, 1)
+			return sent, err == nil && len(more) > 0, err
+		}
+		events, err := l.page(ctx, tenant, f, n)
+		if err != nil {
+			return sent, false, err
+		}
+		for _, e := range events {
+			if err := each(e); err != nil {
+				return sent, false, err
+			}
+			sent++
+		}
+		if len(events) < n {
+			return sent, false, nil
+		}
+		f.Cursor = events[len(events)-1].ID
+	}
 }
 
 // maxArgsBytes caps what one audit row stores of a call's arguments.

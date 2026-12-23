@@ -43,6 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GATEWAY_DIR = REPO_ROOT / "gateway"
 AUDIENCE = "conduit-api"
 DEFAULT_DATABASE_URL = "postgres://conduit:conduit@127.0.0.1:15433/conduit"
+DEFAULT_REDIS_URL = "redis://127.0.0.1:16379/0"
 GATEWAY_LOGIN = "conduit_gateway_login"
 # The same development password docker-compose.yml uses; GATEWAY_DB_PASSWORD overrides it.
 DEV_GATEWAY_PASSWORD = "conduit-gateway-dev"
@@ -223,6 +224,17 @@ def start_gateway(
     # in production): suites that need it set it, like test_governance.
     env.setdefault("AGENT_RATE_PER_MINUTE", "100000")
     env.setdefault("AGENT_RATE_BURST", "100000")
+    # Without CONDUIT_DEV=1 the gateway wants REDIS_URL set explicitly (it
+    # refuses to fall back to a laptop default); the suites use the dev Redis.
+    env.setdefault("REDIS_URL", DEFAULT_REDIS_URL)
+    # Failed token requests per IP (OAUTH_IP_RATE_*, 300 a minute in production)
+    # and active agents per workspace (TENANT_MAX_AGENTS, 100): the suites
+    # create agents in acme on every run, and probe bad secrets on purpose.
+    env.setdefault("OAUTH_IP_RATE_PER_MINUTE", "100000")
+    env.setdefault("OAUTH_IP_RATE_BURST", "100000")
+    env.setdefault("TENANT_MAX_AGENTS", "0")
+    # Connect snippets and discovery documents name this gateway.
+    env.setdefault("GATEWAY_PUBLIC_URL", f"http://127.0.0.1:{gateway_port}")
     env |= extra_env or {}
 
     process = subprocess.Popen(

@@ -20,21 +20,34 @@ const MODEL_LABEL: Record<string, string> = PROVIDER_LABEL;
  * marker highlights the passage it cites. One question is one retrieval and at
  * most one model call.
  */
-export function AskForm({ model }: { model: string }) {
-  const [question, setQuestion] = useState("");
+export function AskForm({
+  model,
+  initialQuestion = "",
+  starters = [],
+}: {
+  model: string;
+  /** From `?q=`: filled in, not sent, since an answer can cost a model call. */
+  initialQuestion?: string;
+  /** Questions the loaded sample answers, offered while nothing has been asked. */
+  starters?: readonly string[];
+}) {
+  const [question, setQuestion] = useState(initialQuestion);
   const [answer, setAnswer] = useState<Answer | null>(null);
+  const [asked, setAsked] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState<number | null>(null);
   const [pending, startTransition] = useTransition();
 
-  function ask() {
+  function ask(q = question) {
+    setQuestion(q);
     startTransition(async () => {
-      const res = await askQuestion(question);
+      const res = await askQuestion(q);
       if (!res.ok) {
         setError(res.error);
         return;
       }
       setError(null);
+      setAsked(q.trim());
       setAnswer(res.data);
       setActive(res.data.citations[0]?.n ?? null);
     });
@@ -85,6 +98,8 @@ export function AskForm({ model }: { model: string }) {
         {error}
       </p>
 
+      {!answer && starters.length > 0 ? <Starters questions={starters} disabled={pending} onPick={ask} /> : null}
+
       {answer ? (
         <section aria-live="polite" className="flex flex-col gap-4">
           {answer.refused ? (
@@ -97,8 +112,13 @@ export function AskForm({ model }: { model: string }) {
                     : "The closest passages were sent to the model, and it found no answer in them. "
                   : "No chunk you can read was close enough to the question, so nothing was sent to a model. "}
                 Check the question in{" "}
-                <Link href="/app/retrieval" className="text-accent underline underline-offset-4">Retrieval</Link> to see
-                what each channel found.
+                <Link
+                  href={`/app/retrieval?q=${encodeURIComponent(asked)}`}
+                  className="text-accent underline underline-offset-4"
+                >
+                  Retrieval
+                </Link>{" "}
+                to see what each channel found.
               </p>
             </div>
           ) : (
@@ -154,6 +174,32 @@ export function AskForm({ model }: { model: string }) {
           ) : null}
         </section>
       ) : null}
+    </div>
+  );
+}
+
+/** Starter questions: one click asks it. */
+export function Starters({
+  questions,
+  onPick,
+  disabled,
+}: {
+  questions: readonly string[];
+  onPick: (q: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-xs text-muted">Try one about the sample documents:</p>
+      <ul className="flex flex-wrap gap-2">
+        {questions.map((q) => (
+          <li key={q}>
+            <Button type="button" size="sm" disabled={disabled} onClick={() => onPick(q)} className="h-auto py-1 text-left whitespace-normal">
+              {q}
+            </Button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

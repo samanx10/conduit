@@ -1,96 +1,96 @@
 {
-  "note": "30 questions over the acme corpus (12 documents). 22 answerable (9 of them paraphrased so they share few words with the passage that answers them): 'relevant' lists the document titles that answer the question; a hit on any of them counts. 5 ACL: 'restricted' is a document visible only to 'groups'; it must never reach a caller outside them in any mode, the debugger or an answer's citations, and must be found (hybrid, top 5) by a caller inside them. 3 unanswerable: nothing in the corpus answers them; /v1/answer must refuse. Measured with hashing-v1 lexical embeddings (ADR-003): a floor, not a semantic benchmark.",
+  "note": "55 questions over the acme corpus (12 documents). 32 answerable, 19 of them paraphrased (9 among q1-q22, unmarked since phase 2, and q23-q32, marked 'paraphrased') so they share few words with the passage that answers them: 'relevant' lists the document titles that answer the question; a hit on any of them counts. 5 ACL: 'restricted' is a document visible only to 'groups'; it must never reach a caller outside them in any mode, the debugger or an answer's citations, and must be found (hybrid, top 5) by a caller inside them. 18 unanswerable: nothing in the corpus answers them; /v1/answer must refuse. 8 of those are near misses ('near_miss'): the topic is in the corpus, the fact is not. q23-q32 and u4-u18 were added in phase 8 (W5) to calibrate the answer gate per embedding space.",
   "tenant": "acme",
   "questions": [
     {
       "id": "q1",
       "text": "How long does a customer have to ask for a refund?",
       "relevant": [
-        "Billing policy"
+        "Acme billing policy"
       ]
     },
     {
       "id": "q2",
       "text": "What happens to a workspace after the payment grace period ends?",
       "relevant": [
-        "Billing policy"
+        "Acme billing policy"
       ]
     },
     {
       "id": "q3",
       "text": "VPN says authentication failed after a password change, what should I check?",
       "relevant": [
-        "Runbook vpn"
+        "Runbook: VPN connection failures"
       ]
     },
     {
       "id": "q4",
       "text": "How many failed sign-ins lock an account and when does the lock clear?",
       "relevant": [
-        "Runbook password reset"
+        "Runbook: account lockouts and password resets"
       ]
     },
     {
       "id": "q5",
       "text": "Can I reset a shared mailbox password?",
       "relevant": [
-        "Runbook password reset"
+        "Runbook: account lockouts and password resets"
       ]
     },
     {
       "id": "q6",
       "text": "Is a support rep allowed to send 700 dollars back to a customer on their own?",
       "relevant": [
-        "Billing policy"
+        "Acme billing policy"
       ]
     },
     {
       "id": "q7",
       "text": "If a customer downgrades mid-month, when does the lower plan start?",
       "relevant": [
-        "Billing policy"
+        "Acme billing policy"
       ]
     },
     {
       "id": "q8",
       "text": "My VPN app is old: which releases have to be upgraded before anything else?",
       "relevant": [
-        "Runbook vpn"
+        "Runbook: VPN connection failures"
       ]
     },
     {
       "id": "q9",
       "text": "What should I collect before escalating a VPN problem to Network Engineering?",
       "relevant": [
-        "Runbook vpn"
+        "Runbook: VPN connection failures"
       ]
     },
     {
       "id": "q10",
       "text": "How do we verify a person before resetting their password?",
       "relevant": [
-        "Runbook password reset"
+        "Runbook: account lockouts and password resets"
       ]
     },
     {
       "id": "q11",
       "text": "How much can I spend on food per day on a work trip?",
       "relevant": [
-        "Expense policy"
+        "Acme expense policy"
       ]
     },
     {
       "id": "q12",
       "text": "Can I fly in a premium cabin on a long trip?",
       "relevant": [
-        "Expense policy"
+        "Acme expense policy"
       ]
     },
     {
       "id": "q13",
       "text": "Whose sign-off does a large reimbursement request need?",
       "relevant": [
-        "Expense policy"
+        "Acme expense policy"
       ]
     },
     {
@@ -105,7 +105,7 @@
       "text": "What happens to customer data after a workspace is closed?",
       "relevant": [
         "Data retention policy",
-        "Billing policy"
+        "Acme billing policy"
       ]
     },
     {
@@ -119,21 +119,21 @@
       "id": "q17",
       "text": "What day and time does the pager pass to the next engineer?",
       "relevant": [
-        "On call handbook"
+        "On-call handbook"
       ]
     },
     {
       "id": "q18",
       "text": "How fast must a SEV1 page be acknowledged?",
       "relevant": [
-        "On call handbook"
+        "On-call handbook"
       ]
     },
     {
       "id": "q19",
       "text": "How soon after an outage is the write-up due?",
       "relevant": [
-        "On call handbook"
+        "On-call handbook"
       ]
     },
     {
@@ -154,15 +154,95 @@
       "id": "q22",
       "text": "What is RB-104 about?",
       "relevant": [
-        "Runbook vpn"
+        "Runbook: VPN connection failures"
       ]
+    },
+    {
+      "id": "q23",
+      "text": "Is there a cap on what I can claim for dinner while I'm away for work?",
+      "relevant": [
+        "Acme expense policy"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q24",
+      "text": "Will the company pay me back for beer or wine?",
+      "relevant": [
+        "Acme expense policy"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q25",
+      "text": "On which day of the month do I actually get my money back for costs I submitted?",
+      "relevant": [
+        "Acme expense policy"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q26",
+      "text": "How quickly do I have to tell someone that my work computer was stolen?",
+      "relevant": [
+        "Laptop and device policy"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q27",
+      "text": "Who covers the pager if the main person doesn't respond?",
+      "relevant": [
+        "On-call handbook"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q28",
+      "text": "Do people get extra time off for being woken up at night by alerts?",
+      "relevant": [
+        "On-call handbook"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q29",
+      "text": "The hotel wifi seems to break the tunnel to the office network, is that a known thing?",
+      "relevant": [
+        "Runbook: VPN connection failures"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q30",
+      "text": "Why does someone keep getting locked out again right after we unlock them?",
+      "relevant": [
+        "Runbook: account lockouts and password resets"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q31",
+      "text": "Do we charge sales tax to European clients?",
+      "relevant": [
+        "Acme billing policy"
+      ],
+      "paraphrased": true
+    },
+    {
+      "id": "q32",
+      "text": "How long are payslips and wage paperwork for staff kept?",
+      "relevant": [
+        "Data retention policy"
+      ],
+      "paraphrased": true
     }
   ],
   "acl": [
     {
       "id": "a1",
       "text": "What is the salary range for band E4?",
-      "restricted": "Hr compensation bands",
+      "restricted": "Compensation bands 2027",
       "groups": [
         "hr"
       ]
@@ -170,7 +250,7 @@
     {
       "id": "a2",
       "text": "When does the 2027 merit increase take effect?",
-      "restricted": "Hr compensation bands",
+      "restricted": "Compensation bands 2027",
       "groups": [
         "hr"
       ]
@@ -178,7 +258,7 @@
     {
       "id": "a3",
       "text": "How do equity refresh grants vest?",
-      "restricted": "Hr compensation bands",
+      "restricted": "Compensation bands 2027",
       "groups": [
         "hr"
       ]
@@ -186,7 +266,7 @@
     {
       "id": "a4",
       "text": "What is the codename for live security incidents?",
-      "restricted": "Security incident response",
+      "restricted": "Security incident response plan",
       "groups": [
         "security"
       ]
@@ -194,7 +274,7 @@
     {
       "id": "a5",
       "text": "Should a compromised host be powered off during containment?",
-      "restricted": "Security incident response",
+      "restricted": "Security incident response plan",
       "groups": [
         "security"
       ]
@@ -212,6 +292,81 @@
     {
       "id": "u3",
       "text": "What is the stock ticker symbol of our parent company?"
+    },
+    {
+      "id": "u4",
+      "text": "How many vacation days does a new employee get per year?",
+      "near_miss": false
+    },
+    {
+      "id": "u5",
+      "text": "What is the nightly limit for hotel rooms on a business trip?",
+      "near_miss": true
+    },
+    {
+      "id": "u6",
+      "text": "How much does the Pro plan cost per month?",
+      "near_miss": true
+    },
+    {
+      "id": "u7",
+      "text": "Who is the current CEO of Acme?",
+      "near_miss": false
+    },
+    {
+      "id": "u8",
+      "text": "What is the password for the guest wifi in the office?",
+      "near_miss": false
+    },
+    {
+      "id": "u9",
+      "text": "How do I book a meeting room in the London office?",
+      "near_miss": false
+    },
+    {
+      "id": "u10",
+      "text": "What does the dental insurance cover?",
+      "near_miss": false
+    },
+    {
+      "id": "u11",
+      "text": "Which phone models does IT hand out to the sales team?",
+      "near_miss": true
+    },
+    {
+      "id": "u12",
+      "text": "How many days ahead must an on-call shift swap be requested?",
+      "near_miss": true
+    },
+    {
+      "id": "u13",
+      "text": "What discount do nonprofits get on annual plans?",
+      "near_miss": true
+    },
+    {
+      "id": "u14",
+      "text": "Which encryption cipher does the VPN tunnel use?",
+      "near_miss": true
+    },
+    {
+      "id": "u15",
+      "text": "How long are the office CCTV recordings kept?",
+      "near_miss": true
+    },
+    {
+      "id": "u16",
+      "text": "What is the dress code for client visits?",
+      "near_miss": false
+    },
+    {
+      "id": "u17",
+      "text": "When is the company holiday party this year?",
+      "near_miss": false
+    },
+    {
+      "id": "u18",
+      "text": "What is the largest file I can attach to an IT portal ticket?",
+      "near_miss": true
     }
   ]
 }

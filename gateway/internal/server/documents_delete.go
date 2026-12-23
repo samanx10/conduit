@@ -28,7 +28,7 @@ func (s *Server) deleteDocument(w http.ResponseWriter, r *http.Request, p auth.P
 		writeJSON(w, http.StatusForbidden, errorBody("DENIED"))
 		return
 	}
-	del, err := s.store.DeleteDocument(r.Context(), p.Tenant, p.Groups, r.PathValue("id"), p.Subject)
+	del, err := s.store.DeleteDocument(r.Context(), p.Tenant, p.Groups, r.PathValue("id"), actorOf(p))
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, errorBody("Document not found"))
 		return
@@ -107,26 +107,32 @@ func (s *Server) sweepStorageDeletions(ctx context.Context) int {
 	return len(due)
 }
 
+// uploadKey is the upload meter's key: per user, per workspace.
+func uploadKey(p auth.Principal) string { return "upload:" + p.Tenant + ":" + p.Subject }
+
 // uploadRateOK meters uploads per user (tenant + subject). Like the token
-// endpoint's limiter, a limiter error fails closed.
-func (s *Server) uploadRateOK(w http.ResponseWriter, r *http.Request, p auth.Principal) bool {
+// endpoint's limiter, a limiter error fails closed. remaining is what the
+// caller has left this hour after this upload, or nil when unmetered.
+func (s *Server) uploadRateOK(w http.ResponseWriter, r *http.Request, p auth.Principal) (remaining *int, ok bool) {
 	if s.rt.UploadLimiter == nil {
-		return true
+		return nil, true
 	}
-	res, err := s.rt.UploadLimiter.Allow(r.Context(), "upload:"+p.Tenant+":"+p.Subject, s.rt.UploadLimit)
+	res, err := s.rt.UploadLimiter.Allow(r.Context(), uploadKey(p), s.rt.UploadLimit)
 	if err != nil {
 		s.log.Error("upload rate limiter", "error", err)
 		writeJSON(w, http.StatusServiceUnavailable, errorBody("Uploads are briefly unavailable. Try again shortly."))
-		return false
+		return nil, false
 	}
 	if !res.Allowed {
 		secs := max(1, int(math.Ceil(res.RetryAfter.Seconds())))
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeJSON(w, http.StatusTooManyRequests, errorBody(fmt.Sprintf(
-			"Too many uploads. Try again in %s.", waitText(secs))))
-		return false
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"detail":      fmt.Sprintf("You've used this hour's %d uploads. Try again in %s.", s.rt.UploadLimit.PerMinute, waitText(secs)),
+			"retry_after": secs,
+		})
+		return nil, false
 	}
-	return true
+	return &res.Remaining, true
 }
 
 func waitText(secs int) string {

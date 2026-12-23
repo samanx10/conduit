@@ -76,10 +76,35 @@ type Result struct {
 	// RefusedBy is "gate" or "model" on a refusal, empty otherwise.
 	RefusedBy string `json:"refused_by,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	// Space is the embedding space the passages were retrieved in.
+	Space string `json:"space,omitempty"`
+	// Degraded is true when the question could not be embedded and
+	// retrieval ran keyword-only; the gate then rests on coverage alone.
+	Degraded bool `json:"degraded,omitempty"`
+	// Evidence is what the gate saw, so a refusal can be explained and the
+	// gate calibrated (evals/retrieval/calibrate.py).
+	Evidence *Evidence `json:"evidence,omitempty"`
+}
+
+// Evidence is the best of each gate signal over the retrieved passages and
+// the thresholds they were held to.
+type Evidence struct {
+	// VectorScore is the highest cosine similarity among the passages the
+	// vector channel returned; null when it returned none.
+	VectorScore *float64 `json:"vector_score"`
+	Coverage    float64  `json:"coverage"`
+	MinScore    float64  `json:"min_score"`
+	MinCoverage float64  `json:"min_coverage"`
 }
 
 func refusal(model, by, reason string) Result {
 	return Result{Answer: Refusal, Citations: []Citation{}, Model: model, Refused: true, RefusedBy: by, Reason: reason}
+}
+
+// SpaceSearcher is a Searcher that also reports the tenant's embedding space
+// and its gate (retrieval.Repository). Answer prefers it.
+type SpaceSearcher interface {
+	SearchInfo(ctx context.Context, scope retrieval.Scope, q retrieval.Query) (retrieval.Result, error)
 }
 
 // Searcher is the slice of the retrieval repository this package needs.
@@ -97,42 +122,87 @@ type Service struct {
 	search   Searcher
 	models   ModelSource
 	fallback AnswerModel
-	// MinScore is the evidence threshold on cosine similarity (hashing-v1).
+	// MinScore is the evidence threshold on cosine similarity, used when the
+	// searcher reports no space (or, with OverrideMinScore, always).
 	MinScore float64
+	// OverrideMinScore makes MinScore win over the space's own threshold
+	// (ANSWER_MIN_SCORE set by the operator).
+	OverrideMinScore bool
 	// MinCoverage is the share of the question's content terms one chunk must
-	// contain to count as evidence on its own.
+	// contain to count as evidence on its own, when the space has none.
 	MinCoverage float64
 	// Passages is how many top chunks are handed to the model.
 	Passages int
 }
 
-// The thresholds were set from the 30-question eval (STATUS.md). With
-// hashing-v1, cosine alone does not separate answerable from unanswerable
-// questions (stop words inflate it, and a paraphrase scores near zero), so a
-// chunk counts as evidence when either signal is strong. Both are properties
-// of hashing-v1 and must be re-measured with a new embedding model.
+// The defaults are hashing-v1's, set from the 30-question eval (STATUS.md).
+// With hashing-v1, cosine alone does not separate answerable from
+// unanswerable questions (stop words inflate it, and a paraphrase scores near
+// zero), so a chunk counts as evidence when either signal is strong. Every
+// embedding space carries its own pair (embedding_spaces.min_evidence_score,
+// min_coverage), measured by evals/retrieval/calibrate.py; these apply only
+// when the searcher reports none.
 const (
 	DefaultMinScore    = 0.30
 	DefaultMinCoverage = 0.5
 )
 
+// NewService builds the answer path. minScore > 0 (ANSWER_MIN_SCORE) overrides
+// every space's own threshold; 0 uses the space's.
 func NewService(s Searcher, models ModelSource, minScore float64) *Service {
-	if minScore <= 0 {
-		minScore = DefaultMinScore
-	}
-	return &Service{
+	svc := &Service{
 		search: s, models: models, fallback: Fake{},
-		MinScore: minScore, MinCoverage: DefaultMinCoverage, Passages: 4,
+		MinScore: DefaultMinScore, MinCoverage: DefaultMinCoverage, Passages: 4,
 	}
+	if minScore > 0 {
+		svc.MinScore, svc.OverrideMinScore = minScore, true
+	}
+	return svc
+}
+
+// retrieve searches and returns the gate thresholds that apply.
+func (s *Service) retrieve(ctx context.Context, scope retrieval.Scope, question string) (retrieval.Result, error) {
+	q := retrieval.Query{Text: question, Limit: s.Passages}
+	if ss, ok := s.search.(SpaceSearcher); ok {
+		res, err := ss.SearchInfo(ctx, scope, q)
+		if err != nil {
+			return retrieval.Result{}, err
+		}
+		if res.MinScore <= 0 || s.OverrideMinScore {
+			res.MinScore = s.MinScore
+		}
+		if res.MinCoverage <= 0 {
+			res.MinCoverage = s.MinCoverage
+		}
+		return res, nil
+	}
+	hits, err := s.search.Search(ctx, scope, q)
+	if err != nil {
+		return retrieval.Result{}, err
+	}
+	return retrieval.Result{Hits: hits, MinScore: s.MinScore, MinCoverage: s.MinCoverage}, nil
 }
 
 var ErrModel = errors.New("answer model failed")
 
 func (s *Service) Answer(ctx context.Context, scope retrieval.Scope, question string) (Result, error) {
-	hits, err := s.search.Search(ctx, scope, retrieval.Query{Text: question, Limit: s.Passages})
+	found, err := s.retrieve(ctx, scope, question)
 	if err != nil {
 		return Result{}, err
 	}
+	res, err := s.answer(ctx, scope, question, found)
+	if err != nil {
+		return Result{}, err
+	}
+	res.Space, res.Degraded = found.Space, found.Degraded
+	ev := Measure(question, found.Hits)
+	ev.MinScore, ev.MinCoverage = found.MinScore, found.MinCoverage
+	res.Evidence = &ev
+	return res, nil
+}
+
+func (s *Service) answer(ctx context.Context, scope retrieval.Scope, question string, found retrieval.Result) (Result, error) {
+	hits := found.Hits
 	model := s.fallback
 	if s.models != nil {
 		m, err := s.models.ModelFor(ctx, scope.Tenant)
@@ -144,7 +214,7 @@ func (s *Service) Answer(ctx context.Context, scope retrieval.Scope, question st
 		}
 	}
 
-	if !Supported(question, hits, s.MinScore, s.MinCoverage) {
+	if !Supported(question, hits, found.MinScore, found.MinCoverage) {
 		return refusal(model.Name(), RefusedByGate, ReasonNoEvidence), nil
 	}
 
@@ -197,6 +267,22 @@ func Supported(question string, hits []retrieval.Hit, minScore, minCoverage floa
 		}
 	}
 	return false
+}
+
+// Measure returns the best vector score and the best coverage over hits.
+func Measure(question string, hits []retrieval.Hit) Evidence {
+	var ev Evidence
+	terms := contentTerms(question)
+	for _, h := range hits {
+		if h.VectorScore != nil && (ev.VectorScore == nil || *h.VectorScore > *ev.VectorScore) {
+			v := *h.VectorScore
+			ev.VectorScore = &v
+		}
+		if len(terms) > 0 {
+			ev.Coverage = max(ev.Coverage, Coverage(terms, h.Text))
+		}
+	}
+	return ev
 }
 
 // Coverage is the share of terms that occur in text, after the same crude

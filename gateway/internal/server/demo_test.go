@@ -28,7 +28,7 @@ func (e *env) roleToken(tenant, role string) string {
 func TestDemoSignInIsReadOnly(t *testing.T) {
 	e := newEnv(t, ratelimit.Limit{PerMinute: 1000, Burst: 1000})
 	demo := e.roleToken(e.tenantA, "demo")
-	member := e.roleToken(e.tenantA, "user")
+	admin := e.roleToken(e.tenantA, "admin")
 	agent := e.createAgent(e.tenantA)
 
 	mutating := []struct{ method, path string }{
@@ -45,11 +45,12 @@ func TestDemoSignInIsReadOnly(t *testing.T) {
 	}
 	for _, m := range mutating {
 		status, body := e.do(m.method, m.path, demo, map[string]any{"name": "x"})
-		if status != 403 || body["detail"] != "The demo workspace is read-only. Sign up to make changes." {
+		if status != 403 || body["detail"] != "The demo workspace is read-only. Sign up to make changes." ||
+			body["code"] != "FORBIDDEN_ROLE" || body["role"] != "demo" {
 			t.Errorf("demo %s %s: got %d %v", m.method, m.path, status, body)
 		}
-		if status, body := e.do(m.method, m.path, member, map[string]any{}); status == 403 {
-			t.Errorf("member %s %s: got 403 %v", m.method, m.path, body)
+		if status, body := e.do(m.method, m.path, admin, map[string]any{}); status == 403 {
+			t.Errorf("admin %s %s: got 403 %v", m.method, m.path, body)
 		}
 	}
 	for _, path := range []string{"/v1/agents", "/v1/grants", "/v1/audit"} {

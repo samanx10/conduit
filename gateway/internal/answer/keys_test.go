@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/samanx10/conduit/gateway/internal/adminlog"
 	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/testdb"
 )
@@ -25,6 +26,8 @@ func box(t *testing.T) *secrets.Box {
 
 const plainKey = "sk-ant-api03-SECRET-abcd1234WXYZ"
 
+var user1 = adminlog.Actor{ID: "user_1", Name: "Ann"}
+
 func TestKeyStoreRoundTripAndMasking(t *testing.T) {
 	pool := testdb.Open(t)
 	ctx := context.Background()
@@ -39,7 +42,7 @@ func TestKeyStoreRoundTripAndMasking(t *testing.T) {
 		t.Fatalf("no key means the fake: %v %v", m, err)
 	}
 
-	info, err = ks.Put(ctx, tenant, "user_1", KeyInput{Provider: ProviderAnthropic, APIKey: "  " + plainKey + " "})
+	info, err = ks.Put(ctx, tenant, user1, KeyInput{Provider: ProviderAnthropic, APIKey: "  " + plainKey + " "})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,11 +90,32 @@ func TestKeyStoreRoundTripAndMasking(t *testing.T) {
 		t.Fatalf("copied row must not decrypt for another tenant, got %v", err)
 	}
 
-	if err := ks.Delete(ctx, tenant); err != nil {
+	if err := ks.Delete(ctx, tenant, user1); err != nil {
 		t.Fatal(err)
 	}
 	if info, _ := ks.Get(ctx, tenant); info.Configured {
 		t.Fatal("key still configured after delete")
+	}
+	// Clearing nothing is not a change.
+	if err := ks.Delete(ctx, tenant, user1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each change left one admin event, and none carries the key.
+	events, err := adminlog.Recent(ctx, pool, tenant, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Action != adminlog.ModelKeyClear || events[1].Action != adminlog.ModelKeySet {
+		t.Fatalf("admin events %+v", events)
+	}
+	set := events[1]
+	if set.Actor != "user_1" || set.ActorName != "Ann" || set.Detail["provider"] != "anthropic" || set.Detail["key_last4"] != "WXYZ" {
+		t.Fatalf("model_key.set %+v", set)
+	}
+	raw, _ = json.Marshal(events)
+	if strings.Contains(string(raw), "SECRET") {
+		t.Fatalf("admin event leaks the key: %s", raw)
 	}
 }
 
@@ -121,7 +145,7 @@ func TestKeyStoreValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ks.Put(ctx, tenant, "user_1", tc.in)
+			_, err := ks.Put(ctx, tenant, user1, tc.in)
 			var bad ErrInvalidKey
 			if tc.ok && err != nil {
 				t.Fatalf("unexpected error %v", err)
@@ -133,12 +157,12 @@ func TestKeyStoreValidation(t *testing.T) {
 	}
 
 	ks.AllowHTTP = true
-	if _, err := ks.Put(ctx, tenant, "user_1", KeyInput{Provider: "openai", APIKey: plainKey, BaseURL: "http://127.0.0.1:9999/v1"}); err != nil {
+	if _, err := ks.Put(ctx, tenant, user1, KeyInput{Provider: "openai", APIKey: plainKey, BaseURL: "http://127.0.0.1:9999/v1"}); err != nil {
 		t.Fatalf("dev mode should allow http: %v", err)
 	}
 
 	disabled := NewKeyStore(pool, nil)
-	if _, err := disabled.Put(ctx, tenant, "user_1", KeyInput{Provider: "anthropic", APIKey: plainKey}); !errors.Is(err, ErrDisabled) {
+	if _, err := disabled.Put(ctx, tenant, user1, KeyInput{Provider: "anthropic", APIKey: plainKey}); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("want ErrDisabled, got %v", err)
 	}
 	if m, err := disabled.ModelFor(ctx, tenant); m != nil || err != nil {
@@ -152,7 +176,7 @@ func TestKeyStoreGemini(t *testing.T) {
 	tenant := testdb.Tenant(t, pool, "keys_gemini")
 	ks := NewKeyStore(pool, box(t))
 
-	info, err := ks.Put(ctx, tenant, "user_1", KeyInput{Provider: ProviderGemini, APIKey: "AIzaSy-test-key-GEM1"})
+	info, err := ks.Put(ctx, tenant, user1, KeyInput{Provider: ProviderGemini, APIKey: "AIzaSy-test-key-GEM1"})
 	if err != nil {
 		t.Fatal(err)
 	}

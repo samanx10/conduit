@@ -2,7 +2,18 @@
 
 import { revalidatePath } from "next/cache";
 
-import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
+import {
+  type DeletionPage,
+  type DocumentPage,
+  type DocumentRow,
+  isDocumentStatus,
+  isTeamSlug,
+  type KeyTest,
+  MAX_DOCUMENT_TEAMS,
+  type PassagePage,
+} from "@/lib/document-format";
+import { documentsSearch, isDocumentId, listDeletions, listPassages } from "@/lib/documents";
 import type { Answer, ModelKey, Result, SearchDebug } from "@/lib/knowledge";
 import { isProvider, takesBaseURL } from "@/lib/providers";
 
@@ -63,4 +74,57 @@ export async function clearModelKey(): Promise<{ error: string | null }> {
   revalidatePath("/app/settings");
   revalidatePath("/app/ask");
   return { error: null };
+}
+
+/** One click on "Test" (and the automatic run after Save): one tiny answer with the stored key. */
+export async function testModelKey(): Promise<Result<KeyTest>> {
+  const res = await apiPost<KeyTest>("/v1/settings/model-key/test");
+  return res.ok ? res : { ok: false, error: res.error };
+}
+
+// ---------------------------------------------------------------- documents
+
+/** The next page of the Documents table, with the same filters. */
+export async function loadDocuments(query: { status?: string; q?: string; cursor?: string }): Promise<Result<DocumentPage>> {
+  const status = isDocumentStatus(query.status) ? query.status : "";
+  const res = await apiGet<DocumentPage>(
+    `/v1/documents${documentsSearch({ status, q: (query.q ?? "").slice(0, 200), cursor: query.cursor })}`,
+  );
+  return res.ok ? res : { ok: false, error: res.error };
+}
+
+/** Retry a failed document, or re-ingest a ready one: a fresh job, attempts from zero. */
+export async function reingestDocument(id: string): Promise<Result<null>> {
+  if (!isDocumentId(id)) return { ok: false, error: "Document not found" };
+  const res = await apiPost<unknown>(`/v1/documents/${encodeURIComponent(id)}/reingest`);
+  if (!res.ok) return { ok: false, error: res.error };
+  revalidatePath("/app/documents");
+  revalidatePath(`/app/documents/${id}`);
+  return { ok: true, data: null };
+}
+
+/** Who can see a document: team slugs, or none for everyone in the workspace. */
+export async function setDocumentTeams(id: string, teams: string[]): Promise<Result<DocumentRow>> {
+  if (!isDocumentId(id)) return { ok: false, error: "Document not found" };
+  const clean = [...new Set(teams.map((t) => t.trim()).filter(Boolean))];
+  if (clean.length > MAX_DOCUMENT_TEAMS) return { ok: false, error: `A document can be limited to at most ${MAX_DOCUMENT_TEAMS} teams.` };
+  const bad = clean.find((t) => !isTeamSlug(t));
+  if (bad) return { ok: false, error: `"${bad.slice(0, 40)}" is not a team.` };
+  const res = await apiPatch<DocumentRow>(`/v1/documents/${encodeURIComponent(id)}/acl`, { groups: clean });
+  if (!res.ok) return { ok: false, error: res.error };
+  revalidatePath("/app/documents");
+  revalidatePath(`/app/documents/${id}`);
+  return res;
+}
+
+export async function loadPassages(id: string, after: string): Promise<Result<PassagePage>> {
+  if (!isDocumentId(id)) return { ok: false, error: "Document not found" };
+  const res = await listPassages(id, after);
+  return res.ok ? res : { ok: false, error: res.error };
+}
+
+export async function loadDeletions(before: number): Promise<Result<DeletionPage>> {
+  if (!Number.isSafeInteger(before) || before < 1) return { ok: false, error: "Nothing more to load." };
+  const res = await listDeletions(before);
+  return res.ok ? res : { ok: false, error: res.error };
 }

@@ -282,6 +282,8 @@ type DirectoryUser struct {
 	Name       string `json:"name"`
 	Department string `json:"department"`
 	Status     string `json:"status"`
+	// Sample is true for the fictional sample company's people (00120).
+	Sample bool `json:"sample"`
 }
 
 // lookupUser is a fixed SQL template run under a read-only role. The gateway's
@@ -309,10 +311,10 @@ func lookupUser(pool *pgxpool.Pool) Func {
 		}
 		var u DirectoryUser
 		err = tx.QueryRow(ctx, `
-			SELECT email, name, department, status FROM directory_users
+			SELECT email, name, department, status, is_sample FROM directory_users
 			WHERE tenant_id = $1 AND email = lower($2)`,
 			scope.Tenant, strings.TrimSpace(args.Email),
-		).Scan(&u.Email, &u.Name, &u.Department, &u.Status)
+		).Scan(&u.Email, &u.Name, &u.Department, &u.Status, &u.Sample)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -329,6 +331,8 @@ type PasswordReset struct {
 	Email   string    `json:"email"`
 	Status  string    `json:"status"`
 	ResetAt time.Time `json:"reset_at"`
+	// Sample is true for a sample account: nothing real was reset.
+	Sample bool `json:"sample"`
 }
 
 // resetPassword acts on the mock account service (mock_accounts): a reset only
@@ -350,9 +354,9 @@ func resetPassword(pool *pgxpool.Pool) Func {
 		err := pool.QueryRow(ctx, `
 			UPDATE mock_accounts SET reset_count = reset_count + 1, last_reset_at = now()
 			WHERE tenant_id = $1 AND email = lower($2)
-			RETURNING email, last_reset_at`,
+			RETURNING email, last_reset_at, is_sample`,
 			scope.Tenant, strings.TrimSpace(args.Email),
-		).Scan(&out.Email, &out.ResetAt)
+		).Scan(&out.Email, &out.ResetAt, &out.Sample)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}

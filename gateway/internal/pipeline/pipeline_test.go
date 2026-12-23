@@ -14,6 +14,7 @@ import (
 
 	"github.com/samanx10/conduit/gateway/internal/audit"
 	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/obs"
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
@@ -395,8 +396,100 @@ type fakeAgents struct {
 	err    error
 }
 
-func (f fakeAgents) AgentActive(context.Context, string, string) (bool, error) {
-	return f.active, f.err
+func (f fakeAgents) AgentState(context.Context, string, string) (store.AgentAuth, error) {
+	return store.AgentAuth{Active: f.active, Groups: []string{"hr"}}, f.err
+}
+
+type fakeKeys map[string]store.MCPKeyAuth
+
+func (f fakeKeys) MCPKeyAuth(_ context.Context, id string) (store.MCPKeyAuth, error) {
+	if rec, ok := f[id]; ok {
+		return rec, nil
+	}
+	return store.MCPKeyAuth{}, store.ErrNotFound
+}
+
+type seen struct{ agents, keys []string }
+
+func (s *seen) AgentSeen(agentID, keyID string) {
+	s.agents = append(s.agents, agentID)
+	s.keys = append(s.keys, keyID)
+}
+
+func TestAuthenticatorMCPKeys(t *testing.T) {
+	now := time.Now()
+	mint := func() auth.MCPKey {
+		k, err := auth.NewMCPKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	good, expired, revoked, agentGone := mint(), mint(), mint(), mint()
+	rec := func(k auth.MCPKey) store.MCPKeyAuth {
+		return store.MCPKeyAuth{KeyID: k.ID, AgentID: "a1", Tenant: "acme", SecretHash: k.Hash,
+			ExpiresAt: now.Add(time.Hour), Groups: []string{"finance"}}
+	}
+	keys := fakeKeys{good.ID: rec(good), expired.ID: rec(expired), revoked.ID: rec(revoked), agentGone.ID: rec(agentGone)}
+	r := keys[expired.ID]
+	r.ExpiresAt = now.Add(-time.Second)
+	keys[expired.ID] = r
+	r = keys[revoked.ID]
+	r.KeyRevoked = true
+	keys[revoked.ID] = r
+	r = keys[agentGone.ID]
+	r.AgentRevoked = true
+	keys[agentGone.ID] = r
+
+	s := &seen{}
+	a := pipeline.Authenticator{Tokens: fakeVerifier{}, Agents: fakeAgents{active: true}, Keys: keys, Seen: s,
+		Now: func() time.Time { return now }}
+	agent, err := a.Authenticate(context.Background(), good.Key)
+	if err != nil || agent.ID != "a1" || agent.Tenant != "acme" || agent.KeyID != good.ID || agent.Groups[0] != "finance" {
+		t.Fatalf("good key: %+v %v", agent, err)
+	}
+	if len(s.agents) != 1 || s.keys[0] != good.ID {
+		t.Fatalf("activity not recorded: %+v", s)
+	}
+	wrongSecret := good.Key[:len(good.Key)-4] + "AAAA"
+	unknown := mint()
+	for name, tc := range map[string]struct {
+		key  string
+		want error
+	}{
+		"expired":       {expired.Key, pipeline.ErrUnauthenticated},
+		"key revoked":   {revoked.Key, pipeline.ErrUnauthenticated},
+		"agent revoked": {agentGone.Key, pipeline.ErrRevoked},
+		"wrong secret":  {wrongSecret, pipeline.ErrUnauthenticated},
+		"unknown id":    {unknown.Key, pipeline.ErrUnauthenticated},
+		"malformed":     {"cak_nope", pipeline.ErrUnauthenticated},
+	} {
+		if _, err := a.Authenticate(context.Background(), tc.key); !errors.Is(err, tc.want) {
+			t.Errorf("%s: got %v want %v", name, err, tc.want)
+		}
+	}
+	if len(s.agents) != 1 {
+		t.Fatalf("refused requests were recorded as activity: %+v", s)
+	}
+	// Without a key store, keys are refused outright.
+	if _, err := (pipeline.Authenticator{Tokens: fakeVerifier{}, Agents: fakeAgents{active: true}}).
+		Authenticate(context.Background(), good.Key); !errors.Is(err, pipeline.ErrUnauthenticated) {
+		t.Fatalf("key accepted with no key store: %v", err)
+	}
+}
+
+func TestTenantScopeCarriesAgentGroups(t *testing.T) {
+	call := &pipeline.Call{Agent: &pipeline.Agent{ID: "a1", Tenant: "acme", Groups: []string{"hr"}}}
+	if d := (pipeline.TenantScope{}).Run(context.Background(), call); d.Decided() {
+		t.Fatal(d)
+	}
+	if call.Scope.Tenant != "acme" || len(call.Scope.Groups) != 1 || call.Scope.Groups[0] != "hr" {
+		t.Fatalf("scope = %+v", call.Scope)
+	}
+	call.Agent.Groups[0] = "changed"
+	if call.Scope.Groups[0] != "hr" {
+		t.Fatal("scope shares the agent's slice")
+	}
 }
 
 func TestAuthenticator(t *testing.T) {
@@ -741,5 +834,148 @@ func TestRefusalWindowsInPostgres(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `UPDATE audit_refusal_counts SET suppressed_count = 0 WHERE tenant_id = $1`, tenant); err == nil {
 		t.Fatal("a count went down")
+	}
+}
+
+// A tool that panics is the gateway's ERROR at the execute stage, with its
+// audit row, and the call fails closed; the metrics count it.
+func TestPanickingToolStillAudits(t *testing.T) {
+	reg := registry(t, func(context.Context, retrieval.Scope, json.RawMessage) (any, error) {
+		panic("tool bug")
+	})
+	sink := &memAudit{}
+	p := pipeline.New(reg, fakeGrants{"acme/a1/echo": true},
+		pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 600, Burst: 10}}, nil, sink, quiet)
+	panics := obs.Panics.Value("pipeline")
+	errorsAtExecute := obs.ToolCalls.Value("ERROR", "execute")
+
+	out := p.Run(context.Background(), call("echo", `{"q":"hi"}`))
+	if out.Code != pipeline.Error || out.Stage != "execute" || out.Result != nil {
+		t.Fatalf("got %s at %s, result %v", out.Code, out.Stage, out.Result)
+	}
+	if len(sink.events) != 1 || sink.events[0].Decision != "ERROR" || sink.events[0].Error == nil ||
+		!strings.Contains(*sink.events[0].Error, "panic in execute stage: tool bug") {
+		t.Fatalf("audit rows %+v", sink.events)
+	}
+	if obs.Panics.Value("pipeline") != panics+1 || obs.ToolCalls.Value("ERROR", "execute") != errorsAtExecute+1 {
+		t.Fatal("panic or decision not counted")
+	}
+	if obs.StageSeconds.Count("execute") == 0 {
+		t.Fatal("stage latency not observed")
+	}
+}
+
+type panicStage struct{}
+
+func (panicStage) Name() string { return "boom" }
+func (panicStage) Run(context.Context, *pipeline.Call) pipeline.Decision {
+	var m map[string]int
+	m["x"]++ // a nil-map write: a real runtime panic, not a string
+	return pipeline.Decision{}
+}
+
+// The same, against Postgres: the row is really written.
+func TestRecoveredPanicWritesTheAuditRow(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	tenant := "pl_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	agent := "00000000-0000-4000-8000-" + fmt.Sprintf("%012x", time.Now().UnixNano()&0xffffffffffff)
+	p := pipeline.NewWithStages([]pipeline.Stage{pipeline.Authenticate{}, pipeline.TenantScope{}, panicStage{}}, audit.New(pool), quiet)
+
+	c := &pipeline.Call{Agent: &pipeline.Agent{ID: agent, Tenant: tenant}, Tool: "lookup_user", Args: json.RawMessage(`{"email":"a@b.c"}`), TraceID: "trace-panic"}
+	out := p.Run(ctx, c)
+	if out.Code != pipeline.Error || out.Stage != "boom" || out.AuditID == 0 {
+		t.Fatalf("got %s at %s, audit %d", out.Code, out.Stage, out.AuditID)
+	}
+	var decision, stage, msg, trace string
+	err := pool.QueryRow(ctx, `SELECT decision, stage, error, trace_id FROM audit_events WHERE id = $1 AND tenant_id = $2`,
+		out.AuditID, tenant).Scan(&decision, &stage, &msg, &trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision != "ERROR" || stage != "boom" || trace != "trace-panic" || !strings.Contains(msg, "panic in boom stage") {
+		t.Fatalf("row: %s %s %q %s", decision, stage, msg, trace)
+	}
+}
+
+type fakePolicies struct {
+	p   pipeline.Policy
+	ok  bool
+	err error
+}
+
+func (f fakePolicies) ForCall(context.Context, string, string, string) (pipeline.Policy, bool, error) {
+	return f.p, f.ok, f.err
+}
+
+// Stage 6 follows the workspace policy when there is one, the tool's risk
+// when there is not, and never applies a policy to a system tool.
+func TestRiskGatePolicies(t *testing.T) {
+	ctx := context.Background()
+	entry := func(risk string, system bool) *pipeline.Call {
+		c := call("t", `{}`)
+		c.Scope.Tenant = "acme"
+		c.Entry = &tools.Entry{Tool: store.Tool{Name: "t", Risk: risk}, System: system}
+		return c
+	}
+	t.Run("deny refuses", func(t *testing.T) {
+		g := pipeline.RiskGate{Holds: &fakeHolds{}, Policies: fakePolicies{p: pipeline.Policy{Mode: pipeline.PolicyDeny}, ok: true}}
+		if got := g.Run(ctx, entry("low", false)); got.Code != pipeline.Denied {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("allow lets a high-risk tool run", func(t *testing.T) {
+		holds := &fakeHolds{}
+		c := entry("high", false)
+		g := pipeline.RiskGate{Holds: holds, Policies: fakePolicies{p: pipeline.Policy{Mode: pipeline.PolicyAllow}, ok: true}}
+		if got := g.Run(ctx, c); got.Decided() || len(holds.reqs) != 0 || !c.PolicyAllowed {
+			t.Fatalf("got %+v allowed=%v", got, c.PolicyAllowed)
+		}
+		c.Entry.Run = func(context.Context, retrieval.Scope, json.RawMessage) (any, error) { return "ran", nil }
+		if got := (pipeline.Execute{}).Run(ctx, c); got.Decided() || c.Result != "ran" {
+			t.Fatalf("execute after allow: %+v", got)
+		}
+	})
+	t.Run("hold holds a low-risk tool with the policy's TTL", func(t *testing.T) {
+		holds := &fakeHolds{}
+		g := pipeline.RiskGate{Holds: holds, Policies: fakePolicies{p: pipeline.Policy{Mode: pipeline.PolicyHold, TTL: time.Minute}, ok: true}}
+		c := entry("low", false)
+		c.TraceURL, c.IdempotencyKey = "https://tb.example/r/1", "k1"
+		if got := g.Run(ctx, c); got.Code != pipeline.PendingApproval || len(holds.reqs) != 1 ||
+			holds.reqs[0].TTL != time.Minute || holds.reqs[0].TraceURL != c.TraceURL || holds.reqs[0].IdempotencyKey != "k1" {
+			t.Fatalf("got %+v %+v", got, holds.reqs)
+		}
+	})
+	t.Run("system tools ignore policies", func(t *testing.T) {
+		g := pipeline.RiskGate{Holds: &fakeHolds{}, Policies: fakePolicies{p: pipeline.Policy{Mode: pipeline.PolicyDeny}, ok: true}}
+		if got := g.Run(ctx, entry("low", true)); got.Decided() {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("an unreadable policy fails closed", func(t *testing.T) {
+		g := pipeline.RiskGate{Holds: &fakeHolds{}, Policies: fakePolicies{err: errors.New("db down")}}
+		if got := g.Run(ctx, entry("low", false)); got.Code != pipeline.Error {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("a reused idempotency key is invalid args", func(t *testing.T) {
+		g := pipeline.RiskGate{Holds: &fakeHolds{err: pipeline.ErrIdempotencyConflict}}
+		if got := g.Run(ctx, entry("high", false)); got.Code != pipeline.InvalidArgs {
+			t.Fatalf("got %+v", got)
+		}
+	})
+	t.Run("without a policy the risk decides", func(t *testing.T) {
+		g := pipeline.RiskGate{Holds: &fakeHolds{}, Policies: fakePolicies{}}
+		if got := g.Run(ctx, entry("low", false)); got.Decided() {
+			t.Fatalf("low: %+v", got)
+		}
+		if got := g.Run(ctx, entry("high", false)); got.Code != pipeline.PendingApproval {
+			t.Fatalf("high: %+v", got)
+		}
+	})
+	// A high-risk tool still never runs at execute without the risk gate's say-so.
+	c := entry("high", false)
+	if got := (pipeline.Execute{}).Run(ctx, c); got.Code != pipeline.Error {
+		t.Fatalf("execute without approval: %+v", got)
 	}
 }

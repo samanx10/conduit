@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -227,7 +228,7 @@ func TestUploadQuota(t *testing.T) {
 	tenant := testdb.Tenant(t, pool, "quota_http")
 
 	upload := func(name string) *httptest.ResponseRecorder {
-		body, ct := multipartFile(t, "file", name, []byte("# Notes\n\nSome text."))
+		body, ct := multipartFile(t, "file", name, []byte("# Notes\n\nSome text in "+name))
 		return h.do(t, tenant, http.MethodPost, "/v1/documents", body, ct)
 	}
 	first := upload("one.md")
@@ -258,8 +259,10 @@ func TestUploadRateLimitPerUser(t *testing.T) {
 	})
 	pool := testdb.Open(t)
 	tenant := testdb.Tenant(t, pool, "rate_http")
+	sent := 0
 	send := func(subject string) *httptest.ResponseRecorder {
-		body, ct := multipartFile(t, "file", "n.md", []byte("# n"))
+		sent++ // distinct bytes: the same file twice is a duplicate, not a second upload
+		body, ct := multipartFile(t, "file", "n.md", []byte(fmt.Sprintf("# note %d", sent)))
 		return h.doAs(t, h.tokenAs(t, tenant, subject, "user"), http.MethodPost, "/v1/documents", body, ct)
 	}
 	for i := range 2 {
@@ -272,7 +275,7 @@ func TestUploadRateLimitPerUser(t *testing.T) {
 		t.Fatalf("third upload in the hour: %d %s", rec.Code, rec.Body)
 	}
 	secs, _ := strconv.Atoi(rec.Header().Get("Retry-After"))
-	if secs < 60 || !strings.Contains(rec.Body.String(), "Too many uploads") {
+	if secs < 60 || !strings.Contains(rec.Body.String(), "this hour's 2 uploads") {
 		t.Fatalf("Retry-After %q, body %s", rec.Header().Get("Retry-After"), rec.Body)
 	}
 	if rec := send("bob"); rec.Code != http.StatusAccepted {

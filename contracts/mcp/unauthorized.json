@@ -1,0 +1,22 @@
+{
+  "about": "/mcp with a token Conduit doesn't accept: 401",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/list",
+      "params": {}
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "www-authenticate": "Bearer realm=\"conduit\", error=\"invalid_token\", resource_metadata=\"http://gateway.test/.well-known/oauth-protected-resource/mcp\""
+    },
+    "body": {
+      "detail": "Invalid agent token or MCP key"
+    }
+  }
+}

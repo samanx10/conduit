@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -35,21 +34,51 @@ const betterAuth = "DELETE INSERT SELECT UPDATE"
 // or a sequence must grant it and add it here: the test fails on anything in
 // public that is missing, and on any grant that differs.
 var expectedGrants = map[string]relGrants{
-	"agents":               {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(revoked_at)"}},
-	"audit_events":         {grants: map[string]string{"conduit_gateway": "INSERT SELECT"}},
-	"audit_events_id_seq":  {grants: map[string]string{"conduit_gateway": "USAGE"}},
-	"audit_refusal_counts": {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_at,suppressed_count)"}},
+	"admin_api_keys":      {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_used_at,revoked_at)"}},
+	"admin_events":        {grants: map[string]string{"conduit_gateway": "INSERT SELECT", "conduit_web": "INSERT"}},
+	"admin_events_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE", "conduit_web": "USAGE"}},
+	"agent_mcp_keys":      {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_used_at,revoked_at)"}},
+	"agents": {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(description,groups,last_call_at,last_token_at," +
+		"name,prev_secret_expires_at,prev_secret_hash,revoked_at,secret_hash,secret_hash_alg,secret_rotated_at)"}},
+	"audit_events":        {grants: map[string]string{"conduit_gateway": "INSERT SELECT"}},
+	"audit_events_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
+	"approval_policies": {grants: map[string]string{
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(mode,require_distinct_from_creator,ttl_seconds,updated_at,updated_by)",
+	}},
+	"audit_poll_counts":    {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_at,repeats)"}},
+	"audit_prunes":         {grants: map[string]string{"conduit_gateway": "SELECT"}},
+	"audit_prunes_id_seq":  {},
+	"audit_refusal_counts": {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_at,samples,suppressed_count)"}},
 	"chunks": {grants: map[string]string{
-		"conduit_gateway": "SELECT",
+		"conduit_gateway": "SELECT UPDATE(acl)",
 		"conduit_ingest":  "DELETE INSERT SELECT",
 	}},
-	"chunks_id_seq":             {grants: map[string]string{"conduit_ingest": "USAGE"}},
+	"chunks_id_seq": {grants: map[string]string{"conduit_ingest": "USAGE"}},
+	// Embedding spaces (00200, W5).
+	"chunk_embeddings": {grants: map[string]string{
+		"conduit_gateway": "DELETE SELECT",
+		"conduit_ingest":  "DELETE INSERT SELECT UPDATE(embedding)",
+	}},
+	"embedding_spaces": {grants: map[string]string{
+		"conduit_gateway": "SELECT",
+		"conduit_ingest":  "SELECT UPDATE(fingerprint)",
+	}},
+	"reembed_jobs": {grants: map[string]string{
+		// UPDATE: retrying failed documents (00210).
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(attempts,last_error,not_before,retries,status,updated_at)",
+		"conduit_ingest":  "DELETE INSERT SELECT UPDATE(attempts,last_error,lease_owner,lease_token,lease_until,not_before,retries,status,updated_at)",
+	}},
+	"reembed_jobs_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE", "conduit_ingest": "USAGE"}},
+	"tenant_embedding_keys": {grants: map[string]string{
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE",
+		"conduit_ingest":  "SELECT",
+	}},
 	"directory_users":           {grants: map[string]string{"conduit_directory_reader": "SELECT"}},
-	"document_deletions":        {grants: map[string]string{"conduit_gateway": "INSERT"}},
+	"document_deletions":        {grants: map[string]string{"conduit_gateway": "INSERT SELECT"}},
 	"document_deletions_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
 	"documents": {grants: map[string]string{
-		"conduit_gateway": "DELETE INSERT SELECT",
-		"conduit_ingest":  "SELECT UPDATE(error,page_count,quality,status,updated_at)",
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(acl,error,status,updated_at)",
+		"conduit_ingest":  "INSERT SELECT UPDATE(error,page_count,quality,status,updated_at)",
 	}},
 	"goose_db_version":        {},
 	"goose_db_version_id_seq": {},
@@ -57,24 +86,40 @@ var expectedGrants = map[string]relGrants{
 	"grants_id_seq":           {grants: map[string]string{"conduit_gateway": "USAGE"}},
 	"ingest_jobs": {grants: map[string]string{
 		"conduit_gateway": "INSERT SELECT UPDATE(updated_at)",
-		"conduit_ingest":  "SELECT UPDATE(attempts,last_error,lease_owner,lease_token,lease_until,not_before,status,storage_retries,updated_at)",
+		"conduit_ingest":  "INSERT SELECT UPDATE(attempts,last_error,lease_owner,lease_token,lease_until,not_before,result,status,storage_retries,updated_at)",
 	}},
-	"ingest_jobs_id_seq":  {grants: map[string]string{"conduit_gateway": "USAGE"}},
+	"ingest_jobs_id_seq": {grants: map[string]string{
+		"conduit_gateway": "USAGE",
+		"conduit_ingest":  "USAGE",
+	}},
 	"ingest_tenant_turns": {grants: map[string]string{"conduit_ingest": "INSERT SELECT UPDATE(last_claimed_at)"}},
 	"mock_accounts":       {grants: map[string]string{"conduit_gateway": "SELECT UPDATE(last_reset_at,reset_count)"}},
+	"notification_channels": {grants: map[string]string{
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(enabled,events,name,recipients,updated_at)",
+	}},
+	"notification_outbox": {grants: map[string]string{
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(attempts,delivered_at,failed_at,last_error,last_status,lease_until,next_attempt_at)",
+	}},
+	"notification_outbox_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
 	"settings": {grants: map[string]string{
 		"conduit_gateway": "SELECT",
 		"conduit_ingest":  "SELECT",
 	}},
-	"tenant_model_keys":        {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE"}},
-	"tenants":                  {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(created_at)"}},
+	"tenant_model_keys": {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE"}},
+	"tenants": {grants: map[string]string{
+		"conduit_gateway": "INSERT SELECT UPDATE(created_at,embedding_space,embedding_space_next)",
+		"conduit_ingest":  "SELECT UPDATE(embedding_space,embedding_space_next)",
+	}},
 	"storage_deletions":        {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE(attempts,last_error,not_before)"}},
 	"storage_deletions_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
 	"tool_calls": {grants: map[string]string{
-		"conduit_gateway": "INSERT SELECT UPDATE(decided_at,decided_by,error,executed_at,reason,requested_audit_id,result,status)",
+		"conduit_gateway": "INSERT SELECT UPDATE(decided_at,decided_by,decided_by_email,decided_by_name,error,executed_at,execution_started_at,reason,requested_audit_id,result,status)",
 	}},
 	"tool_calls_seq_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
 	"tools":              {grants: map[string]string{"conduit_gateway": "SELECT UPDATE(created_at)"}},
+	"workspace_settings": {grants: map[string]string{
+		"conduit_gateway": "INSERT SELECT UPDATE(allow_self_approval,audit_retention_days,closed_at,closed_by,updated_at,updated_by)",
+	}},
 
 	"user":         {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
 	"session":      {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
@@ -82,6 +127,12 @@ var expectedGrants = map[string]relGrants{
 	"verification": {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
 	"jwks":         {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
 	"rateLimit":    {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
+	// The organization plugin: workspaces, members, invitations and groups.
+	"organization": {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
+	"member":       {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
+	"invitation":   {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
+	"team":         {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
+	"teamMember":   {grants: map[string]string{"conduit_web": betterAuth}, optional: true},
 }
 
 func TestRuntimeGrantsCoverEveryRelation(t *testing.T) {
@@ -150,49 +201,10 @@ func TestRuntimeGrantsCoverEveryRelation(t *testing.T) {
 	}
 }
 
-// loginPool creates a throwaway LOGIN role that is a member of group, the way
-// `migrate logins` makes a service's login, and connects as it.
+// loginPool connects as a throwaway member of group (testdb.Login).
 func loginPool(t *testing.T, owner *pgxpool.Pool, group string) *pgxpool.Pool {
 	t.Helper()
-	ctx := context.Background()
-	var canCreate bool
-	if err := owner.QueryRow(ctx, `SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user`).Scan(&canCreate); err != nil {
-		t.Fatal(err)
-	}
-	if !canCreate {
-		t.Skip("DATABASE_URL's role cannot create roles: skipping the runtime login test")
-	}
-	var exists bool
-	if err := owner.QueryRow(ctx, `SELECT to_regrole($1) IS NOT NULL`, group).Scan(&exists); err != nil || !exists {
-		t.Fatalf("role %s is missing: migration 00100 has not run (%v)", group, err)
-	}
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	login := "conduit_test_" + hex.EncodeToString(b)
-	password := hex.EncodeToString(b) + "-pw"
-	if _, err := owner.Exec(ctx, `CREATE ROLE `+login+` LOGIN PASSWORD '`+password+`'`); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _, _ = owner.Exec(context.Background(), `DROP ROLE IF EXISTS `+login) })
-	if _, err := owner.Exec(ctx, `GRANT `+group+` TO `+login); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.User = login
-	cfg.ConnConfig.Password = password
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if err := pool.Ping(ctx); err != nil {
-		t.Fatalf("connect as %s: %v", login, err)
-	}
-	return pool
+	return testdb.Login(t, owner, group)
 }
 
 func wantDenied(t *testing.T, pool *pgxpool.Pool, what, sql string, args ...any) {
@@ -243,6 +255,18 @@ func TestGatewayLoginCannotBypassTheGuards(t *testing.T) {
 	wantDenied(t, gw, "UPDATE audit_events", `UPDATE audit_events SET reason = 'x' WHERE id = $1`, auditID)
 	wantDenied(t, gw, "DELETE audit_events", `DELETE FROM audit_events WHERE id = $1`, auditID)
 	wantDenied(t, gw, "TRUNCATE audit_events", `TRUNCATE audit_events`)
+	// The admin change log (00110) is append-only the same way.
+	var adminID int64
+	if err := gw.QueryRow(ctx, `
+		INSERT INTO admin_events (tenant_id, actor, action, target_type, target_id)
+		VALUES ($1, 'user_1', 'agent.create', 'agent', $2) RETURNING id`, tenant, agent).Scan(&adminID); err != nil {
+		t.Fatalf("insert admin event: %v", err)
+	}
+	wantDenied(t, gw, "UPDATE admin_events", `UPDATE admin_events SET actor = 'x' WHERE id = $1`, adminID)
+	wantDenied(t, gw, "DELETE admin_events", `DELETE FROM admin_events WHERE id = $1`, adminID)
+	wantDenied(t, gw, "TRUNCATE admin_events", `TRUNCATE admin_events`)
+	wantDenied(t, gw, "DELETE admin_api_keys", `DELETE FROM admin_api_keys WHERE tenant_id = $1`, tenant)
+	wantDenied(t, gw, "UPDATE admin_api_keys.secret_hash", `UPDATE admin_api_keys SET secret_hash = 'x' WHERE tenant_id = $1`, tenant)
 	// Held calls are kept, and the call itself is not writable.
 	wantDenied(t, gw, "DELETE tool_calls", `DELETE FROM tool_calls WHERE id = $1`, callID)
 	wantDenied(t, gw, "TRUNCATE tool_calls", `TRUNCATE tool_calls`)

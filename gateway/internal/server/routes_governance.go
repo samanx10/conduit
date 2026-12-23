@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -36,12 +37,24 @@ type Governance struct {
 	// any secret is hashed (argon2id, 19 MiB each). Nil turns it off, for
 	// tests that don't exercise it; the gateway always sets it.
 	TokenLimiter ratelimit.Limiter
-	TokenLimit   ratelimit.Limit // zero means 10 a minute, burst 5
+	TokenLimit   ratelimit.Limit // per client_id; zero means 10 a minute, burst 5
+	// TokenIPLimit is per client IP and charged only by failed attempts
+	// (invalid_client), so many agents behind one host don't starve each
+	// other (audit CBE-15, XDX-12). Zero means 300 a minute, burst 60.
+	TokenIPLimit ratelimit.Limit
 	// TrustProxy takes the client IP from X-Forwarded-For (TRUST_PROXY=1).
 	// Off by default: anyone can send that header.
 	TrustProxy bool
 	// HashSlots caps concurrent secret checks; 0 means 2*GOMAXPROCS.
 	HashSlots int
+
+	// Hasher hashes new client secrets and checks them (nil: argon2id only).
+	Hasher *auth.SecretHasher
+	// StaticMCP serves /mcp/key: /mcp without OAuth metadata, for MCP keys
+	// (nil: /mcp/key answers 503 like /mcp without machine auth).
+	StaticMCP http.Handler
+	// Agents holds the onboarding settings (public URLs, caps, rotation).
+	Agents AgentSettings
 }
 
 func (s *Server) SetGovernance(g *Governance) {
@@ -60,27 +73,35 @@ func (s *Server) SetGovernance(g *Governance) {
 // only human tokens (aud=conduit-api, signed by the web app's key). Each side
 // verifies against one key source and one audience, so a valid token of the
 // other kind is simply invalid.
-func (s *Server) registerGovernance(mux *http.ServeMux) {
-	mux.HandleFunc("POST /oauth/token", s.oauthToken)
-	mux.HandleFunc("GET /.well-known/jwks.json", s.agentJWKS)
-	mux.HandleFunc("/mcp", s.mcp)
+func (s *Server) registerGovernance(rt *router) {
+	rt.public("POST /oauth/token", s.oauthToken)
+	rt.public("GET /.well-known/jwks.json", s.agentJWKS)
+	rt.public("/mcp", s.mcp)
+	rt.public("/mcp/key", s.mcpStatic)
 
-	mux.HandleFunc("GET /v1/agents", s.requireHuman(s.withTenant(s.listAgents)))
-	mux.HandleFunc("POST /v1/agents", s.requireHuman(s.requireMember(s.withTenant(s.createAgent))))
-	mux.HandleFunc("POST /v1/agents/{id}/revoke", s.requireHuman(s.requireMember(s.withTenant(s.revokeAgent))))
-	mux.HandleFunc("GET /v1/tools", s.requireHuman(s.withTenant(s.listTools)))
-	mux.HandleFunc("GET /v1/grants", s.requireHuman(s.withTenant(s.listGrants)))
-	mux.HandleFunc("POST /v1/grants", s.requireHuman(s.requireMember(s.withTenant(s.createGrant))))
-	mux.HandleFunc("DELETE /v1/grants", s.requireHuman(s.requireMember(s.withTenant(s.deleteGrant))))
-	mux.HandleFunc("GET /v1/audit", s.requireHuman(s.withTenant(s.listAudit)))
+	rt.handle("GET /v1/agents", auth.RoleDemo, s.withTenant(s.listAgents))
+	rt.handle("POST /v1/agents/{id}/revoke", auth.RoleAdmin, s.withTenant(s.revokeAgent))
+	rt.handle("GET /v1/tools", auth.RoleDemo, s.withTenant(s.listTools))
+	rt.handle("GET /v1/grants", auth.RoleDemo, s.withTenant(s.listGrants))
+	rt.handle("POST /v1/grants", auth.RoleAdmin, s.withTenant(s.createGrant))
+	rt.handle("DELETE /v1/grants", auth.RoleAdmin, s.withTenant(s.deleteGrant))
+	rt.handle("GET /v1/audit", auth.RoleDemo, s.withTenant(s.listAudit))
 
 	// Held calls: people decide, agents never can. These are human-only like
 	// every /v1 route; the agent reads its own call's status over MCP with
-	// get_call_status (ADR-006).
-	mux.HandleFunc("GET /v1/approvals", s.requireHuman(s.withTenant(s.listApprovals)))
-	mux.HandleFunc("GET /v1/approvals/{id}", s.requireHuman(s.withTenant(s.getApproval)))
-	mux.HandleFunc("POST /v1/approvals/{id}/approve", s.requireHuman(s.requireMember(s.withTenant(s.decideApproval(true)))))
-	mux.HandleFunc("POST /v1/approvals/{id}/reject", s.requireHuman(s.requireMember(s.withTenant(s.decideApproval(false)))))
+	// get_call_status (ADR-006). Deciding needs admin (A3).
+	rt.handle("GET /v1/approvals", auth.RoleDemo, s.withTenant(s.listApprovals))
+	rt.handle("GET /v1/approvals/{id}", auth.RoleDemo, s.withTenant(s.getApproval))
+	// A person can't approve their own agent's call (A3; routes_workspace.go).
+	rt.handle("POST /v1/approvals/{id}/approve", auth.RoleAdmin, s.withTenant(s.guardSelfApproval(s.decideApproval(true))))
+	rt.handle("POST /v1/approvals/{id}/reject", auth.RoleAdmin, s.withTenant(s.decideApproval(false)))
+
+	// Phase 8 W2: presets, the one-shot create, rotation, MCP keys, test
+	// connection and the sample directory (routes_agents.go), and the
+	// discovery documents (routes_wellknown.go). Registered from here so
+	// server.go needs no change.
+	s.registerAgents(rt)
+	s.registerWellKnown(rt)
 }
 
 func (s *Server) machineAuth() bool { return s.gov != nil && s.gov.Tokens != nil && s.gov.MCP != nil }
@@ -91,6 +112,15 @@ func (s *Server) mcp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.gov.MCP.ServeHTTP(w, r)
+}
+
+// mcpStatic is /mcp for MCP keys, with no OAuth discovery (ADR-010).
+func (s *Server) mcpStatic(w http.ResponseWriter, r *http.Request) {
+	if !s.machineAuth() || s.gov.StaticMCP == nil {
+		writeJSON(w, http.StatusServiceUnavailable, errorBody("Machine auth is not configured (CONDUIT_AGENT_SIGNING_KEY)"))
+		return
+	}
+	s.gov.StaticMCP.ServeHTTP(w, r)
 }
 
 func (s *Server) agentJWKS(w http.ResponseWriter, _ *http.Request) {
@@ -145,10 +175,11 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	// Each check costs an argon2id hash. Meter before hashing, then cap how many
-	// run at once, so a flood can neither pin every core nor exhaust memory.
-	// Unknown ids hash too (BurnSecretCheck), inside the cap: timing stays uniform.
-	if !s.tokenRateOK(w, r, clientID) {
+	// A check may cost an argon2id hash. Meter before hashing, then cap how
+	// many run at once, so a flood can neither pin every core nor exhaust
+	// memory. Unknown ids hash too (Burn), inside the cap: timing stays uniform.
+	ip := clientIP(r, s.gov.TrustProxy)
+	if !s.tokenRateOK(w, r, ip, clientID) {
 		return
 	}
 	select {
@@ -162,12 +193,13 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	invalid := func() {
+		s.chargeTokenFailure(r, ip)
 		w.Header().Set("WWW-Authenticate", `Basic realm="conduit"`)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 	}
 	cred, err := s.store.AgentByClientID(r.Context(), clientID)
 	if errors.Is(err, store.ErrNotFound) {
-		auth.BurnSecretCheck(secret) // same cost as a wrong secret: no client-id enumeration by timing
+		s.gov.Hasher.Burn(secret) // same cost as a wrong secret: no client-id enumeration by timing
 		invalid()
 		return
 	}
@@ -176,7 +208,14 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "temporarily_unavailable"})
 		return
 	}
-	if !auth.CheckSecret(secret, cred.SecretHash) || cred.Revoked {
+	ok, rehash := s.gov.Hasher.Check(secret, cred.SecretHash)
+	if !ok && cred.PrevSecretHash != "" {
+		// Inside a rotation's overlap the replaced secret still works; it
+		// is never rehashed, it is about to expire.
+		ok, _ = s.gov.Hasher.Check(secret, cred.PrevSecretHash)
+		rehash = false
+	}
+	if !ok || cred.Revoked {
 		invalid()
 		return
 	}
@@ -186,6 +225,16 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
+	var newHash, newAlg string
+	if rehash {
+		if newHash, newAlg, err = s.gov.Hasher.Hash(secret); err != nil {
+			newHash = "" // keep the old hash; the next login tries again
+		}
+	}
+	if err := s.store.TokenIssued(r.Context(), cred.ID, cred.LastTokenAt, cred.SecretHash, newHash, newAlg); err != nil {
+		// The token is valid either way; last-seen and the rehash are best effort.
+		s.log.Warn("record token issue", "error", err, "agent", cred.ID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": token,
 		"token_type":   "Bearer",
@@ -193,31 +242,60 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// tokenRateOK applies the per-IP and per-client_id limits for /oauth/token.
-// A limiter error fails closed, like stage 5 on /mcp.
-func (s *Server) tokenRateOK(w http.ResponseWriter, r *http.Request, clientID string) bool {
+// tokenRateOK applies the /oauth/token limits before any secret is checked:
+// the per-IP failure limit (peeked, not charged: only invalid_client charges
+// it) and the per-client_id limit (charged by every attempt). A limiter error
+// fails closed, like stage 5 on /mcp.
+func (s *Server) tokenRateOK(w http.ResponseWriter, r *http.Request, ip, clientID string) bool {
 	if s.gov.TokenLimiter == nil {
 		return true
 	}
-	limit := s.gov.TokenLimit
-	if limit.PerMinute <= 0 || limit.Burst <= 0 {
-		limit = ratelimit.Limit{PerMinute: 10, Burst: 5}
-	}
-	for _, key := range []string{"oauth:ip:" + clientIP(r, s.gov.TrustProxy), "oauth:client:" + clientID} {
-		res, err := s.gov.TokenLimiter.Allow(r.Context(), key, limit)
+	refuse := func(res ratelimit.Result, err error) bool {
 		if err != nil {
 			s.log.Error("oauth rate limiter", "error", err)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "temporarily_unavailable"})
-			return false
+			return true
 		}
 		if !res.Allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(res.RetryAfter.Seconds())))))
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{
 				"error": "temporarily_unavailable", "error_description": "Too many token requests; retry later"})
+			return true
+		}
+		return false
+	}
+	if peeker, ok := s.gov.TokenLimiter.(ratelimit.Peeker); ok {
+		if refuse(peeker.Peek(r.Context(), "oauth:ipfail:"+ip, s.tokenIPLimit())) {
 			return false
 		}
 	}
-	return true
+	limit := s.gov.TokenLimit
+	if limit.PerMinute <= 0 || limit.Burst <= 0 {
+		limit = ratelimit.Limit{PerMinute: 10, Burst: 5}
+	}
+	return !refuse(s.gov.TokenLimiter.Allow(r.Context(), "oauth:client:"+clientID, limit))
+}
+
+func (s *Server) tokenIPLimit() ratelimit.Limit {
+	if l := s.gov.TokenIPLimit; l.PerMinute > 0 && l.Burst > 0 {
+		return l
+	}
+	return ratelimit.Limit{PerMinute: 300, Burst: 60}
+}
+
+// chargeTokenFailure counts one failed attempt against the client's IP. Only a
+// limiter that can Peek meters per IP (Redis and Memory both can); with any
+// other, the per-client limit still applies.
+func (s *Server) chargeTokenFailure(r *http.Request, ip string) {
+	if s.gov.TokenLimiter == nil {
+		return
+	}
+	if _, ok := s.gov.TokenLimiter.(ratelimit.Peeker); !ok {
+		return
+	}
+	if _, err := s.gov.TokenLimiter.Allow(context.WithoutCancel(r.Context()), "oauth:ipfail:"+ip, s.tokenIPLimit()); err != nil {
+		s.log.Error("oauth rate limiter", "error", err)
+	}
 }
 
 // clientIP is the TCP peer, or behind a trusted proxy the address that proxy
@@ -241,7 +319,7 @@ func clientIP(r *http.Request, trustProxy bool) string {
 // withTenant refuses a human with no workspace yet. Every governance query
 // then takes the tenant from the token: a demo user, like anyone else, can
 // only ever touch their own workspace's agents, grants and audit log.
-func (s *Server) withTenant(next func(http.ResponseWriter, *http.Request, auth.Principal)) func(http.ResponseWriter, *http.Request, auth.Principal) {
+func (s *Server) withTenant(next HumanHandler) HumanHandler {
 	return func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 		if p.Tenant == "" {
 			writeJSON(w, http.StatusForbidden, errorBody("Finish onboarding first: no workspace"))
@@ -265,40 +343,8 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request, p auth.Princ
 	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})
 }
 
-func (s *Server) createAgent(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	var body struct {
-		Name string `json:"name"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorBody("Body must be JSON"))
-		return
-	}
-	name := strings.TrimSpace(body.Name)
-	if name == "" || len(name) > 80 {
-		writeJSON(w, http.StatusBadRequest, errorBody("Name must be 1 to 80 characters"))
-		return
-	}
-	clientID, secret, err := auth.NewClientCredentials()
-	if err != nil {
-		s.internalError(w, "create agent", err, p)
-		return
-	}
-	hash, err := auth.HashSecret(secret)
-	if err != nil {
-		s.internalError(w, "create agent", err, p)
-		return
-	}
-	agent, err := s.store.CreateAgent(r.Context(), p.Tenant, name, clientID, hash, p.Subject)
-	if err != nil {
-		s.internalError(w, "create agent", err, p)
-		return
-	}
-	// The secret leaves the gateway exactly once, in this response.
-	writeJSON(w, http.StatusCreated, map[string]any{"agent": agent, "client_secret": secret})
-}
-
 func (s *Server) revokeAgent(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	agent, err := s.store.RevokeAgent(r.Context(), p.Tenant, r.PathValue("id"))
+	agent, err := s.store.RevokeAgent(r.Context(), p.Tenant, r.PathValue("id"), actorOf(p))
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, errorBody("No such agent"))
 		return
@@ -357,7 +403,7 @@ func (s *Server) createGrant(w http.ResponseWriter, r *http.Request, p auth.Prin
 		writeJSON(w, http.StatusBadRequest, errorBody("agent_id and tool are required"))
 		return
 	}
-	grant, err := s.store.CreateGrant(r.Context(), p.Tenant, body.AgentID, body.Tool, p.Subject)
+	grant, err := s.store.CreateGrant(r.Context(), p.Tenant, body.AgentID, body.Tool, actorOf(p))
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, errorBody("No such agent or tool"))
 		return
@@ -375,7 +421,7 @@ func (s *Server) deleteGrant(w http.ResponseWriter, r *http.Request, p auth.Prin
 		writeJSON(w, http.StatusBadRequest, errorBody("agent_id and tool are required"))
 		return
 	}
-	err := s.store.DeleteGrant(r.Context(), p.Tenant, agentID, tool)
+	err := s.store.DeleteGrant(r.Context(), p.Tenant, agentID, tool, actorOf(p))
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, errorBody("No such grant"))
 		return
@@ -392,28 +438,12 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request, p auth.Princi
 		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}, "next_cursor": nil})
 		return
 	}
-	q := r.URL.Query()
-	f := audit.Filter{AgentID: q.Get("agent_id"), Tool: q.Get("tool"), Decision: q.Get("decision"), TraceID: q.Get("trace_id"),
-		CallID: q.Get("call_id")}
-	for key, dst := range map[string]**time.Time{"since": &f.Since, "until": &f.Until} {
-		if v := q.Get(key); v != "" {
-			t, err := time.Parse(time.RFC3339, v)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, errorBody(key+" must be RFC 3339"))
-				return
-			}
-			*dst = &t
-		}
+	// Filters (routes_oversight.go): agent, tool, decision, trace, call,
+	// actor, since/until, cursor/after, limit, hide_system.
+	f, ok := s.parseAuditFilter(w, r)
+	if !ok {
+		return
 	}
-	if v := q.Get("cursor"); v != "" {
-		c, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || c <= 0 {
-			writeJSON(w, http.StatusBadRequest, errorBody("Bad cursor"))
-			return
-		}
-		f.Cursor = c
-	}
-	f.Limit, _ = strconv.Atoi(q.Get("limit"))
 	events, next, err := s.gov.Audit.List(r.Context(), p.Tenant, f)
 	if err != nil {
 		s.internalError(w, "list audit events", err, p)

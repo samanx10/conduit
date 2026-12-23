@@ -1,37 +1,47 @@
 # Deploying Conduit
 
-Conduit is three containers and two backing services. Nothing in it needs a
+Conduit is four containers and two backing services. Nothing in it needs a
 particular cloud: it runs on any host that runs containers (a VM with Docker
 Compose, Kubernetes, Fly.io, Render, ECS, Cloud Run, ...), with:
 
 - **Postgres 17 with the pgvector extension** (any managed Postgres that offers
   pgvector, or the `pgvector/pgvector:pg17` image),
-- **Redis** (rate limits; any Redis 6+),
+- **Redis** (rate limits and the readiness check; any Redis 6+),
 - optionally an **S3-compatible bucket** for uploads (AWS S3, Cloudflare R2,
   MinIO, Google Cloud Storage through its S3 interoperability API).
 
 Model calls are bring-your-own-key: each workspace stores its own Anthropic,
 OpenAI-compatible or Gemini key in Settings, and without one answers come from
 an offline fake. The platform holds no model key and pays for no model call.
-Embeddings are computed in-process (`hashing-v1`, ADR-003); a pluggable
-embeddings provider is deferred (ADR-007).
+Embeddings come from the `embedder` container (a local model, MongoDB/mdbr-leaf-ir,
+about 250 MB of memory, no network at run time), from `hashing-v1` in-process, or from a
+workspace's own OpenAI-compatible or Gemini key (ADR-009). pgvector 0.8 or later is required.
 
 > **Status.** Compose is the reference path. The whole `full` profile was brought up
 > end to end on 2026-12-22, with local uploads and again with the `s3` profile: migrate,
 > gateway `/healthz`, sign-up with the link from the log, onboarding, an upload through the
 > UI ingested by the worker, a cited answer from the offline model, an agent with grants
 > calling `/mcp` `search_documents`, and a held `reset_password` approved in the Approvals
-> page. No production host has been chosen (docs/SHIP-PLAN.md, decision 2). The Google
-> Cloud scripts below are one optional target, adapted from Tracebase's and **never run**
-> against Conduit.
+> page. Phase 8 (2026-12-24) added the embedder, strict config and new environment; that
+> compose file was checked with `docker compose config -q` and its services were run from
+> source, but the images were not rebuilt and the stack was not brought up again. No
+> production host has been chosen (docs/SHIP-PLAN.md, decision 2). The Google Cloud scripts
+> below are one optional target, adapted from Tracebase's and **never run** against Conduit,
+> and need changes before they would start a Phase 8 gateway (see their known gaps).
 
 ## The pieces
 
 | Image | Build | Runs | Needs |
 | --- | --- | --- | --- |
-| `conduit-gateway` | `docker build -f gateway/Dockerfile .` (repo root) | `/usr/local/bin/gateway` on `:8080`; `/usr/local/bin/migrate -dir /migrations up` once per release | Postgres, Redis, the web app's JWKS URL |
-| `conduit-ingest` | `docker build ingest` | `python -m ingest.worker` (polls forever) or `--drain` (one pass, for job runners) | Postgres, and the uploads (same disk or the bucket) |
+| `conduit-gateway` | `docker build -f gateway/Dockerfile .` (repo root) | `/usr/local/bin/gateway` on `:8080`; `/usr/local/bin/migrate -dir /migrations up` once per release; `migrate prune-audit` daily | Postgres, Redis, the web app's JWKS URL, the agent signing key, the embedder for local spaces |
+| `conduit-ingest` | `docker build ingest` | `python -m ingest.worker` (polls forever) or `--drain` (one pass, for job runners); ships the sample corpus | Postgres, the uploads (same disk or the bucket), the embedder for local spaces |
 | `conduit-web` | `docker build web` | Next.js standalone on `:3001` | Postgres (Better Auth tables, `pnpm auth:migrate` once), the gateway's URL |
+| `conduit-embedder` | `docker build embedder` | `POST /v1/embeddings` on `:8090`, models baked in and sha256-checked, non-root, read-only filesystem | Nothing (about 250 MB RSS; compose caps it at 512 MB) |
+
+Probes: the gateway's `/livez` is liveness (the process answers), `/readyz` readiness
+(database, signing keys, Redis, and the embedder, which reports `degraded` but keeps it
+ready); `/healthz` is the same as `/readyz`. `/metrics` is Prometheus text behind
+`Authorization: Bearer $METRICS_TOKEN` (404 without a token outside `CONDUIT_DEV=1`).
 
 The browser never talks to the gateway's admin API directly: the web server mints a
 15-minute JWT from the session and calls the gateway, which checks it against the web
@@ -44,7 +54,34 @@ app's public keys (`/api/auth/jwks`). Agents call the gateway's `/mcp` directly.
 | `DATABASE_URL` (all three) | local dev DB (the owner) | Postgres 17 + pgvector. Each service's own runtime login in a deployment ([Database roles](#database-roles)) |
 | `MIGRATE_DATABASE_URL` (migrate) | `DATABASE_URL` | The schema owner. Only `migrate` uses it |
 | `GATEWAY_DB_PASSWORD`, `INGEST_DB_PASSWORD`, `WEB_DB_PASSWORD` (migrate) | none; compose: `conduit-*-dev` | `migrate logins` / `-logins` creates or updates `conduit_gateway_login`, `conduit_ingest_login`, `conduit_web_login` with these |
-| `CONDUIT_DEV` | off | `1`: laptop mode. Among other things the gateway starts as a superuser or table owner with a warning instead of refusing |
+| `CONDUIT_DEV` | off | `1`: laptop mode. Without it the gateway refuses to start unless `DATABASE_URL`, `REDIS_URL`, `AUTH_JWKS_URL`, `AUTH_ISSUER` and `CONDUIT_AGENT_SIGNING_KEY` (or `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1`) are set, listing every missing one; it also refuses to run as a superuser or table owner. The worker refuses the owner too |
+| `GATEWAY_PUBLIC_URL` | `http://localhost:8001` | The gateway's public address, used in every connect snippet and in `/.well-known/conduit`. Never derived from the request. Set it in every deployment |
+| `CONDUIT_WEB_URL` | `AUTH_ISSUER` | The web app's public URL, published for Tracebase's connection string |
+| `WEB_PUBLIC_URL` | `http://localhost:3001` | Base of the links in notifications |
+| `CONDUIT_SECRET_PEPPER` | unset | New agent secrets are hashed with HMAC-SHA256 under this pepper (argon2id without it); existing ones are rehashed at their next login. Set it in production and keep it: losing it invalidates every peppered secret |
+| `ROTATE_OVERLAP` | `10m` | How long the old secret keeps working after a rotation (0 to 24h) |
+| `TENANT_MAX_AGENTS` | `100` | Active agents per workspace; `0` turns the cap off |
+| `MCP_KEY_TTL` | `2160h` (90 days) | Default MCP key lifetime (1h to 8760h) |
+| `OAUTH_IP_RATE_PER_MINUTE`, `OAUTH_IP_RATE_BURST` | `300`, `60` | Per-IP limit on failed `/oauth/token` attempts (successful ones aren't charged) |
+| `RESEND_API_KEY`, `EMAIL_FROM` | none | Email notification channels (the gateway's own; the web app has its own copy for sign-in mail) |
+| `EMAIL_LOG_ONLY` | off; `1` in compose | Email channels print to the log instead of sending |
+| `NOTIFY_ALLOW_PRIVATE` | on with `CONDUIT_DEV=1` | Allow webhook and Slack URLs on private addresses |
+| `OVERSIGHT_INTERVAL`, `APPROVAL_UNKNOWN_AFTER`, `NOTIFY_INTERVAL` | `30s`, `5m`, `5s` | How often held calls are expired and stuck runs settled as `execution_unknown`, how long a run may be `executing` first, and how often the notification outbox is sent |
+| `EMBEDDER_URL` (gateway + worker) | unset; compose `http://embedder:8090` | The embedder. Unset with a local default space: the gateway refuses to start. Down: search runs keyword-only (`degraded: true`), the worker backs off |
+| `EMBED_QUERY_TIMEOUT`, `EMBED_BYOK_TIMEOUT`, `EMBED_CACHE_SIZE` | `250ms`, `2s`, `10000` | Query embedding timeouts (local, BYOK) and the query cache. The worker's own: `EMBED_DOC_TIMEOUT` 120 s, `EMBED_BYOK_TIMEOUT` 60 s, `EMBED_LOCAL_BATCH` 64, `EMBED_BYOK_BATCH` 128 |
+| `RETRIEVAL_EF_SEARCH` | `100` | HNSW `ef_search`, with iterative scans so a small workspace still fills its top-k |
+| `ALLOW_BYOK_EMBEDDINGS` (gateway + worker) | `true` | `false` hides the OpenAI-compatible and Gemini embedding spaces |
+| `EMBEDDING_DEFAULT_SPACE` (migrate) | unset; compose `leaf-ir-768` | After `up`, the embedding space new workspaces get (same as `migrate set-default-space`). Existing workspaces stay pinned to where their vectors are |
+| `DB_MAX_CONNS`, `DB_MIN_IDLE_CONNS`, `DB_MAX_CONN_IDLE`, `DB_MAX_CONN_LIFETIME`, `DB_HEALTH_CHECK` | `20`, `2`, `5m`, `1h`, `30s` | The gateway's pgx pool |
+| `DB_STATEMENT_TIMEOUT`, `DB_LOCK_TIMEOUT` | `5s`, `2s` | Per-connection timeouts (lifted per transaction where a job needs longer) |
+| `METRICS_TOKEN` | unset | Bearer token for `/metrics` |
+| `LOG_LEVEL` | `info` | `debug` also logs probe requests |
+| `INGEST_JOB_TIMEOUT_SECONDS`, `INGEST_JOB_BUDGET_SECONDS` (worker) | `300`, max(2 × timeout, 600) | Extraction runs in a child process killed after the timeout ("extraction timed out"); the budget bounds the whole job |
+| `INGEST_SHUTDOWN_GRACE_SECONDS` (worker) | `8` | On SIGTERM the job in hand may finish for this long, then goes back to the queue without using an attempt. Give the container a stop grace above it (compose: 15 s) |
+| `LOG_FORMAT` (worker) | `json` (`text` with `CONDUIT_DEV=1`) | Worker log format |
+| `INGEST_CORPUS_DIR` (worker) | `ingest/corpus` | Where the sample corpus is (the image ships it) |
+| `REEMBED_LEASE_SECONDS` (worker) | `120` | Lease on a re-embed job |
+| `TRACEBASE_WEB_URL` (web) | `http://localhost:3002` | Target of "Open run in Tracebase" and "Open in Tracebase" |
 | `REDIS_URL` | `redis://127.0.0.1:16379/0` | Rate limits. Down: calls fail closed |
 | `STORAGE` | `local` | `local`: uploads go to `UPLOAD_DIR`, which the worker must also see (same host, or a shared volume). `s3`: uploads go to a bucket and the worker reads `s3://bucket/key` |
 | `UPLOAD_DIR` | `../.data/uploads` | Local storage directory |
@@ -82,7 +119,7 @@ group roles that own nothing, and grants each only what its service's SQL does:
 | --- | --- | --- | --- |
 | `conduit_gateway` | `conduit_gateway_login` | gateway | `audit_events`: SELECT, INSERT. `tool_calls`: SELECT, INSERT, UPDATE of the decision and result columns (no DELETE, no TRUNCATE). Agents, grants, keys, uploads as its code needs. The directory only through `SET LOCAL ROLE conduit_directory_reader` |
 | `conduit_ingest` | `conduit_ingest_login` | worker | Read `settings`, `documents`, `ingest_jobs`; update the job's lease and status columns and the document's status; write `chunks` |
-| `conduit_web` | `conduit_web_login` | web app | Better Auth's tables only (SELECT, INSERT, UPDATE, DELETE) |
+| `conduit_web` | `conduit_web_login` | web app | Better Auth's tables, organizations and teams included (SELECT, INSERT, UPDATE, DELETE), and INSERT on `admin_events` for member, group and workspace changes |
 
 Who runs as what:
 
@@ -143,12 +180,19 @@ docker compose up -d --wait db
 docker compose --env-file ~/conduit.env --profile full up -d --build --wait
 ```
 
-Only `auth-migrate` and `migrate` use the owner (`conduit`). `migrate` runs after
+Only `auth-migrate`, `migrate` and `seed` use the owner (`conduit`). `seed` is a one-shot
+after `migrate` that queues the demo workspace's (`acme`) documents when it has none, so
+"Continue as demo" has something to show on a fresh stack; restarts leave it alone. `migrate` runs after
 `auth-migrate` with `-logins`, so the gateway, the worker and the web app connect as
 `conduit_gateway_login`, `conduit_ingest_login` and `conduit_web_login` (dev passwords
 `conduit-gateway-dev` and so on; set `GATEWAY_DB_PASSWORD`, `INGEST_DB_PASSWORD`,
 `WEB_DB_PASSWORD` in the env file to change them). This works on a volume made before
 migration 00100 too: the roles and logins are created on the next `up`.
+
+Compose also runs the embedder (`--profile embed` runs it alone, on 127.0.0.1:18090), makes
+`leaf-ir-768` the default space for new workspaces, and starts the gateway with
+`CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1` unless you set `CONDUIT_AGENT_SIGNING_KEY`: agent tokens
+then stop working at every gateway restart, so set a real key for anything but a laptop.
 
 The web container is healthy once its JWKS answers, and the gateway waits for that (it
 fetches the keys once at startup and backs off for minutes after a failure). Without the
@@ -222,7 +266,18 @@ or `S3_ENDPOINT` (stack) at it.
    `TRUST_PROXY=1` only behind such a proxy.
 8. On SIGTERM the gateway drains for up to 40 s (an approved call can execute for 30 s).
    Set the platform's stop grace period to at least 45 s (`stop_grace_period` in compose,
-   `terminationGracePeriodSeconds` on Kubernetes).
+   `terminationGracePeriodSeconds` on Kubernetes). Give workers a grace above
+   `INGEST_SHUTDOWN_GRACE_SECONDS` (8 s).
+9. Run the embedder next to the gateway and set `EMBEDDER_URL` on the gateway and the
+   workers. To make local embeddings the default: `migrate -default-space leaf-ir-768 up`,
+   then move existing workspaces with `python -m ingest.reembed --all-tenants --space
+   leaf-ir-768` (or from each workspace's Settings). Gateway and workers need the same
+   `CONDUIT_SECRETS_KEY` for BYOK embeddings and sealed notification URLs.
+10. Schedule `migrate prune-audit` daily, **as the owner** (the runtime logins are refused on
+    `audit_prunes`, by design). It deletes audit rows older than each workspace's retention.
+11. Set `GATEWAY_PUBLIC_URL`, `WEB_PUBLIC_URL`, `CONDUIT_SECRET_PEPPER` and a real
+    `CONDUIT_AGENT_SIGNING_KEY`. Agent tokens minted before a deploy with `role: user` keep
+    working as members until they expire.
 
 ## Optional target: Google Cloud (`deploy/gcp/`)
 
@@ -344,8 +399,12 @@ Run from a clean commit; the image tag is the commit hash.
   `deploy.sh` then passes the settings as env vars and the keys as secrets to the gateway
   and the ingest job, and refuses to deploy if the bucket or a key secret is missing. Like
   the rest of these scripts, never run. Creating the bucket and the HMAC key is manual.
-- **Agent tokens and BYOK keys.** `deploy.sh` doesn't pass `CONDUIT_AGENT_SIGNING_KEY` or
-  `CONDUIT_SECRETS_KEY` yet, so `/mcp` answers 503 and answers use the offline fake.
+- **The gateway would refuse to start.** `deploy.sh` passes neither `REDIS_URL` nor
+  `CONDUIT_AGENT_SIGNING_KEY`, which strict config (Phase 8) requires, nor
+  `CONDUIT_SECRETS_KEY`, `GATEWAY_PUBLIC_URL`, `CONDUIT_SECRET_PEPPER` or `EMBEDDER_URL`. Add
+  them (keys as secrets), provision a Redis, and either deploy the embedder as a service or
+  keep `hashing-v1` as the default space. Its smoke test `curl /healthz` now also needs
+  Redis and the JWKS.
 - **The ingest job runs on a schedule.** `INGEST_TRIGGER=cloudrun-job` (execute the
   job on each upload) is reserved but not built; use a polling worker (min instances 1)
   or the 5-minute schedule.
@@ -356,7 +415,9 @@ Run from a clean commit; the image tag is the commit hash.
   move behind IAM later (TB-066's pattern).
 - **Connection budget** (TB-037): keep `gateway max instances × pool size + web max
   instances × pool + jobs` under `db-f1-micro`'s `max_connections`.
-- **Rate limiting needs Redis** (Memorystore or a hosted Redis); not provisioned here.
+- **Rate limiting and readiness need Redis** (Memorystore or a hosted Redis); not provisioned here.
+- **Audit retention isn't scheduled.** Add a Cloud Scheduler job running the migrate image's
+  `prune-audit` daily as `conduit-migrate`.
 - **Auth migrations run from a laptop** (TB-041). Move them into a job built from the
   same tag.
 
@@ -380,6 +441,8 @@ Same for `conduit-gateway`. Migrations don't roll back automatically.
 
 ## CI
 
-`.github/workflows/ci.yml` runs the gateway, ingest, evals and web jobs, and an `images`
-job that builds all three images, applies migrations with the gateway image's `migrate`
-binary and drains the queue from the ingest image. CI does not deploy.
+`.github/workflows/ci.yml` runs the embedder, docs, gateway, ingest, evals (both embedding
+spaces, the second with the embedder from source) and web jobs, and an `images` job that
+builds all four images, checks the embedder image offline, applies migrations with the
+gateway image's `migrate` binary and drains the queue from the ingest image. CI does not
+deploy. The Phase 8 jobs have not run on GitHub yet.

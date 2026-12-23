@@ -1,31 +1,76 @@
+import { Suspense } from "react";
+
+import { ApiProblem } from "@/components/app/governance/ApiProblem";
+import { DemoLock } from "@/components/app/DemoLock";
 import { ModelKeyForm } from "@/components/app/knowledge/ModelKeyForm";
 import { PageHeader, Section } from "@/components/app/PageParts";
+import { ApiKeysSection } from "@/components/app/settings/ApiKeys";
+import { GroupsSection } from "@/components/app/settings/Groups";
+import { MembersSection } from "@/components/app/settings/Members";
+import { Notifications } from "@/components/app/settings/Notifications";
+import { Retention } from "@/components/app/settings/Retention";
+import { SampleData } from "@/components/app/settings/SampleData";
+import { EmbeddingsSection } from "@/components/app/settings/Embeddings";
+import { DeleteWorkspaceSection, WorkspaceSection } from "@/components/app/settings/Workspace";
 import type { WorkspaceUser } from "@/components/app/WorkspaceGate";
-import { getModelKey } from "@/lib/knowledge-actions";
+import { Skeleton } from "@/components/ui/skeleton";
+import { apiGet } from "@/lib/api";
+import type { ModelKey } from "@/lib/knowledge";
+import { listMembers } from "@/lib/workspace-db";
 
+/**
+ * Settings is a list of sections (Phase 8 plan 2.3): each lives in
+ * components/app/settings/ and is added here with one line.
+ */
 export async function SettingsPage({ user }: { user: WorkspaceUser }) {
-  const key = await getModelKey();
   return (
     <>
       <PageHeader eyebrow={user.workspaceName} title="Settings" />
-      <Section title="Workspace" description="One workspace is one tenant. Every query is scoped to it by the gateway.">
-        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-y-3 text-sm">
-          <dt className="text-muted">Name</dt>
-          <dd className="text-fg">{user.workspaceName ?? "—"}</dd>
-          <dt className="text-muted">Tenant id</dt>
-          <dd className="font-mono text-xs leading-5 text-fg">{user.workspaceId}</dd>
-        </dl>
-      </Section>
+      <WorkspaceSection user={user} />
+      <MembersSection user={user} />
+      <GroupsSection user={user} />
+      <AnswerModelSection />
+      <ApiKeysSection user={user} />
+      <EmbeddingsSection user={user} />
       <Section
-        title="Answer model"
-        description="Bring your own provider key for cited answers. Stored encrypted, never shown again: only the last 4 characters."
+        title="Sample data"
+        description="A fictional company's people and accounts, for trying lookup_user and reset_password."
       >
-        {key.ok ? (
-          <ModelKeyForm current={key.data} />
-        ) : (
-          <p className="rounded-md border border-line p-4 text-sm text-muted">Gateway not reachable ({key.error}).</p>
-        )}
+        <Suspense fallback={<Skeleton className="h-24 w-full" />}>
+          <SampleData />
+        </Suspense>
       </Section>
+      <NotificationsSection user={user} />
+      <Retention />
+      <DeleteWorkspaceSection user={user} />
     </>
   );
+}
+
+async function AnswerModelSection() {
+  const key = await apiGet<ModelKey>("/v1/settings/model-key");
+  return (
+    <Section
+      title="Answer model"
+      description="Bring your own provider key for cited answers. Stored encrypted, never shown again: only the last 4 characters."
+    >
+      {key.ok ? (
+        <DemoLock min="admin" className="w-full">
+          <ModelKeyForm current={key.data} />
+        </DemoLock>
+      ) : (
+        <ApiProblem status={key.status} error={key.error} code={key.code} requestId={key.requestId} next="/app/settings" />
+      )}
+    </Section>
+  );
+}
+
+/**
+ * Email channels start with the people who can approve (assumption A12): the
+ * workspace's owners and admins. The demo workspace has no members list.
+ */
+async function NotificationsSection({ user }: { user: WorkspaceUser }) {
+  const members = user.isDemo ? [] : await listMembers(user.workspaceId);
+  const approvers = members.filter((m) => m.role === "owner" || m.role === "admin").map((m) => m.email);
+  return <Notifications approverEmails={approvers.length > 0 ? approvers : undefined} />;
 }

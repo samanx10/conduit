@@ -1,8 +1,11 @@
+import { randomBytes } from "node:crypto";
+
 // No `import "server-only"` here: the Better Auth CLI loads this file outside Next
 // to run migrations. Pages and actions reach it only through lib/session.ts, which is guarded.
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { nextCookies } from "better-auth/next-js";
-import { anonymous, jwt, lastLoginMethod } from "better-auth/plugins";
+import { anonymous, jwt, lastLoginMethod, organization } from "better-auth/plugins";
 
 import {
   PASSWORD_MAX_LENGTH,
@@ -13,7 +16,10 @@ import {
 import { clientIpOptions } from "@/lib/client-ip";
 import { db } from "@/lib/db";
 import { actionEmail, sendEmail } from "@/lib/email";
+import { newWorkspaceId, parseAssignableRole } from "@/lib/members";
 import { product } from "@/lib/product";
+import { workspaceAccess } from "@/lib/workspace-db";
+import { apiClaims } from "@/lib/workspace-role";
 
 // On Vercel, preview deployments get their own URL and usually no BETTER_AUTH_URL;
 // VERCEL_URL is set by the platform for every build and runtime, so fall back to it.
@@ -54,6 +60,24 @@ const socialProviders = {
 export type SocialProvider = keyof typeof socialProviders;
 export const enabledProviders = Object.keys(socialProviders) as SocialProvider[];
 
+/**
+ * The organization plugin's HTTP endpoints, all refused from the browser
+ * (disabledPaths only applies to HTTP; auth.api calls from server actions are
+ * unaffected). Exposed, they would let an admin rename or a member leave
+ * without the admin log, or create workspaces outside onboarding.
+ */
+const ORGANIZATION_PATHS = [
+  "create", "check-slug", "update", "delete", "get-organization", "get-full-organization", "set-active", "list",
+  "invite-member", "accept-invitation", "reject-invitation", "cancel-invitation", "get-invitation",
+  "list-invitations", "list-user-invitations", "remove-member", "update-member-role", "get-active-member",
+  "leave", "list-members", "get-active-member-role", "create-team", "remove-team", "update-team",
+  "list-teams", "set-active-team", "list-user-teams", "list-team-members", "add-team-member",
+  "remove-team-member", "has-permission", "create-role", "delete-role", "list-roles", "get-role", "update-role",
+].map((p) => `/organization/${p}`);
+
+/** Invitations stay open for a week: people are invited while away. */
+const INVITATION_EXPIRES_IN = 60 * 60 * 24 * 7;
+
 // Placeholders from compose, CI and the image build. Fine on localhost; on a
 // real host they would sign sessions and seal the JWKS key with a public value.
 const PLACEHOLDER_SECRETS = /not-a-secret|not-used-for-anything-real/;
@@ -73,7 +97,7 @@ export const auth = betterAuth({
   // GET /token would hand the gateway's bearer token to any script on the page.
   // Server code mints it through auth.api.getToken (lib/api.ts), which this
   // does not affect.
-  disabledPaths: ["/token"],
+  disabledPaths: ["/token", ...ORGANIZATION_PATHS],
   database: db,
   socialProviders,
 
@@ -223,16 +247,64 @@ export const auth = betterAuth({
   plugins: [
     anonymous({ emailDomainName: "demo.invalid" }),
     lastLoginMethod(),
+    // A workspace is an organization (Phase 8 W1 item 2, assumption A1):
+    // members with owner/admin/member, email invitations, and teams as the
+    // groups document ACLs name. Every endpoint is closed to the browser
+    // (ORGANIZATION_PATHS): server actions call auth.api, check the rules in
+    // lib/members.ts and record each change in the admin log.
+    organization({
+      creatorRole: "owner",
+      membershipLimit: 100,
+      // Workspaces one person may belong to (the switcher stays usable).
+      organizationLimit: 20,
+      invitationExpiresIn: INVITATION_EXPIRES_IN,
+      cancelPendingInvitationsOnReInvite: true,
+      // Accepting proves the address: the invited person must have confirmed it.
+      requireEmailVerificationOnInvitation: true,
+      teams: { enabled: true, defaultTeam: { enabled: false }, allowRemovingAllTeams: true },
+      schema: {
+        // The slug is what the token's `groups` claim and a document's ACL
+        // carry. Set once, at creation: renaming a group must not change
+        // who can see a document.
+        team: { additionalFields: { slug: { type: "string", required: true, input: true } } },
+      },
+      sendInvitationEmail: async ({ id, email, organization: org, inviter, role }) => {
+        await sendEmail(
+          actionEmail(email, {
+            appName: product.name,
+            subject: `${inviter.user.name || inviter.user.email} invited you to ${org.name} on ${product.name}`,
+            intro: `${inviter.user.name || inviter.user.email} invited you to join the ${org.name} workspace on ${product.name} as ${role === "admin" ? "an admin" : "a member"}. The link expires in 7 days.`,
+            action: "Accept the invitation",
+            url: `${baseURL}/invite/${encodeURIComponent(id)}`,
+            outro: "If you weren't expecting this, ignore this email. Nothing happens until you accept.",
+          }),
+        );
+      },
+      organizationHooks: {
+        // Workspace ids keep the format onboarding always used (wor_ + 16
+        // hex), so they read the same as the gateway's tenant ids.
+        beforeCreateOrganization: async ({ organization: org }) => {
+          const id = newWorkspaceId((n) => randomBytes(n).toString("hex"));
+          return { data: { ...org, id, slug: id } };
+        },
+        // Owner is never invited; it moves only by transfer.
+        beforeCreateInvitation: async ({ invitation }) => {
+          if (!parseAssignableRole(invitation.role).ok) {
+            throw new APIError("BAD_REQUEST", { message: "Invite as a member or an admin." });
+          }
+        },
+      },
+    }),
     jwt({
       jwt: {
         issuer: baseURL,
         audience: product.apiAudience,
         expirationTime: "15m",
-        // Only what the API needs. `sub` (user id) is added by the plugin.
-        definePayload: ({ user }) => ({
-          role: (user.role as string | undefined) ?? "user",
-          [product.workspaceClaim]: (user.workspaceId as string | null | undefined) ?? null,
-        }),
+        // Only what the API needs (contract K1): role, groups, name, email,
+        // the admin count and the tenant, all from the active workspace
+        // membership. `sub` (user id) is added by the plugin.
+        definePayload: async ({ user, session }) =>
+          apiClaims(user, product.workspaceClaim, await workspaceAccess(user, session.activeOrganizationId)),
       },
       // Tokens are minted server-side on demand (lib/api.ts); don't sign one on every get-session.
       disableSettingJwtHeader: true,

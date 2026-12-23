@@ -1,0 +1,147 @@
+{
+  "about": "tools/list: granted tools plus Conduit's system tools",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/list",
+      "params": {}
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "cacheScope": "public",
+        "tools": [
+          {
+            "_meta": {
+              "conduit/approval": "none",
+              "conduit/risk": "low"
+            },
+            "annotations": {
+              "idempotentHint": false,
+              "readOnlyHint": true
+            },
+            "description": "Status of a call this agent made that was held for human approval (PENDING_APPROVAL). Returns pending, approved, rejected, expired, withdrawn, executing or execution_unknown, and final=true once it will not change again. Once an approved call has run: its stored result or error (REVOKED: the agent lost access after the approval and the call did not run). execution_unknown: the gateway stopped before recording what the tool did; do not retry it blindly. Only the agent that made the call can read it.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "call_id": {
+                  "maxLength": 36,
+                  "minLength": 36,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "call_id"
+              ],
+              "type": "object"
+            },
+            "name": "get_call_status"
+          },
+          {
+            "_meta": {
+              "conduit/approval": "required",
+              "conduit/risk": "high"
+            },
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "readOnlyHint": false
+            },
+            "description": "Reset a person's password in this workspace's account service (sends them a reset link). High risk: the call is held until a person approves it, then runs once with exactly these arguments. (Requires human approval: the call is held and returns PENDING_APPROVAL with a call_id; poll get_call_status for the outcome.)",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "email": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "pattern": "^[^@\\s]+@[^@\\s]+$",
+                  "type": "string"
+                },
+                "reason": {
+                  "maxLength": 300,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "email",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "name": "reset_password"
+          },
+          {
+            "_meta": {
+              "conduit/approval": "none",
+              "conduit/risk": "low"
+            },
+            "annotations": {
+              "idempotentHint": false,
+              "readOnlyHint": true
+            },
+            "description": "Search this workspace's documents. Returns ranked passages, each with a citation id (c_<id>) for get_passage.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "limit": {
+                  "maximum": 20,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "query": {
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            },
+            "name": "search_documents"
+          },
+          {
+            "_meta": {
+              "conduit/approval": "none",
+              "conduit/risk": "low"
+            },
+            "annotations": {
+              "idempotentHint": false,
+              "readOnlyHint": true
+            },
+            "description": "Withdraw a call this agent made that is still waiting for human approval (PENDING_APPROVAL), for example because the task that asked for it was cancelled. It can then no longer be approved. Returns the call's status (as get_call_status does); a call that was already decided keeps its outcome. Only the agent that made the call can withdraw it.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "call_id": {
+                  "maxLength": 36,
+                  "minLength": 36,
+                  "type": "string"
+                },
+                "reason": {
+                  "maxLength": 500,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "call_id"
+              ],
+              "type": "object"
+            },
+            "name": "withdraw_call"
+          }
+        ],
+        "ttlMs": 0
+      }
+    }
+  }
+}

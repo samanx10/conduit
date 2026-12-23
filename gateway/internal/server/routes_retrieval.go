@@ -1,7 +1,10 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -52,16 +55,19 @@ func (s *Server) WithRetrieval(d RetrievalDeps) *Server {
 // upload, search and its debugger, cited answers and the BYOK model key.
 // Every chunk read goes through the one tenant + ACL function in
 // internal/retrieval, and Scope is built from the verified token only.
-func (s *Server) registerRetrieval(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/documents", s.requireHuman(s.documents))
-	mux.HandleFunc("POST /v1/documents", s.requireHuman(s.requireMember(s.uploadDocument)))
-	mux.HandleFunc("DELETE /v1/documents/{id}", s.requireHuman(s.requireMember(s.deleteDocument)))
-	mux.HandleFunc("POST /v1/search", s.requireHuman(s.search))
-	mux.HandleFunc("POST /v1/search/debug", s.requireHuman(s.searchDebug))
-	mux.HandleFunc("POST /v1/answer", s.requireHuman(s.answer))
-	mux.HandleFunc("GET /v1/settings/model-key", s.requireHuman(s.getModelKey))
-	mux.HandleFunc("PUT /v1/settings/model-key", s.requireHuman(s.requireMember(s.putModelKey)))
-	mux.HandleFunc("DELETE /v1/settings/model-key", s.requireHuman(s.requireMember(s.deleteModelKey)))
+func (s *Server) registerRetrieval(rt *router) {
+	rt.handle("GET /v1/documents", auth.RoleDemo, s.documents)
+	rt.handle("POST /v1/documents", auth.RoleMember, s.uploadDocument)
+	rt.handle("DELETE /v1/documents/{id}", auth.RoleAdmin, s.deleteDocument)
+	rt.handle("POST /v1/search", auth.RoleDemo, s.search)
+	rt.handle("POST /v1/search/debug", auth.RoleDemo, s.searchDebug)
+	rt.handle("POST /v1/answer", auth.RoleDemo, s.answer)
+	rt.handle("GET /v1/settings/model-key", auth.RoleDemo, s.getModelKey)
+	rt.handle("PUT /v1/settings/model-key", auth.RoleAdmin, s.putModelKey)
+	rt.handle("DELETE /v1/settings/model-key", auth.RoleAdmin, s.deleteModelKey)
+	// Document detail, re-ingest, ACLs, the deletion trace, the sample
+	// corpus and the model-key test (routes_documents.go).
+	s.registerDocuments(rt)
 }
 
 // scopeOf is the only place a retrieval Scope is built. Note what is not here:
@@ -70,24 +76,81 @@ func scopeOf(p auth.Principal) retrieval.Scope {
 	return retrieval.Scope{Tenant: p.Tenant, Groups: p.Groups}
 }
 
+// documents lists one page of the caller's documents, newest first:
+//
+//	GET /v1/documents?status=failed&q=policy&limit=50&cursor=<next_cursor>
+//
+// with the page, the per-status counts for the chips, the workspace's usage
+// against its quota and, when uploads are metered, what the caller has left
+// this hour.
 func (s *Server) documents(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	if p.Tenant == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"documents": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"documents": []any{}, "next_cursor": nil, "total": 0})
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	docs, err := s.store.Documents(r.Context(), p.Tenant, p.Groups, limit)
+	q := r.URL.Query()
+	query := store.DocumentQuery{Status: q.Get("status"), Title: q.Get("q"), Cursor: q.Get("cursor")}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			writeJSON(w, http.StatusBadRequest, errorBody("limit must be a positive integer"))
+			return
+		}
+		query.Limit = n
+	}
+	page, err := s.store.Documents(r.Context(), p.Tenant, p.Groups, query)
+	var bad store.ErrBadQuery
+	if errors.As(err, &bad) {
+		writeJSON(w, http.StatusBadRequest, errorBody(bad.Reason))
+		return
+	}
 	if err != nil {
 		s.log.Error("list documents", "error", err, "tenant", p.Tenant)
 		writeJSON(w, http.StatusInternalServerError, errorBody("Could not list documents"))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"documents": docs})
+	usage, err := s.store.Usage(r.Context(), p.Tenant, s.rt.Quota)
+	if err != nil {
+		s.log.Error("document usage", "error", err, "tenant", p.Tenant)
+		writeJSON(w, http.StatusInternalServerError, errorBody("Could not list documents"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"documents": page.Documents, "next_cursor": page.NextCursor, "total": page.Total,
+		"counts": page.Counts, "usage": usage, "uploads": s.uploadAllowance(r, p),
+		"max_upload_bytes": s.rt.MaxUploadBytes,
+	})
 }
+
+// uploadAllowance is the caller's upload meter for this hour, or nil when
+// uploads aren't metered (or the limiter can't say).
+func (s *Server) uploadAllowance(r *http.Request, p auth.Principal) map[string]any {
+	peeker, ok := s.rt.UploadLimiter.(ratelimit.Peeker)
+	if !ok {
+		return nil
+	}
+	res, err := peeker.Peek(r.Context(), uploadKey(p), s.rt.UploadLimit)
+	if err != nil {
+		s.log.Warn("upload allowance", "error", err)
+		return nil
+	}
+	return map[string]any{"per_hour": s.rt.UploadLimit.PerMinute, "remaining": res.Remaining}
+}
+
+// maxGroupsField caps one "groups" form field.
+const maxGroupsField = 4 << 10
 
 // uploadDocument accepts one multipart file (field "file"), stores its bytes
 // and queues it for ingestion. 202: the document is pending until the worker
 // has processed it, and GET /v1/documents shows the job's progress.
+//
+// Optional "groups" fields (repeated, or comma-separated) limit the document
+// to those teams, before or after the file. The uploader must be in one of
+// them: nobody can hide a document from themselves.
+//
+// The bytes are hashed while they stream to storage. If the workspace
+// already holds the same bytes the stored copy is removed and the answer is
+// 200 with duplicate_of, not a second document.
 func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 	if p.Tenant == "" {
 		writeJSON(w, http.StatusForbidden, errorBody("DENIED"))
@@ -98,7 +161,8 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 	// Before a byte of the body is read: a refused upload costs nothing.
-	if !s.uploadRateOK(w, r, p) {
+	remaining, ok := s.uploadRateOK(w, r, p)
+	if !ok {
 		return
 	}
 	// The limit covers the whole body; the multipart framing is small.
@@ -108,20 +172,33 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.P
 		writeJSON(w, http.StatusBadRequest, errorBody("Body must be multipart/form-data with a file field"))
 		return
 	}
+	var groups []string
 	var part *multipart.Part
-	for {
+	for part == nil {
 		next, err := mr.NextPart()
 		if err != nil {
 			s.uploadReadError(w, err, "Body must contain a file field")
 			return
 		}
-		if next.FormName() == "file" && next.FileName() != "" {
+		switch {
+		case next.FormName() == "file" && next.FileName() != "":
 			part = next
-			break
+			continue
+		case next.FormName() == "groups":
+			v, err := readField(next)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, errorBody("groups must be short text fields"))
+				return
+			}
+			groups = append(groups, splitGroups(v)...)
 		}
 		next.Close()
 	}
 	defer part.Close()
+	if _, err := store.CleanACL(groups); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorBody(err.Error()))
+		return
+	}
 
 	head := make([]byte, upload.SniffLen)
 	n, err := io.ReadFull(part, head)
@@ -139,30 +216,78 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.P
 	// The storage key is ours, not the client's file name: no path tricks,
 	// and two uploads of "notes.md" never collide.
 	key := fmt.Sprintf("%s/%s%s", safeSegment(p.Tenant), randomID(), kind.Ext)
-	body := io.MultiReader(strings.NewReader(string(head)), io.LimitReader(part, s.rt.MaxUploadBytes-int64(n)+1))
-	counted := &countingReader{r: body}
+	hash := sha256.New()
+	body := io.MultiReader(bytes.NewReader(head), io.LimitReader(part, s.rt.MaxUploadBytes-int64(n)+1))
+	counted := &countingReader{r: io.TeeReader(body, hash)}
 	uri, err := s.rt.Storage.Put(r.Context(), key, counted)
 	if err != nil {
 		s.uploadReadError(w, err, "Could not store the file")
 		return
 	}
+	discard := func() { _ = s.rt.Storage.Delete(context.WithoutCancel(r.Context()), uri) }
 	if counted.n > s.rt.MaxUploadBytes {
-		_ = s.rt.Storage.Delete(r.Context(), uri)
+		discard()
 		writeJSON(w, http.StatusRequestEntityTooLarge, errorBody(fmt.Sprintf("Files are limited to %d MB", s.rt.MaxUploadBytes>>20)))
 		return
 	}
+	// Fields after the file (curl -F file=@x -F groups=hr) count too.
+	for {
+		next, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			discard()
+			s.uploadReadError(w, err, "Could not read the form")
+			return
+		}
+		if next.FormName() == "groups" {
+			v, err := readField(next)
+			if err != nil {
+				discard()
+				writeJSON(w, http.StatusBadRequest, errorBody("groups must be short text fields"))
+				return
+			}
+			groups = append(groups, splitGroups(v)...)
+		}
+		next.Close()
+	}
+	acl, err := store.CleanACL(groups)
+	if err == nil {
+		err = store.CheckReachable(acl, p.Groups)
+	}
+	if err != nil {
+		discard()
+		writeJSON(w, http.StatusBadRequest, errorBody(err.Error()))
+		return
+	}
 
-	queued, err := s.store.EnqueueDocument(r.Context(), p.Tenant, upload.Title(part.FileName()), uri, kind.Mime, counted.n, s.rt.Quota)
+	queued, err := s.store.EnqueueDocument(r.Context(), store.Upload{
+		Tenant: p.Tenant, Title: upload.Title(part.FileName()), SourceURI: uri, Mime: kind.Mime,
+		Size: counted.n, SHA256: hex.EncodeToString(hash.Sum(nil)), CreatedBy: p.Subject, ACL: acl,
+	}, s.rt.Quota)
+	var dup store.ErrDuplicate
+	if errors.As(err, &dup) {
+		discard()
+		body := map[string]any{"duplicate": true, "duplicate_of": nil, "uploads_remaining": remaining,
+			"detail": "This file is already in the workspace, in a document you can't open."}
+		if dup.VisibleTo(p.Groups) {
+			body["duplicate_of"] = dup
+			body["detail"] = "Already uploaded as " + dup.Title + "."
+		}
+		writeJSON(w, http.StatusOK, body)
+		return
+	}
 	var over store.ErrQuota
 	if errors.As(err, &over) {
 		// 409, not 413 or 429: the file is within the per-file limit and
 		// waiting won't help; the workspace is full until something is deleted.
-		_ = s.rt.Storage.Delete(r.Context(), uri)
+		discard()
 		writeJSON(w, http.StatusConflict, errorBody(over.Reason))
 		return
 	}
 	if err != nil {
-		_ = s.rt.Storage.Delete(r.Context(), uri)
+		discard()
 		s.log.Error("enqueue upload", "error", err, "tenant", p.Tenant)
 		writeJSON(w, http.StatusInternalServerError, errorBody("Could not queue the document"))
 		return
@@ -171,7 +296,34 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.P
 		// The job is committed; a poller or the next trigger still picks it up.
 		s.log.Warn("ingest trigger failed", "error", err, "job", queued.JobID)
 	}
-	writeJSON(w, http.StatusAccepted, queued)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"document_id": queued.DocumentID, "job_id": queued.JobID, "title": queued.Title,
+		"status": queued.Status, "job_status": queued.JobStatus, "acl": acl,
+		"duplicate": false, "uploads_remaining": remaining,
+	})
+}
+
+// readField reads one small text form field.
+func readField(p *multipart.Part) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(p, maxGroupsField+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxGroupsField {
+		return "", errors.New("field too long")
+	}
+	return string(b), nil
+}
+
+// splitGroups accepts "hr", "hr,it" and "hr, it".
+func splitGroups(v string) []string {
+	var out []string
+	for _, g := range strings.Split(v, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 func (s *Server) uploadReadError(w http.ResponseWriter, err error, fallback string) {
@@ -257,15 +409,17 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request, p auth.Principal
 	if !ok {
 		return
 	}
-	hits, err := s.repo.Search(r.Context(), scopeOf(p), retrieval.Query{Text: req.Query, Limit: req.Limit, Mode: mode})
+	res, err := s.repo.SearchInfo(r.Context(), scopeOf(p), retrieval.Query{Text: req.Query, Limit: req.Limit, Mode: mode})
 	if err != nil {
 		s.retrievalError(w, err, p, "search")
 		return
 	}
+	hits := res.Hits
 	if hits == nil {
 		hits = []retrieval.Hit{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"mode": mode, "hits": hits})
+	// degraded: the query could not be embedded, so these are keyword hits.
+	writeJSON(w, http.StatusOK, map[string]any{"mode": mode, "hits": hits, "space": res.Space, "degraded": res.Degraded})
 }
 
 func (s *Server) searchDebug(w http.ResponseWriter, r *http.Request, p auth.Principal) {
@@ -355,7 +509,7 @@ func (s *Server) putModelKey(w http.ResponseWriter, r *http.Request, p auth.Prin
 		writeJSON(w, http.StatusBadRequest, errorBody("Body must be JSON"))
 		return
 	}
-	info, err := s.rt.Keys.Put(r.Context(), p.Tenant, p.Subject, in)
+	info, err := s.rt.Keys.Put(r.Context(), p.Tenant, actorOf(p), in)
 	if err != nil {
 		var bad answer.ErrInvalidKey
 		if errors.As(err, &bad) {
@@ -375,7 +529,7 @@ func (s *Server) deleteModelKey(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 	if s.rt.Keys != nil {
-		if err := s.rt.Keys.Delete(r.Context(), p.Tenant); err != nil {
+		if err := s.rt.Keys.Delete(r.Context(), p.Tenant, actorOf(p)); err != nil {
 			s.log.Error("delete model key", "error", err, "tenant", p.Tenant)
 			writeJSON(w, http.StatusInternalServerError, errorBody("Could not clear the model key"))
 			return

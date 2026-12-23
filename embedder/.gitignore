@@ -1,0 +1,2 @@
+# Model files: downloaded by `uv run python -m embedder.fetch`, baked into the image.
+/.models/

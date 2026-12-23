@@ -1,49 +1,43 @@
 "use server";
 
-import { randomBytes } from "node:crypto";
-
+import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
-import { auth } from "@/lib/auth";
+import { parseWorkspaceName } from "@/lib/members";
 import { product } from "@/lib/product";
 import { requireUser } from "@/lib/session";
+import { createWorkspace, renameWorkspace } from "@/lib/workspace-changes";
+import { roleAtLeast } from "@/lib/workspace-role";
 
 export type NameFormState = { error: string | null; value: string };
 
-const MAX_NAME = 60;
-
-export async function nameWorkspace(
-  _prev: NameFormState,
-  formData: FormData,
-): Promise<NameFormState> {
+/**
+ * Onboarding's name step. With no workspace yet it creates one: a Better Auth
+ * organization this person owns, which the session then points at. With a
+ * workspace, an admin or the owner renames it.
+ */
+export async function nameWorkspace(_prev: NameFormState, formData: FormData): Promise<NameFormState> {
   const user = await requireUser("/onboarding");
-  const name = String(formData.get("name") ?? "").trim().replace(/\s+/g, " ");
+  const raw = String(formData.get("name") ?? "");
+  const parsed = parseWorkspaceName(raw);
+  if (!parsed.ok) return { error: parsed.error, value: raw };
+  if (user.isDemo) redirect("/app");
 
-  if (name.length === 0) {
-    return { error: `Give your ${product.workspaceNoun} a name.`, value: name };
+  if (user.workspaceId) {
+    if (!roleAtLeast(user.workspaceRole, "admin")) {
+      return { error: `Only an admin can rename this ${product.workspaceNoun}.`, value: parsed.value };
+    }
+    await renameWorkspace(user, user.workspaceId, user.workspaceName, parsed.value);
+    revalidatePath("/", "layout");
+    redirect("/app");
   }
-  if (name.length > MAX_NAME) {
-    return { error: `Keep it under ${MAX_NAME} characters.`, value: name };
-  }
-
-  await assignWorkspace(user.id, user.workspaceId, name);
+  await createWorkspace(user, parsed.value);
   redirect("/onboarding?step=sample");
 }
 
 export async function skipOnboarding() {
   const user = await requireUser("/onboarding");
-  await assignWorkspace(user.id, user.workspaceId, `My ${product.workspaceNoun}`);
+  if (!user.workspaceId && !user.isDemo) await createWorkspace(user, `My ${product.workspaceNoun}`);
+  revalidatePath("/", "layout");
   redirect("/app");
-}
-
-/**
- * Day 1: the workspace lives on the user row. The id is server-generated and the
- * field is `input: false`, so a client can never pick its own workspace claim.
- */
-async function assignWorkspace(userId: string, existingId: string | null, name: string) {
-  const ctx = await auth.$context;
-  await ctx.internalAdapter.updateUser(userId, {
-    workspaceId: existingId ?? `${product.workspaceNoun.slice(0, 3)}_${randomBytes(8).toString("hex")}`,
-    workspaceName: name,
-  });
 }

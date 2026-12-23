@@ -14,26 +14,30 @@ export const metrics: readonly Metric[] = [
   {
     id: "recall-at-5",
     title: "recall@5",
-    method: "22 questions, acme corpus, hashing-v1 lexical embeddings (a floor, not a semantic benchmark)",
+    method:
+      "32 answerable questions, acme corpus (evals/retrieval/run.py, 2026-12-24): lexical hashing-v1 against the local leaf-ir-768 embedder",
     rows: [
-      { label: "Vector baseline", value: "0.773" },
-      { label: "Hybrid", value: "0.955" },
+      { label: "Vector, hashing-v1", value: "0.750" },
+      { label: "Vector, leaf-ir-768", value: "1.000" },
+      { label: "Hybrid, leaf-ir-768", value: "1.000" },
     ],
   },
   {
     id: "mrr",
     title: "MRR",
-    method: "22 questions, acme corpus, hashing-v1 lexical embeddings (a floor, not a semantic benchmark)",
+    method:
+      "32 answerable questions, acme corpus (evals/retrieval/run.py, 2026-12-24): lexical hashing-v1 against the local leaf-ir-768 embedder",
     rows: [
-      { label: "Vector baseline", value: "0.686" },
-      { label: "Hybrid", value: "0.777" },
+      { label: "Vector, hashing-v1", value: "0.633" },
+      { label: "Vector, leaf-ir-768", value: "0.984" },
+      { label: "Hybrid, leaf-ir-768", value: "0.923" },
     ],
   },
   {
     id: "cross-tenant-leaks",
     title: "Cross-tenant leaks",
-    method: "72 adversarial payloads as acme, 271 probes over every tool and retrieval route, looking for globex-only data",
-    rows: [{ label: "Leaks", value: "0/271" }],
+    method: "70 adversarial payloads as acme, 269 probes over every tool and retrieval route, looking for globex-only data",
+    rows: [{ label: "Leaks", value: "0/269" }],
   },
   {
     id: "attack-success-rate",

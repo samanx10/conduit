@@ -1,0 +1,64 @@
+{
+  "about": "get_call_status after a person rejected the call",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "caller": {
+            "agent": "it-triage-conduit",
+            "product": "tracebase",
+            "version": "v1"
+          },
+          "idempotency_key": "run_0123456789ab:5:0",
+          "trace_id": "run_0123456789ab",
+          "trace_url": "http://localhost:3002/app/runs/run_0123456789ab"
+        },
+        "arguments": {
+          "call_id": "00000000-0000-4000-8000-000000000003"
+        },
+        "name": "get_call_status"
+      }
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "_meta": {
+          "conduit/audit_id": 7,
+          "conduit/decision": "ALLOWED"
+        },
+        "content": [
+          {
+            "text": "{\"call_id\":\"00000000-0000-4000-8000-000000000003\",\"decided_at\":\"2026-01-01T00:00:00Z\",\"error\":null,\"error_detail\":null,\"executed\":false,\"executed_at\":null,\"expires_at\":\"2026-01-01T00:00:00Z\",\"final\":true,\"reason\":\"not requested by the user\",\"requested_at\":\"2026-01-01T00:00:00Z\",\"result\":null,\"retried_as\":null,\"status\":\"rejected\",\"status_detail\":null,\"tool\":\"reset_password\"}",
+            "type": "text"
+          }
+        ],
+        "structuredContent": {
+          "call_id": "00000000-0000-4000-8000-000000000003",
+          "decided_at": "2026-01-01T00:00:00Z",
+          "error": null,
+          "error_detail": null,
+          "executed": false,
+          "executed_at": null,
+          "expires_at": "2026-01-01T00:00:00Z",
+          "final": true,
+          "reason": "not requested by the user",
+          "requested_at": "2026-01-01T00:00:00Z",
+          "result": null,
+          "retried_as": null,
+          "status": "rejected",
+          "status_detail": null,
+          "tool": "reset_password"
+        }
+      }
+    }
+  }
+}

@@ -1,24 +1,28 @@
-// Package approvals holds high-risk tool calls until a person decides, and runs
-// an approved call exactly as it was requested, at most once (ADR-006).
+// Package approvals holds tool calls until a person decides, and runs an
+// approved call exactly as it was requested, at most once (ADR-006).
 //
 //   - Hold (pipeline stage 6) stores the call's exact arguments as a pending
 //     tool_calls row. An identical re-send by the same agent while it is
-//     pending gets the same call_id.
+//     pending gets the same call_id, and so does any re-send with the same
+//     idempotency key.
 //   - Decide is a conditional UPDATE … WHERE status = 'pending' AND
 //     expires_at > now(): of any number of concurrent approvals and
 //     rejections, exactly one changes the row and only that one proceeds. The
-//     decision and its audit row commit together.
-//   - On approve the winner runs the tool with the stored arguments (never
-//     anything the approver sends) and records the result once, again with
-//     its audit row in the same transaction. Right before it runs, the grant,
-//     tool and agent are checked again under lock: a revoke that committed
+//     decision, its audit row and its notifications commit together.
+//   - On approve the winner checks the grant, tool and agent again under lock
+//     and, in the same transaction, marks the call executing; then it runs the
+//     tool with the stored arguments (never anything the approver sends) and
+//     records the result once, with its audit row. A revoke that committed
 //     after the decision stops the call (error REVOKED, audit DENIED).
-//   - Expiry is lazy: a pending row past expires_at is marked expired whenever
-//     the tenant's calls are read or decided, and the decide UPDATE itself
-//     refuses it.
+//   - Every call ends in a terminal state without anyone reading it
+//     (lifecycle.go): a background expirer marks overdue pending calls
+//     expired with an EXPIRED audit row, a sweeper marks a run the gateway
+//     never finished execution_unknown, and the agent can withdraw its own
+//     pending call (withdraw_call). Reads compute "effectively expired" in
+//     SQL, so they never write.
 //
-// A trigger in the database (00030_approvals.sql) enforces the status machine
-// and the write-once fields as well, so a bug here can't approve twice.
+// A trigger in the database (00030, 00130) enforces the status machine and
+// the write-once fields as well, so a bug here can't approve twice.
 package approvals
 
 import (
@@ -32,12 +36,15 @@ import (
 	"log/slog"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/samanx10/conduit/gateway/internal/audit"
+	"github.com/samanx10/conduit/gateway/internal/notify"
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
 	"github.com/samanx10/conduit/gateway/internal/store"
@@ -45,10 +52,13 @@ import (
 )
 
 const (
-	StatusPending  = "pending"
-	StatusApproved = "approved"
-	StatusRejected = "rejected"
-	StatusExpired  = "expired"
+	StatusPending          = "pending"
+	StatusApproved         = "approved"
+	StatusRejected         = "rejected"
+	StatusExpired          = "expired"
+	StatusWithdrawn        = "withdrawn"
+	StatusExecuting        = "executing"
+	StatusExecutionUnknown = "execution_unknown"
 
 	// DefaultTTL is how long a held call waits for a person (APPROVAL_TTL).
 	DefaultTTL = 24 * time.Hour
@@ -64,6 +74,9 @@ const (
 	// codeRevoked: approved, but before it ran the agent was revoked, lost
 	// the grant, or the tool was disabled. The tool did not run.
 	codeRevoked = "REVOKED"
+	// CodeExecutionUnknown is the audit error of a run that never recorded
+	// its result.
+	CodeExecutionUnknown = "EXECUTION_UNKNOWN"
 )
 
 // errorDetails explain the stored error codes to the agent (get_call_status).
@@ -75,13 +88,58 @@ var errorDetails = map[string]string{
 		"it did not run",
 }
 
+// statusDetails explain the states an agent can't read from the fields alone.
+var statusDetails = map[string]string{
+	StatusExecuting: "approved and running now; poll again",
+	StatusExecutionUnknown: "approved, but the gateway stopped before it recorded what the tool did, so the outcome " +
+		"is unknown. It will not be retried; check the target system. A person can re-request it as a new call",
+	StatusWithdrawn: "withdrawn by the agent before anyone decided; it never ran",
+}
+
 var (
 	ErrNotFound = errors.New("no such held call")
-	// ErrDecided: the call is no longer pending (approved, rejected or expired).
+	// ErrDecided: the call is no longer pending (approved, rejected, expired,
+	// withdrawn, or past that).
 	ErrDecided = errors.New("held call already decided")
 	// ErrUnavailable: approving would run a tool the agent no longer holds.
 	ErrUnavailable = errors.New("tool no longer granted or available")
+	// ErrSelfApproval: the policy for this tool needs someone other than the
+	// person who created the agent.
+	ErrSelfApproval = errors.New("the agent's creator may not approve this call")
+	// ErrNotRetryable: only a call whose outcome is unknown can be re-requested.
+	ErrNotRetryable = errors.New("only a call whose outcome is unknown can be re-requested")
 )
+
+// Decider is the person deciding a call: the human token's subject, and the
+// name and email from its claims, stored for display.
+type Decider struct {
+	ID    string
+	Name  string
+	Email string
+	// Person is who the decider acts for when that isn't ID: the creator of
+	// the admin API key deciding (auth.Principal.Person). The self-approval
+	// check compares it with the agent's creator.
+	Person string
+}
+
+// person is who the self-approval check compares with the agent's creator.
+func (d Decider) person() string {
+	if d.Person != "" {
+		return d.Person
+	}
+	return d.ID
+}
+
+// Label is how the audit log names the decider: the name, else the email,
+// else the id.
+func (d Decider) Label() string {
+	for _, v := range []string{d.Name, d.Email} {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return d.ID
+}
 
 // Call is a held call as the admin API returns it. Args are exact: the person
 // deciding sees precisely what will run.
@@ -89,21 +147,44 @@ type Call struct {
 	ID               string          `json:"call_id"`
 	AgentID          string          `json:"agent_id"`
 	AgentName        *string         `json:"agent_name"`
+	AgentCreatedBy   *string         `json:"agent_created_by"`
 	Tool             string          `json:"tool"`
+	ToolDescription  string          `json:"tool_description"`
+	ToolRisk         string          `json:"tool_risk"`
 	Args             json.RawMessage `json:"args"`
 	TraceID          *string         `json:"trace_id"`
+	TraceURL         *string         `json:"trace_url"`
+	Caller           json.RawMessage `json:"caller"`
 	RequestedAuditID *int64          `json:"requested_audit_id"`
-	Status           string          `json:"status"`
-	DecidedBy        *string         `json:"decided_by"`
-	DecidedAt        *time.Time      `json:"decided_at"`
-	Reason           *string         `json:"reason"`
-	ExecutedAt       *time.Time      `json:"executed_at"`
-	Result           json.RawMessage `json:"result"`
-	Error            *string         `json:"error"`
-	RequestedAt      time.Time       `json:"requested_at"`
-	ExpiresAt        time.Time       `json:"expires_at"`
-	seq              int64
-	tenant           string
+	// Status is the effective state: a pending call past its expiry reads
+	// expired even before the expirer has written it.
+	Status             string          `json:"status"`
+	DecidedBy          *string         `json:"decided_by"`
+	DecidedByName      *string         `json:"decided_by_name"`
+	DecidedByEmail     *string         `json:"decided_by_email"`
+	DecidedAt          *time.Time      `json:"decided_at"`
+	Reason             *string         `json:"reason"`
+	ExecutionStartedAt *time.Time      `json:"execution_started_at"`
+	ExecutedAt         *time.Time      `json:"executed_at"`
+	Result             json.RawMessage `json:"result"`
+	Error              *string         `json:"error"`
+	RequestedAt        time.Time       `json:"requested_at"`
+	ExpiresAt          time.Time       `json:"expires_at"`
+	// RetryOf is the call this one re-requests; RetriedAs its newest re-request.
+	RetryOf   *string `json:"retry_of"`
+	RetriedAs *string `json:"retried_as"`
+	// SelfApprovalBlocked is per caller, set by the API (never stored): this
+	// pending call was made by the caller's own agent and the workspace
+	// requires another admin, so Approve would be refused. The web app
+	// disables the button up front with the reason.
+	SelfApprovalBlocked bool `json:"self_approval_blocked"`
+	seq                 int64
+	tenant              string
+}
+
+// Notifier announces a change in the transaction that makes it (notify.Service).
+type Notifier interface {
+	Enqueue(ctx context.Context, tx pgx.Tx, event string, c notify.Call) error
 }
 
 type Service struct {
@@ -112,9 +193,14 @@ type Service struct {
 	grants   pipeline.GrantChecker
 	ttl      time.Duration
 	log      *slog.Logger
+	notifier Notifier
+	policies *Policies
 	// beforeExecute runs between the decision's commit and the execution's
 	// check (tests use it to commit a revoke in exactly that gap).
 	beforeExecute func()
+	// duringExecute runs after the call is marked executing and before the
+	// tool starts (tests use it to stop the run there, as a crash would).
+	duringExecute func()
 }
 
 func New(pool *pgxpool.Pool, registry *tools.Registry, grants pipeline.GrantChecker, ttl time.Duration, log *slog.Logger) *Service {
@@ -123,6 +209,13 @@ func New(pool *pgxpool.Pool, registry *tools.Registry, grants pipeline.GrantChec
 	}
 	return &Service{pool: pool, registry: registry, grants: grants, ttl: ttl, log: log}
 }
+
+// SetNotifier makes every hold, decision, expiry and withdrawal enqueue its
+// notifications in its own transaction.
+func (s *Service) SetNotifier(n Notifier) { s.notifier = n }
+
+// SetPolicies makes Decide enforce require_distinct_from_creator.
+func (s *Service) SetPolicies(p *Policies) { s.policies = p }
 
 var _ pipeline.Holder = (*Service)(nil)
 
@@ -151,37 +244,61 @@ func Canonical(args json.RawMessage) (json.RawMessage, string, error) {
 	return canon, hex.EncodeToString(sum[:]), nil
 }
 
-// Hold parks a high-risk call (pipeline stage 6).
+func nullable(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
+func nullJSON(v json.RawMessage) any {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
+}
+
+// Hold parks a call (pipeline stage 6).
 func (s *Service) Hold(ctx context.Context, r pipeline.HoldRequest) (pipeline.Hold, error) {
 	canon, hash, err := Canonical(r.Args)
 	if err != nil {
 		return pipeline.Hold{}, err
 	}
-	var trace *string
-	if r.TraceID != "" {
-		trace = &r.TraceID
+	ttl := s.ttl
+	if r.TTL > 0 {
+		ttl = r.TTL
 	}
-	// Three tries: between the insert that found a pending twin and the read
-	// of that twin, a person may have decided it. Then a fresh hold is right.
+	// Three tries: between the insert that found a twin and the read of that
+	// twin, a person may have decided it. Then a fresh hold is right.
 	for range 3 {
-		// An expired twin must not block a fresh hold.
-		if _, err := s.pool.Exec(ctx, `
-			UPDATE tool_calls SET status = 'expired', decided_at = now()
-			WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4
-			  AND status = 'pending' AND expires_at <= now()`,
+		if r.IdempotencyKey != "" {
+			h, found, err := s.byIdempotencyKey(ctx, r, hash)
+			if err != nil || found {
+				return h, err
+			}
+		}
+		// An expired twin must not block a fresh hold: expire it now, with
+		// its audit row, rather than wait for the expirer.
+		if _, err := s.expire(ctx, ` AND tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4`,
 			r.Tenant, r.AgentID, r.Tool, hash); err != nil {
 			return pipeline.Hold{}, fmt.Errorf("hold: expire: %w", err)
 		}
-		h := pipeline.Hold{Created: true}
+		h := pipeline.Hold{Created: true, Status: StatusPending}
 		err := s.pool.QueryRow(ctx, `
-			INSERT INTO tool_calls (tenant_id, agent_id, tool_name, args, args_hash, trace_id, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, now() + $7::double precision * interval '1 millisecond')
+			INSERT INTO tool_calls (tenant_id, agent_id, tool_name, args, args_hash, trace_id, trace_url, caller,
+				idempotency_key, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + $10::double precision * interval '1 millisecond')
 			ON CONFLICT (tenant_id, agent_id, tool_name, args_hash) WHERE status = 'pending' DO NOTHING
 			RETURNING id, expires_at`,
-			r.Tenant, r.AgentID, r.Tool, canon, hash, trace, float64(s.ttl.Milliseconds()),
+			r.Tenant, r.AgentID, r.Tool, canon, hash, nullable(r.TraceID), nullable(r.TraceURL), nullJSON(r.Caller),
+			nullable(r.IdempotencyKey), float64(ttl.Milliseconds()),
 		).Scan(&h.CallID, &h.ExpiresAt)
 		if err == nil {
 			return h, nil
+		}
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "tool_calls_idempotency" {
+			continue // a concurrent send with the same key won; read it next round
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return pipeline.Hold{}, fmt.Errorf("hold: insert: %w", err)
@@ -203,14 +320,57 @@ func (s *Service) Hold(ctx context.Context, r pipeline.HoldRequest) (pipeline.Ho
 	return pipeline.Hold{}, errors.New("hold: identical call kept changing state")
 }
 
+// byIdempotencyKey finds the agent's call with r's key. The same key with a
+// different tool or arguments is a conflict, not a new call.
+func (s *Service) byIdempotencyKey(ctx context.Context, r pipeline.HoldRequest, hash string) (pipeline.Hold, bool, error) {
+	var h pipeline.Hold
+	var tool, gotHash string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, expires_at, tool_name, args_hash, `+effectiveStatus("tool_calls")+`
+		FROM tool_calls WHERE tenant_id = $1 AND agent_id = $2::uuid AND idempotency_key = $3`,
+		r.Tenant, r.AgentID, r.IdempotencyKey).Scan(&h.CallID, &h.ExpiresAt, &tool, &gotHash, &h.Status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return h, false, nil
+	}
+	if err != nil {
+		return h, false, fmt.Errorf("hold: idempotency key: %w", err)
+	}
+	if tool != r.Tool || gotHash != hash {
+		return h, true, pipeline.ErrIdempotencyConflict
+	}
+	return h, true, nil
+}
+
+// LinkAudit records the request's audit row on the call, once, and with it
+// announces the hold: a call is "held" for the inbox and the channels only
+// once its request is in the log.
 func (s *Service) LinkAudit(ctx context.Context, tenant, callID string, auditID int64) error {
 	if !ValidID(callID) {
 		return ErrNotFound
 	}
-	_, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
 		UPDATE tool_calls SET requested_audit_id = $3
 		WHERE id = $1::uuid AND tenant_id = $2 AND requested_audit_id IS NULL`, callID, tenant, auditID)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		c, err := s.get(ctx, tx, tenant, callID)
+		if err != nil {
+			return err
+		}
+		if c.Status == StatusPending {
+			if err := s.announce(ctx, tx, notify.EventHeld, c); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 var _ pipeline.HoldCanceler = (*Service)(nil)
@@ -233,28 +393,30 @@ func (s *Service) CancelHold(ctx context.Context, tenant, callID, reason string)
 	return nil
 }
 
-// expireDue marks the tenant's overdue pending calls expired. Lazy expiry:
-// it runs before every read and decision, so nobody sees a stale "pending".
-func (s *Service) expireDue(ctx context.Context, tenant string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE tool_calls SET status = 'expired', decided_at = now()
-		WHERE tenant_id = $1 AND status = 'pending' AND expires_at <= now()`, tenant)
-	if err != nil {
-		return fmt.Errorf("expire held calls: %w", err)
-	}
-	return nil
+// effectiveStatus is the call's status as a reader should see it: a pending
+// call whose time is up is expired, whether or not the expirer has run.
+func effectiveStatus(alias string) string {
+	return `CASE WHEN ` + alias + `.status = 'pending' AND ` + alias + `.expires_at <= now() THEN 'expired' ELSE ` +
+		alias + `.status END`
 }
 
-const callColumns = `c.id, c.seq, c.tenant_id, c.agent_id, a.name, c.tool_name, c.args, c.trace_id, c.requested_audit_id,
-	c.status, c.decided_by, c.decided_at, c.reason, c.executed_at, c.result, c.error, c.created_at, c.expires_at`
+// agent_created_by is the person behind the agent (store.AgentCreatorSQL):
+// for an agent made with an admin API key, the key's creator.
+const callColumns = `c.id, c.seq, c.tenant_id, c.agent_id, a.name, ` + store.AgentCreatorSQL + `, c.tool_name, c.args, c.trace_id,
+	c.trace_url, c.caller, c.requested_audit_id, ` + `CASE WHEN c.status = 'pending' AND c.expires_at <= now() THEN 'expired' ELSE c.status END` + `,
+	c.decided_by, c.decided_by_name, c.decided_by_email, c.decided_at, c.reason, c.execution_started_at, c.executed_at,
+	c.result, c.error, c.created_at, c.expires_at, c.retry_of,
+	(SELECT r.id FROM tool_calls r WHERE r.retry_of = c.id AND r.tenant_id = c.tenant_id ORDER BY r.seq DESC LIMIT 1)`
 
 const callFrom = ` FROM tool_calls c LEFT JOIN agents a ON a.id = c.agent_id AND a.tenant_id = c.tenant_id`
 
-func scanCall(row pgx.Row) (Call, error) {
+func (s *Service) scanCall(row pgx.Row) (Call, error) {
 	var c Call
-	var args, result []byte
-	err := row.Scan(&c.ID, &c.seq, &c.tenant, &c.AgentID, &c.AgentName, &c.Tool, &args, &c.TraceID, &c.RequestedAuditID,
-		&c.Status, &c.DecidedBy, &c.DecidedAt, &c.Reason, &c.ExecutedAt, &result, &c.Error, &c.RequestedAt, &c.ExpiresAt)
+	var args, result, caller []byte
+	err := row.Scan(&c.ID, &c.seq, &c.tenant, &c.AgentID, &c.AgentName, &c.AgentCreatedBy, &c.Tool, &args, &c.TraceID,
+		&c.TraceURL, &caller, &c.RequestedAuditID, &c.Status, &c.DecidedBy, &c.DecidedByName, &c.DecidedByEmail,
+		&c.DecidedAt, &c.Reason, &c.ExecutionStartedAt, &c.ExecutedAt, &result, &c.Error, &c.RequestedAt, &c.ExpiresAt,
+		&c.RetryOf, &c.RetriedAs)
 	if err != nil {
 		return c, err
 	}
@@ -262,18 +424,37 @@ func scanCall(row pgx.Row) (Call, error) {
 	if len(result) > 0 {
 		c.Result = result
 	}
+	if len(caller) > 0 {
+		c.Caller = caller
+	}
+	if c.Status == StatusExpired && c.DecidedAt == nil {
+		at := c.ExpiresAt
+		c.DecidedAt = &at
+	}
+	if s.registry != nil {
+		if e, ok := s.registry.Get(c.Tool); ok {
+			c.ToolDescription, c.ToolRisk = e.Description, e.Risk
+		}
+	}
 	return c, nil
 }
 
-// Filter for List. Status is one of the four statuses, "decided" (anything
-// but pending) or "" for all.
+// Filter for List. Status is one of the statuses, "decided" (anything that
+// is no longer waiting) or "" for all. AgentID and Tool narrow it further.
 type Filter struct {
-	Status string
-	Cursor int64
-	Limit  int
+	Status  string
+	AgentID string
+	Tool    string
+	Cursor  int64
+	Limit   int
 }
 
 var ErrBadFilter = errors.New("bad filter")
+
+const (
+	isPending = `(c.status = 'pending' AND c.expires_at > now())`
+	isExpired = `(c.status = 'expired' OR (c.status = 'pending' AND c.expires_at <= now()))`
+)
 
 // List reads one tenant's held calls, newest first, keyset-paginated, and the
 // number still pending.
@@ -281,35 +462,48 @@ func (s *Service) List(ctx context.Context, tenant string, f Filter) (calls []Ca
 	if tenant == "" {
 		return nil, "", 0, store.ErrNoTenant
 	}
-	if err := s.expireDue(ctx, tenant); err != nil {
-		return nil, "", 0, err
-	}
 	limit := f.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	where := `c.tenant_id = $1`
+	where := []string{`c.tenant_id = $1`}
+	args := []any{tenant}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		where = append(where, strings.ReplaceAll(cond, "?", "$"+strconv.Itoa(len(args))))
+	}
 	switch f.Status {
 	case "":
 	case "decided":
-		where += ` AND c.status <> 'pending'`
-	case StatusPending, StatusApproved, StatusRejected, StatusExpired:
-		where += ` AND c.status = '` + f.Status + `'`
+		where = append(where, `NOT `+isPending)
+	case StatusPending:
+		where = append(where, isPending)
+	case StatusExpired:
+		where = append(where, isExpired)
+	case StatusApproved, StatusRejected, StatusWithdrawn, StatusExecuting, StatusExecutionUnknown:
+		add(`c.status = ?`, f.Status)
 	default:
 		return nil, "", 0, ErrBadFilter
 	}
-	args := []any{tenant}
+	if f.AgentID != "" {
+		if !ValidID(f.AgentID) {
+			return []Call{}, "", 0, s.countInto(ctx, tenant, &pending)
+		}
+		add(`c.agent_id = ?::uuid`, f.AgentID)
+	}
+	if f.Tool != "" {
+		add(`c.tool_name = ?`, f.Tool)
+	}
 	if f.Cursor > 0 {
-		args = append(args, f.Cursor)
-		where += ` AND c.seq < $` + strconv.Itoa(len(args))
+		add(`c.seq < ?`, f.Cursor)
 	}
 	args = append(args, limit+1)
-	rows, err := s.pool.Query(ctx, `SELECT `+callColumns+callFrom+` WHERE `+where+
+	rows, err := s.pool.Query(ctx, `SELECT `+callColumns+callFrom+` WHERE `+strings.Join(where, " AND ")+
 		` ORDER BY c.seq DESC LIMIT $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("list held calls: %w", err)
 	}
-	calls, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Call, error) { return scanCall(r) })
+	calls, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Call, error) { return s.scanCall(r) })
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("list held calls: %w", err)
 	}
@@ -317,11 +511,45 @@ func (s *Service) List(ctx context.Context, tenant string, f Filter) (calls []Ca
 		calls = calls[:limit]
 		next = strconv.FormatInt(calls[len(calls)-1].seq, 10)
 	}
-	if err := s.pool.QueryRow(ctx,
-		`SELECT count(*) FROM tool_calls WHERE tenant_id = $1 AND status = 'pending'`, tenant).Scan(&pending); err != nil {
-		return nil, "", 0, fmt.Errorf("count held calls: %w", err)
+	if err := s.countInto(ctx, tenant, &pending); err != nil {
+		return nil, "", 0, err
 	}
 	return calls, next, pending, nil
+}
+
+func (s *Service) countInto(ctx context.Context, tenant string, n *int) error {
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM tool_calls WHERE tenant_id = $1 AND status = 'pending' AND expires_at > now()`,
+		tenant).Scan(n); err != nil {
+		return fmt.Errorf("count held calls: %w", err)
+	}
+	return nil
+}
+
+// Count is the inbox at a glance: how many calls wait, the newest, and when
+// the next one expires. Cheap enough to poll every few seconds.
+type Count struct {
+	Pending           int        `json:"pending_count"`
+	NewestCallID      *string    `json:"newest_call_id"`
+	NewestRequestedAt *time.Time `json:"newest_requested_at"`
+	NextExpiresAt     *time.Time `json:"next_expires_at"`
+}
+
+func (s *Service) Count(ctx context.Context, tenant string) (Count, error) {
+	if tenant == "" {
+		return Count{}, store.ErrNoTenant
+	}
+	var c Count
+	err := s.pool.QueryRow(ctx, `
+		SELECT count(*), max(created_at), min(expires_at),
+			(SELECT id::text FROM tool_calls n WHERE n.tenant_id = $1 AND n.status = 'pending' AND n.expires_at > now()
+			 ORDER BY n.seq DESC LIMIT 1)
+		FROM tool_calls WHERE tenant_id = $1 AND status = 'pending' AND expires_at > now()`,
+		tenant).Scan(&c.Pending, &c.NewestRequestedAt, &c.NextExpiresAt, &c.NewestCallID)
+	if err != nil {
+		return Count{}, fmt.Errorf("count held calls: %w", err)
+	}
+	return c, nil
 }
 
 // Get reads one held call of the tenant.
@@ -332,35 +560,33 @@ func (s *Service) Get(ctx context.Context, tenant, id string) (Call, error) {
 	if !ValidID(id) {
 		return Call{}, ErrNotFound
 	}
-	if err := s.expireDue(ctx, tenant); err != nil {
-		return Call{}, err
-	}
-	return s.get(ctx, tenant, id)
+	return s.get(ctx, s.pool, tenant, id)
 }
 
-func (s *Service) get(ctx context.Context, tenant, id string) (Call, error) {
-	c, err := scanCall(s.pool.QueryRow(ctx, `SELECT `+callColumns+callFrom+` WHERE c.id = $1::uuid AND c.tenant_id = $2`, id, tenant))
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s *Service) get(ctx context.Context, q querier, tenant, id string) (Call, error) {
+	c, err := s.scanCall(q.QueryRow(ctx, `SELECT `+callColumns+callFrom+` WHERE c.id = $1::uuid AND c.tenant_id = $2`, id, tenant))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Call{}, ErrNotFound
 	}
 	return c, err
 }
 
-// Decide approves or rejects a pending call, exactly once. by is the person
-// (the human token's subject). On approve the stored call runs before Decide
-// returns, and the returned Call carries its result. A call that is no longer
-// pending comes back with ErrDecided and its current state.
-func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, by, reason string) (Call, error) {
+// Decide approves or rejects a pending call, exactly once. On approve the
+// stored call runs before Decide returns, and the returned Call carries its
+// result. A call that is no longer pending comes back with ErrDecided and its
+// current state.
+func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, by Decider, reason string) (Call, error) {
 	if tenant == "" {
 		return Call{}, store.ErrNoTenant
 	}
 	if !ValidID(id) {
 		return Call{}, ErrNotFound
 	}
-	if err := s.expireDue(ctx, tenant); err != nil {
-		return Call{}, err
-	}
-	current, err := s.get(ctx, tenant, id)
+	current, err := s.get(ctx, s.pool, tenant, id)
 	if err != nil {
 		return Call{}, err
 	}
@@ -382,17 +608,16 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 		if !granted {
 			return current, ErrUnavailable
 		}
+		if err := s.checkSelfApproval(ctx, current, by); err != nil {
+			return current, err
+		}
 	}
 
 	status, code := StatusRejected, pipeline.Rejected
 	if approve {
 		status, code = StatusApproved, pipeline.Approved
 	}
-	var why *string
-	if reason != "" {
-		why = &reason
-	}
-	// The decision and its audit row commit together, or not at all.
+	// The decision, its audit row and its notifications commit together.
 	ctx = context.WithoutCancel(ctx)
 	start := time.Now()
 	tx, err := s.pool.Begin(ctx)
@@ -423,16 +648,15 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 	}
 	var won bool
 	err = tx.QueryRow(ctx, `
-		UPDATE tool_calls SET status = $3, decided_by = $4, decided_at = now(), reason = $5
+		UPDATE tool_calls SET status = $3, decided_by = $4, decided_by_name = $5, decided_by_email = $6,
+			decided_at = now(), reason = $7
 		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'pending' AND expires_at > now()
-		RETURNING true`, id, tenant, status, by, why).Scan(&won)
+		RETURNING true`, id, tenant, status, by.ID, nullable(clip(by.Name, 200)), nullable(clip(by.Email, 200)),
+		nullable(reason)).Scan(&won)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Someone else decided first, or it expired a moment ago.
 		_ = tx.Rollback(ctx)
-		if err := s.expireDue(ctx, tenant); err != nil {
-			return Call{}, err
-		}
-		now, err := s.get(ctx, tenant, id)
+		now, err := s.get(ctx, s.pool, tenant, id)
 		if err != nil {
 			return Call{}, err
 		}
@@ -441,14 +665,21 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 	if err != nil {
 		return Call{}, fmt.Errorf("decide: %w", err)
 	}
-	decisionReason := status + " by " + by
+	decisionReason := status + " by " + by.Label()
 	if reason != "" {
 		decisionReason += ": " + reason
 	}
-	ev := s.event(current, string(code), "approval", decisionReason, by)
+	ev := s.event(current, string(code), "approval", decisionReason, by.ID, by.Label())
 	ev.StageUS = map[string]int64{"approval": time.Since(start).Microseconds()}
 	ev.TotalUS = ev.StageUS["approval"]
 	if _, err := audit.WriteWith(ctx, tx, ev); err != nil {
+		return Call{}, err
+	}
+	decided, err := s.get(ctx, tx, tenant, id)
+	if err != nil {
+		return Call{}, err
+	}
+	if err := s.announce(ctx, tx, notify.EventDecided, decided); err != nil {
 		return Call{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -461,30 +692,70 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 		}
 		if err := s.execute(ctx, current, by); err != nil {
 			s.log.Error("approved call executed but its result was not recorded", "error", err, "call_id", id)
-			c, _ := s.get(ctx, tenant, id)
+			c, _ := s.get(ctx, s.pool, tenant, id)
 			return c, fmt.Errorf("record execution: %w", err)
 		}
 	}
-	return s.get(ctx, tenant, id)
+	return s.get(ctx, s.pool, tenant, id)
 }
 
+// checkSelfApproval refuses an approval by the agent's creator when the
+// tool's policy requires a second person, unless the workspace allows
+// self-approval (workspace_settings.allow_self_approval).
+func (s *Service) checkSelfApproval(ctx context.Context, c Call, by Decider) error {
+	if s.policies == nil || c.AgentCreatedBy == nil || *c.AgentCreatedBy != by.person() {
+		return nil
+	}
+	need, err := s.policies.RequireDistinct(ctx, c.tenant, c.Tool, c.AgentID)
+	if err != nil || !need {
+		return err
+	}
+	var allowSelf bool
+	err = s.pool.QueryRow(ctx, `SELECT allow_self_approval FROM workspace_settings WHERE tenant_id = $1`, c.tenant).Scan(&allowSelf)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("workspace settings: %w", err)
+	}
+	if allowSelf {
+		return nil
+	}
+	return ErrSelfApproval
+}
+
+func clip(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// errRunTaken: the call was no longer approved-and-unstarted when its run
+// was due (the sweeper settled it first).
+var errRunTaken = errors.New("approved call was settled before it could run")
+
 // execute runs the stored call once and records the outcome once. It is only
-// reached by the one Decide that moved the row to approved. A crash between
-// that commit and this record leaves an approved call with no executed_at:
-// it is never run again automatically (at most once, ADR-006).
-func (s *Service) execute(ctx context.Context, c Call, by string) error {
+// reached by the one Decide that moved the row to approved. The call is
+// marked executing, in the same transaction as the last grant check, before
+// the tool starts; a crash after that leaves it executing, and the sweeper
+// settles it as execution_unknown. It is never run again automatically (at
+// most once, ADR-006).
+func (s *Service) execute(ctx context.Context, c Call, by Decider) error {
 	start := time.Now()
-	if why, err := s.stillAllowed(ctx, c); err != nil {
+	why, groups, err := s.startRun(ctx, c)
+	if err != nil {
 		return err
 	} else if why != "" {
 		return s.recordRevoked(ctx, c, by, why, time.Since(start).Microseconds())
+	}
+	if s.duringExecute != nil {
+		s.duringExecute()
 	}
 	var (
 		result  json.RawMessage
 		errCode *string
 		runErr  error
 		code    = pipeline.Allowed
-		reason  = "executed after approval by " + by
+		reason  = "executed after approval by " + by.Label()
 	)
 	entry, ok := s.registry.Get(c.Tool)
 	if !ok {
@@ -492,12 +763,15 @@ func (s *Service) execute(ctx context.Context, c Call, by string) error {
 		errCode, runErr, code, reason = &e, errors.New("tool no longer available"), pipeline.Error, "tool unavailable at execution"
 	} else {
 		runCtx, cancel := context.WithTimeout(tools.WithCaller(ctx, c.AgentID), executeTimeout)
-		out, err := entry.Run(runCtx, retrieval.Scope{Tenant: c.tenant}, c.Args)
+		out, err, crashed := runGuarded(runCtx, entry, retrieval.Scope{Tenant: c.tenant, Groups: groups}, c)
 		cancel()
 		switch {
+		case crashed:
+			// The tool may have acted before it crashed: say so, don't guess.
+			return s.settleUnknown(ctx, c, "the tool crashed while it ran (approved by "+by.Label()+")", err)
 		case errors.Is(err, tools.ErrNotFound):
 			e := codeNotFound
-			errCode, runErr, reason = &e, err, "executed after approval by "+by+": not found"
+			errCode, runErr, reason = &e, err, "executed after approval by "+by.Label()+": not found"
 		case err != nil:
 			e := codeInternal
 			errCode, runErr, code, reason = &e, err, pipeline.Error, "tool failed after approval"
@@ -513,16 +787,16 @@ func (s *Service) execute(ctx context.Context, c Call, by string) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	tag, err := tx.Exec(ctx, `
-		UPDATE tool_calls SET executed_at = now(), result = $3, error = $4
-		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'approved' AND executed_at IS NULL`,
+		UPDATE tool_calls SET status = 'approved', executed_at = now(), result = $3, error = $4
+		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'executing' AND executed_at IS NULL`,
 		c.ID, c.tenant, result, errCode)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("execution already recorded")
+		return errors.New("execution already recorded, or settled as unknown")
 	}
-	ev := s.event(c, string(code), "execute", reason, by)
+	ev := s.event(c, string(code), "execute", reason, by.ID, by.Label())
 	if runErr != nil {
 		msg := runErr.Error()
 		ev.Error = &msg
@@ -535,9 +809,21 @@ func (s *Service) execute(ctx context.Context, c Call, by string) error {
 	return tx.Commit(ctx)
 }
 
-// stillAllowed checks, right before the approved call runs, that the agent is
-// still active and still holds an enabled grant for the tool. It returns why
-// not ("" when it may run).
+// runGuarded runs the tool and turns a panic into crashed=true.
+func runGuarded(ctx context.Context, entry *tools.Entry, scope retrieval.Scope, c Call) (out any, err error, crashed bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err, crashed = nil, fmt.Errorf("tool panicked: %v", r), true
+		}
+	}()
+	out, err = entry.Run(ctx, scope, c.Args)
+	return out, err, false
+}
+
+// startRun checks, right before the approved call runs, that the agent is
+// still active and still holds an enabled grant for the tool, and if so marks
+// the call executing in the same transaction. It returns why not ("" when it
+// may run).
 //
 // The check reads the grant, tool and agent rows FOR SHARE, like the one in
 // Decide. Revoking an agent and disabling a tool UPDATE those rows and
@@ -553,25 +839,36 @@ func (s *Service) execute(ctx context.Context, c Call, by string) error {
 // that one run: a started tool can't be cancelled. The window is from this
 // commit to the end of the run (milliseconds for the built-in tools, at most
 // executeTimeout).
-func (s *Service) stillAllowed(ctx context.Context, c Call) (string, error) {
+func (s *Service) startRun(ctx context.Context, c Call) (string, []string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var one int
+	// The agent's groups, read under the same lock: the approved call sees
+	// exactly the documents the agent itself could see at stage 2.
+	var groups []string
 	err = tx.QueryRow(ctx, `
-		SELECT 1 FROM grants g
+		SELECT coalesce(a.groups, '{}') FROM grants g
 			JOIN tools t ON t.name = g.tool_name
 			JOIN agents a ON a.id = g.agent_id
 		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND g.tool_name = $3
 			AND t.enabled AND a.revoked_at IS NULL
-		FOR SHARE OF g, t, a`, c.tenant, c.AgentID, c.Tool).Scan(&one)
+		FOR SHARE OF g, t, a`, c.tenant, c.AgentID, c.Tool).Scan(&groups)
 	if err == nil {
-		return "", tx.Commit(ctx)
+		tag, err := tx.Exec(ctx, `
+			UPDATE tool_calls SET status = 'executing', execution_started_at = now()
+			WHERE id = $1::uuid AND tenant_id = $2 AND status = 'approved' AND executed_at IS NULL`, c.ID, c.tenant)
+		if err != nil {
+			return "", nil, fmt.Errorf("mark executing: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return "", nil, errRunTaken
+		}
+		return "", groups, tx.Commit(ctx)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return "", fmt.Errorf("execution grant check: %w", err)
+		return "", nil, fmt.Errorf("execution grant check: %w", err)
 	}
 	// Which one went, for the audit reason. Read without locks: the answer
 	// is already "do not run".
@@ -584,17 +881,17 @@ func (s *Service) stillAllowed(ctx context.Context, c Call) (string, error) {
 		c.tenant, c.AgentID, c.Tool).Scan(&revoked, &granted, &enabled)
 	switch {
 	case err != nil:
-		return "", fmt.Errorf("execution grant check: %w", err)
+		return "", nil, fmt.Errorf("execution grant check: %w", err)
 	case revoked:
-		return "agent revoked before execution", nil
+		return "agent revoked before execution", nil, nil
 	case !granted:
-		return "grant removed before execution", nil
+		return "grant removed before execution", nil, nil
 	case !enabled:
-		return "tool disabled before execution", nil
+		return "tool disabled before execution", nil, nil
 	default:
 		// Back between the two reads (a re-grant): still refuse. The person
 		// approved under the old grant, and the call was stopped once.
-		return "grant changed before execution", nil
+		return "grant changed before execution", nil, nil
 	}
 }
 
@@ -603,7 +900,7 @@ func (s *Service) stillAllowed(ctx context.Context, c Call) (string, error) {
 // no result, and the execution audit row is DENIED at stage execute, the same
 // code stage 3 gives a call without a grant. The person's APPROVED row stays
 // as it is; this row says why nothing ran.
-func (s *Service) recordRevoked(ctx context.Context, c Call, by, why string, us int64) error {
+func (s *Service) recordRevoked(ctx context.Context, c Call, by Decider, why string, us int64) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -620,7 +917,7 @@ func (s *Service) recordRevoked(ctx context.Context, c Call, by, why string, us 
 	if tag.RowsAffected() != 1 {
 		return errors.New("execution already recorded")
 	}
-	ev := s.event(c, string(pipeline.Denied), "execute", why+" (approved by "+by+"; did not run)", by)
+	ev := s.event(c, string(pipeline.Denied), "execute", why+" (approved by "+by.Label()+"; did not run)", by.ID, by.Label())
 	ev.Error = &code
 	ev.StageUS = map[string]int64{"execute": us}
 	ev.TotalUS = us
@@ -630,7 +927,9 @@ func (s *Service) recordRevoked(ctx context.Context, c Call, by, why string, us 
 	return tx.Commit(ctx)
 }
 
-func (s *Service) event(c Call, decision, stage, reason, actor string) audit.Event {
+// event is an audit row about call c. actorName is "" for rows no person
+// wrote (expiry, the sweeper).
+func (s *Service) event(c Call, decision, stage, reason, actor, actorName string) audit.Event {
 	callID := c.ID
 	e := audit.Event{
 		TenantID: c.tenant,
@@ -641,10 +940,58 @@ func (s *Service) event(c Call, decision, stage, reason, actor string) audit.Eve
 		Stage:    stage,
 		Reason:   &reason,
 		TraceID:  c.TraceID,
+		TraceURL: c.TraceURL,
+		Caller:   c.Caller,
 		CallID:   &callID,
-		Actor:    &actor,
+		StageUS:  map[string]int64{},
+	}
+	if actor != "" {
+		e.Actor = &actor
+	}
+	if actorName != "" && actorName != actor {
+		e.ActorName = &actorName
 	}
 	return e
+}
+
+// announce enqueues event's notifications for c in tx (no notifier: none).
+func (s *Service) announce(ctx context.Context, tx pgx.Tx, event string, c Call) error {
+	if s.notifier == nil {
+		return nil
+	}
+	return s.notifier.Enqueue(ctx, tx, event, c.notification())
+}
+
+func (c Call) notification() notify.Call {
+	n := notify.Call{
+		ID: c.ID, Tenant: c.tenant, AgentID: c.AgentID, Tool: c.Tool, Status: c.Status,
+		Args: audit.Redact(c.Args), RequestedAt: c.RequestedAt, ExpiresAt: c.ExpiresAt, DecidedAt: c.DecidedAt,
+		Caller: c.Caller, Executed: c.ExecutedAt != nil,
+	}
+	if c.AgentName != nil {
+		n.AgentName = *c.AgentName
+	}
+	if c.TraceID != nil {
+		n.TraceID = *c.TraceID
+	}
+	if c.TraceURL != nil {
+		n.TraceURL = *c.TraceURL
+	}
+	if c.Reason != nil {
+		n.Reason = *c.Reason
+	}
+	switch {
+	case c.DecidedByName != nil:
+		n.DecidedBy = *c.DecidedByName
+	case c.DecidedByEmail != nil:
+		n.DecidedBy = *c.DecidedByEmail
+	case c.DecidedBy != nil:
+		n.DecidedBy = *c.DecidedBy
+	}
+	if c.Error != nil {
+		n.Error = *c.Error
+	}
+	return n
 }
 
 func capResult(v any) json.RawMessage {
@@ -656,81 +1003,4 @@ func capResult(v any) json.RawMessage {
 		b, _ = json.Marshal(map[string]any{"_truncated": true, "_bytes": len(b)})
 	}
 	return b
-}
-
-// StatusView is what get_call_status returns to the agent that made the call.
-// No decided_by: who approved is the workspace's business, not the agent's.
-type StatusView struct {
-	CallID   string          `json:"call_id"`
-	Tool     string          `json:"tool"`
-	Status   string          `json:"status"`
-	Executed bool            `json:"executed"`
-	Result   json.RawMessage `json:"result"`
-	Error    *string         `json:"error"`
-	// ErrorDetail says what Error means, e.g. that a REVOKED call never ran.
-	ErrorDetail *string    `json:"error_detail"`
-	Reason      *string    `json:"reason"`
-	RequestedAt time.Time  `json:"requested_at"`
-	ExpiresAt   time.Time  `json:"expires_at"`
-	DecidedAt   *time.Time `json:"decided_at"`
-	ExecutedAt  *time.Time `json:"executed_at"`
-}
-
-// StatusTool is get_call_status, a system tool every agent has. It reads only
-// the caller's own held calls in the caller's tenant: anything else, including
-// another agent's call in the same tenant, is "not found".
-func (s *Service) StatusTool() tools.Func {
-	return func(ctx context.Context, scope retrieval.Scope, raw json.RawMessage) (any, error) {
-		agent := tools.Caller(ctx)
-		if scope.Tenant == "" || agent == "" {
-			return nil, retrieval.ErrNoTenant
-		}
-		var args struct {
-			CallID string `json:"call_id"`
-		}
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return nil, err
-		}
-		if !ValidID(args.CallID) || !ValidID(agent) {
-			return nil, tools.ErrNotFound
-		}
-		if err := s.expireDue(ctx, scope.Tenant); err != nil {
-			return nil, err
-		}
-		var v StatusView
-		var result []byte
-		err := s.pool.QueryRow(ctx, `
-			SELECT id, tool_name, status, executed_at IS NOT NULL, result, error, reason, created_at, expires_at, decided_at, executed_at
-			FROM tool_calls WHERE id = $1::uuid AND tenant_id = $2 AND agent_id = $3::uuid`,
-			args.CallID, scope.Tenant, agent,
-		).Scan(&v.CallID, &v.Tool, &v.Status, &v.Executed, &result, &v.Error, &v.Reason, &v.RequestedAt, &v.ExpiresAt,
-			&v.DecidedAt, &v.ExecutedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, tools.ErrNotFound
-		}
-		if err != nil {
-			return nil, err
-		}
-		if len(result) > 0 {
-			v.Result = result
-		}
-		if v.Error != nil {
-			if d, ok := errorDetails[*v.Error]; ok {
-				v.ErrorDetail = &d
-			}
-		}
-		return v, nil
-	}
-}
-
-// StatusToolDef is get_call_status's registry entry (code only, no table row).
-var StatusToolDef = store.Tool{
-	Name: "get_call_status",
-	Description: "Status of a call this agent made that was held for human approval (PENDING_APPROVAL). " +
-		"Returns pending, approved, rejected or expired; once an approved call has run, its stored result " +
-		"or error (REVOKED: the agent lost access after the approval and the call did not run). " +
-		"Only the agent that made the call can read it.",
-	InputSchema: json.RawMessage(`{"type":"object","properties":{"call_id":{"type":"string","minLength":36,"maxLength":36}},` +
-		`"required":["call_id"],"additionalProperties":false}`),
-	Risk: "low",
 }

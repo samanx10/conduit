@@ -8,7 +8,8 @@
     "start": "next start --port 3001",
     "lint": "eslint",
     "test": "node --experimental-strip-types --no-warnings --test \"lib/**/*.test.ts\"",
-    "auth:migrate": "auth migrate --config lib/auth.ts -y"
+    "auth:migrate": "auth migrate --config lib/auth.ts -y",
+    "workspaces:migrate": "node --experimental-strip-types --no-warnings scripts/migrate-workspaces.ts"
   },
   "dependencies": {
     "better-auth": "1.7.27",

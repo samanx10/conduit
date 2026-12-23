@@ -56,7 +56,7 @@ function EmailSignIn({ next }: { next: string }) {
     setError(null);
     setUnverified(null);
     // callbackURL is where the fresh confirmation link lands if the email isn't verified yet.
-    const { data, error } = await authClient.signIn.email({ email, password, callbackURL: VERIFY_EMAIL_CALLBACK });
+    const { error } = await authClient.signIn.email({ email, password, callbackURL: VERIFY_EMAIL_CALLBACK });
     if (error) {
       setPending(false);
       if (error.code === "EMAIL_NOT_VERIFIED") {
@@ -66,9 +66,9 @@ function EmailSignIn({ next }: { next: string }) {
       setError(formErrorMessage(error, "Couldn't sign you in. Try again."));
       return;
     }
-    // Pending stays set while the next page loads.
-    const workspaceId = (data?.user as { workspaceId?: string | null } | undefined)?.workspaceId;
-    router.replace(workspaceId ? next : "/onboarding");
+    // Pending stays set while the next page loads. /app sends someone with no
+    // workspace yet to their open invitation or to onboarding.
+    router.replace(next);
   }
 
   return (

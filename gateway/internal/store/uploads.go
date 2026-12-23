@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Queued is what an upload returns: the new document and its ingest job.
@@ -26,6 +29,39 @@ type ErrQuota struct{ Reason string }
 
 func (e ErrQuota) Error() string { return e.Reason }
 
+// Upload is one stored file to queue for ingestion.
+type Upload struct {
+	Tenant    string
+	Title     string
+	SourceURI string
+	Mime      string
+	Size      int64
+	// SHA256 is the hex SHA-256 of the stored bytes; empty skips the
+	// duplicate check (fixtures).
+	SHA256 string
+	// CreatedBy is the uploader's subject.
+	CreatedBy string
+	// ACL limits the document to these teams; empty means everyone in the
+	// workspace. Already validated with CleanACL.
+	ACL []string
+}
+
+// ErrDuplicate means the tenant already holds a document with these exact
+// bytes. Nothing was queued; the caller deletes what it stored.
+type ErrDuplicate struct {
+	ID     string   `json:"id"`
+	Title  string   `json:"title"`
+	Status string   `json:"status"`
+	ACL    []string `json:"-"`
+}
+
+// VisibleTo says whether a caller with these groups may see the duplicate.
+func (e ErrDuplicate) VisibleTo(groups []string) bool {
+	return len(e.ACL) == 0 || CheckReachable(e.ACL, groups) == nil
+}
+
+func (e ErrDuplicate) Error() string { return "already uploaded as " + e.Title }
+
 // EnqueueDocument writes the document row and its ingest job in one
 // transaction, so there is never a document without a job (stuck pending
 // forever) or a job without a document. The tenant row is created on first
@@ -36,9 +72,20 @@ func (e ErrQuota) Error() string { return e.Reason }
 // see room for one more file. The usage is summed from documents rather than
 // kept in a counter, so it can't drift, and a deleted document frees its
 // share as soon as the delete commits.
-func (s *Store) EnqueueDocument(ctx context.Context, tenant, title, sourceURI, mime string, size int64, quota Quota) (Queued, error) {
-	if tenant == "" {
+//
+// The duplicate check runs first, under the same lock: the same bytes
+// uploaded twice (or by two people at once) give ErrDuplicate naming the
+// first document, never a second set of chunks, and never a quota refusal
+// for a file the workspace already has. The unique index on
+// (tenant_id, content_sha256) is the backstop.
+func (s *Store) EnqueueDocument(ctx context.Context, up Upload, quota Quota) (Queued, error) {
+	if up.Tenant == "" {
 		return Queued{}, fmt.Errorf("enqueue: no tenant")
+	}
+	tenant := up.Tenant
+	acl := up.ACL
+	if acl == nil {
+		acl = []string{}
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -53,6 +100,14 @@ func (s *Store) EnqueueDocument(ctx context.Context, tenant, title, sourceURI, m
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenant); err != nil {
 		return Queued{}, fmt.Errorf("enqueue lock tenant: %w", err)
 	}
+	if up.SHA256 != "" {
+		if dup, err := duplicateOf(ctx, tx, tenant, up.SHA256); err != nil || dup != nil {
+			if err != nil {
+				return Queued{}, err
+			}
+			return Queued{}, *dup
+		}
+	}
 	var count int
 	var used int64
 	if err := tx.QueryRow(ctx,
@@ -60,25 +115,46 @@ func (s *Store) EnqueueDocument(ctx context.Context, tenant, title, sourceURI, m
 		tenant).Scan(&count, &used); err != nil {
 		return Queued{}, fmt.Errorf("enqueue usage: %w", err)
 	}
-	if err := quota.check(count, used, size); err != nil {
+	if err := quota.check(count, used, up.Size); err != nil {
 		return Queued{}, err
 	}
 
-	q := Queued{Title: title, Status: "pending", JobStatus: "queued"}
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO documents (tenant_id, title, source_uri, mime, status, size_bytes)
-		VALUES ($1, $2, $3, $4, 'pending', $5)
-		RETURNING id`, tenant, title, sourceURI, mime, size).Scan(&q.DocumentID); err != nil {
+	q := Queued{Title: up.Title, Status: "pending", JobStatus: "queued"}
+	err = tx.QueryRow(ctx, `
+		INSERT INTO documents (tenant_id, title, source_uri, mime, status, size_bytes, content_sha256, created_by, acl)
+		VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)
+		RETURNING id`, tenant, up.Title, up.SourceURI, up.Mime, up.Size,
+		nullIfEmpty(up.SHA256), nullIfEmpty(up.CreatedBy), acl).Scan(&q.DocumentID)
+	if err != nil {
 		return Queued{}, fmt.Errorf("enqueue document: %w", err)
 	}
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO ingest_jobs (document_id) VALUES ($1) RETURNING id`, q.DocumentID).Scan(&q.JobID); err != nil {
+		`INSERT INTO ingest_jobs (document_id, requested_by) VALUES ($1, $2) RETURNING id`,
+		q.DocumentID, nullIfEmpty(up.CreatedBy)).Scan(&q.JobID); err != nil {
 		return Queued{}, fmt.Errorf("enqueue job: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Queued{}, err
 	}
 	return q, nil
+}
+
+// duplicateOf is the tenant's document holding these bytes, if any. It looks
+// at every document in the tenant, restricted ones included: one copy per
+// workspace holds even when the uploader can't open the first one. ACL comes
+// back with it so the handler names the document only to someone who can.
+func duplicateOf(ctx context.Context, tx pgx.Tx, tenant, sha string) (*ErrDuplicate, error) {
+	var d ErrDuplicate
+	err := tx.QueryRow(ctx, `
+		SELECT id, title, status, acl FROM documents
+		WHERE tenant_id = $1 AND content_sha256 = $2`, tenant, sha).Scan(&d.ID, &d.Title, &d.Status, &d.ACL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("enqueue duplicate check: %w", err)
+	}
+	return &d, nil
 }
 
 func (q Quota) check(count int, used, size int64) error {

@@ -1,0 +1,33 @@
+[project]
+name = "conduit-embedder"
+version = "0.1.0"
+description = "Conduit's local embeddings sidecar: an OpenAI-compatible /v1/embeddings over ONNX Runtime"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "numpy>=2.2",
+    "onnxruntime>=1.22",
+    "tokenizers>=0.21,<1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "pyright>=1.1.390",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.pyright]
+include = ["embedder", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"

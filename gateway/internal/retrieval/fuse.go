@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -228,6 +229,11 @@ type Debug struct {
 	// Reranked is null when no reranker is configured (the default).
 	Reranked []RankedHit `json:"reranked"`
 	Reranker string      `json:"reranker"`
+	// Space is the tenant's embedding space the vector column came from.
+	Space string `json:"space"`
+	// Degraded is true when the query could not be embedded: the vector
+	// column is empty and fused is the keyword ranking alone.
+	Degraded bool `json:"degraded"`
 }
 
 // Debug runs both channels once through the tenant + ACL filter and returns
@@ -237,7 +243,13 @@ func (r *Repository) Debug(ctx context.Context, scope Scope, q Query) (Debug, er
 		return Debug{}, ErrNoTenant
 	}
 	limit := clampLimit(q.Limit)
-	vec, kw, err := r.channels(ctx, scope, q.Text, max(limit, candidatesPerChannel))
+	n := max(limit, candidatesPerChannel)
+	vec, space, err := r.vectorChannel(ctx, scope, q.Text, n)
+	if err != nil && !errors.Is(err, ErrVectorUnavailable) {
+		return Debug{}, err
+	}
+	degraded := err != nil
+	kw, err := r.keyword(ctx, scope, q.Text, n)
 	if err != nil {
 		return Debug{}, err
 	}
@@ -250,6 +262,8 @@ func (r *Repository) Debug(ctx context.Context, scope Scope, q Query) (Debug, er
 		Keyword:      ranked(truncate(kw, limit)),
 		Fused:        ranked(truncate(fused, limit)),
 		Reranker:     "off",
+		Space:        space.Name,
+		Degraded:     degraded,
 	}
 	if r.reranker != nil {
 		re, err := r.reranker.Rerank(ctx, q.Text, truncate(fused, limit))

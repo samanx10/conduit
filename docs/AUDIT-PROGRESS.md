@@ -1,5 +1,9 @@
 # Audit remediation progress
 
+Two audits: the Phase 6 implementation audit ([AUDIT.md](AUDIT.md), CD-*), first below, and the Phase 8 product audit ([phase-8/AUDIT.md](phase-8/AUDIT.md), CUX/CPR/CBE/XDX), at the end.
+
+## Phase 6 audit
+
 _2026-12-23. Tracks [AUDIT.md](AUDIT.md) (main through 7e99468). Fixed on `phase-6` (54c85f8) and `phase-7`, both merged into main._
 
 **No deployment validation; local tests only.** Every "Fixed" row was checked with the tests named, against local Postgres and Redis and, for the black-box cases, a real gateway binary started by the eval harness. Nothing here has run on a hosted stack.
@@ -55,3 +59,88 @@ States: **Fixed (phase-6)** or **Fixed (phase-7)**, **Partly fixed** (what is le
 **Phase 7** (2026-12-23) closed the six that were open: CD-013, CD-005, CD-015, CD-016, CD-014 with CD-026, and CD-017. Migrations 00080 (refusal summaries), 00090 (deletion trace and outbox, size column, tenant turns) and 00100 (runtime roles, granting every table including those). The full check passed on a fresh database with migrations as the owner, a reset and re-run, the worker draining as `conduit_ingest_login` and the eval harness running the gateway as `conduit_gateway_login`.
 
 **Not run here:** `docker compose --profile full up` and CI's images job (image builds need the keychain over SSH; compose was checked with `docker compose config -q`), and the GCP scripts. Nothing has run on a hosted stack.
+
+## Phase 8 audit
+
+_2026-12-24. Tracks [phase-8/AUDIT.md](phase-8/AUDIT.md), the Conduit (C-*) and cross-product (XDX-*) findings. Fixed on `phase-8/w1` to `phase-8/w5` and `phase-8/w9`, merged on `phase-8/merge`; the plan is [phase-8/PLAN.md](phase-8/PLAN.md) and what was left is [phase-8/LEFTOVERS.md](phase-8/LEFTOVERS.md). Tracebase-only findings (TUX/TPR/TBE) are tracked in Tracebase's own file._
+
+**Local tests only, as above.** The merged branch passed the full check on a fresh database (gateway race tests, ingest, embedder, evals on both embedding spaces, web lint, types, tests and build). Browser passes were made per workstream before the merge, not on the merged app. "dup" rows were fixed with the finding they duplicate.
+
+| Finding | State | Change |
+| --- | --- | --- |
+| CUX-01, CPR-03 | Fixed (W4) | "Load sample documents" in onboarding and the empty Documents page queues a `sample_load` job; the worker expands the acme corpus into the workspace with progress and a redirect |
+| CUX-02, CBE-02, CPR-04 | Fixed (W2) | Per-agent MCP keys (`cak_`, 90 days, revocable) on `/mcp/key`; path-suffixed RFC 9728/8414 metadata for `/mcp`; snippets with no curl+jq. Origin-level discovery deliberately not served (ADR-010) |
+| CUX-03, CBE-05, CPR-05 | Fixed (W2) | Presets and grants in the create request, `PUT /v1/agents/{id}/grants`, `POST /v1/grants/batch`, Test connection |
+| CUX-04 | Fixed (W2) | Connect tabs for Claude Code, Cursor, Claude Desktop, Tracebase, curl and PowerShell |
+| CUX-05, CPR-07, XDX-06 | Fixed (W3) | Polling inbox with a nav badge and tab title, "N new" pill, countdown; webhook, Slack and email channels through an outbox |
+| CUX-06, CPR-01 | Fixed (W1) | Better Auth organizations: owner, admin, member; invitations, roles, removal, transfer, workspace switcher |
+| CUX-07 | Fixed (W1, all) | `DemoLock` disables write controls with a sign-up link; demo banner; the gateway still 403s |
+| CUX-08 | Fixed (W1) | `ApiProblem` split by status (403 role, 404, 409, 429, 5xx) with Retry and a reference id |
+| CUX-09, CPR-13 | Fixed (W3) | Audit filters (call_id, actor, since/until presets), linked ids, CSV/NDJSON export |
+| CUX-10, CPR-09 | Fixed (W3) | Decisions store the person's name and email ("You" for yourself) |
+| CUX-11 | Fixed (W3) | Tool description, risk and effect line on cards; result toast with a View link |
+| CUX-12 | Fixed (W3) | j/k/a/r keys, bulk reject with a reason, agent and tool filters |
+| CUX-13, CPR-23 | Fixed (W2) | Confirm before granting a high-risk tool; unavailable tools disabled with a reason; tool detail with its schema |
+| CUX-14 | Fixed (W2) | Grants filter, sticky first column, row and column menus |
+| CUX-15, CPR-06, CBE-16, XDX-11 | Fixed (W2) | Rotate (same id and grants, 10 min overlap), rename, description; last seen and 24 h counts; hide revoked; `TENANT_MAX_AGENTS`; `seed-agent` rotates instead of revoke+create |
+| CUX-16 | Fixed (W2) | Secret dialog with an acknowledgement, copy, `.env` download and a leave guard |
+| CUX-17, CPR-12 | Fixed (W4) | Several files by picker or drag and drop, per-file progress, inline 409/429, quota above the table |
+| CUX-18 | Fixed (W4) | Paged list with status chips and title search; document detail page |
+| CUX-19 | Fixed (W4) | Clear asks first; `POST /v1/settings/model-key/test`, run after Save |
+| CUX-20, CPR-17 | Fixed (W1) | Rename, usage against caps, owner-only delete workspace |
+| CUX-21 | Fixed (W1) | Overview "Get set up" checklist from live data and 24 h tiles |
+| CUX-22 | Fixed (W4) | Ask starters and empty state; Retrieval `?q=` and `?doc=` |
+| CUX-23 | Fixed (W3) | Live toggle, export, agent Activity link |
+| CUX-24 | Fixed (W2) | Last token and last call times, 24 h allowed/denied counts |
+| CUX-25 | Fixed (W1) | `error.tsx` and `loading.tsx` inside the shell; header breadcrumb |
+| CUX-26 | Fixed (W1, W3, W4) | `RefreshWhileActive` and `FilteredList` used; stale "Day N" and STUB comments gone |
+| CUX-27, XDX-24 | Fixed (W1, W2, W3, W9) | Plainer copy ("workspace", not "tenant"); `docs/GLOSSARY.md` shared with Tracebase |
+| CPR-02, CBE-06 | **Deferred** | Tenant HTTP tools (00125, `/v1/tools` writes) not started; the upstream MCP proxy was already deferred. The catalog is still the four built-in tools |
+| CPR-08 | Fixed (W3) | `approval_policies` (tool, optional agent, allow/hold/deny, TTL, second person), cached at stage 6; 409 `SELF_APPROVAL` |
+| CPR-10 | Fixed (W2, merge) | `agents.groups` in the retrieval scope at stage 2 and for approved runs; the web picks them from the workspace's groups and refuses unknown ones |
+| CPR-11, CBE-19 | Fixed (W1, W4) | Teams as groups in the JWT `groups` claim; "Visible to" on upload (the caller's teams); `PATCH /v1/documents/{id}/acl` (admin) lists every workspace team and refuses a list that locks the caller out |
+| CPR-14 | Fixed (W3) | Per-workspace retention, `migrate prune-audit` as the owner, `audit_prunes` |
+| CPR-15 | Fixed (W1, final fixes) | Admin API keys (`cdk_`, read/write/admin), refused on `/mcp`. After review: stored as SHA-256 (argon2id checks of older keys capped at 4 at once), capped at the creator's current role, and bound by the self-approval checks as their creator |
+| CPR-16 | Fixed (W2) | The sample directory is opt-in (`is_sample`, tagged results, Settings → Sample data) |
+| CPR-18 | Fixed (W3) | `executing` stamped before the run; a sweeper settles crashes as `execution_unknown` (terminal); Re-request. Verified by Go tests, not by killing a live gateway |
+| CPR-19 | Fixed (W4) | `GET /v1/documents/deletions` and a Deleted tab |
+| CPR-20 | Fixed (W3) | Ring of the last 10 refusal samples on each summary row |
+| CPR-21 | Fixed (W4) | PDF headings from the outline or fonts, with fixtures |
+| CPR-22 | Fixed (W5), partly | Local leaf-ir embeddings: vector recall@5 0.750 → 1.000, unanswerable refused 13/18 → 18/18. **Left:** 15/32 false refusals at the calibrated gate (in-sample) |
+| CPR-24 | Fixed (W2) | Test connection (token, tools/list, optional search) on the dialog and each row |
+| CPR-25 | **Deferred** | Per-agent and per-tool rate limits |
+| CBE-03 | Fixed (W4) | Extraction in a child process under `INGEST_JOB_TIMEOUT_SECONDS`; a per-job budget stops the heartbeat |
+| CBE-04 | Fixed (W5) | `hnsw.iterative_scan = relaxed_order`, `ef_search` 100, per-space partial HNSW; starvation test |
+| CBE-07 | Fixed (W1, W3) | `admin_events` (00110) written in the same transaction as each change; "Admin changes" view |
+| CBE-08 | Fixed (W3) | Background expirer with `EXPIRED` audit rows and `call.expired` notifications; expiry computed in reads |
+| CBE-09 | Fixed (W1, W3, final fixes) | Least role per route (`TestRouteRoleTable`, `TestRouteRoleMatrix`); approve is admin; self-approval guard, which since the review also covers admin API keys and agents a key made, and the inbox disables Approve up front |
+| CBE-10 | Fixed (W4) | Keyset paging with totals and quota usage |
+| CBE-11 | Fixed (W1, W4), partly | `X-Request-Id`, request-scoped logs, Prometheus `/metrics`, JSON worker logs. **Left:** OpenTelemetry export |
+| CBE-12 | Fixed (W1, W5) | `/livez`; `/readyz` checks DB, signing keys, Redis and the embedder (degraded, still ready) |
+| CBE-13 | Fixed (W1) | Pool limits, 5 s statement and 2 s lock timeouts |
+| CBE-14 | Fixed (W4) | Reconnect with backoff, SIGTERM hand-back without using an attempt, owner refused without `CONDUIT_DEV=1` |
+| CBE-15, XDX-12 | Fixed (W2; W9 on the Tracebase side) | `OAUTH_IP_RATE_PER_MINUTE` 300, charged only by failed attempts |
+| CBE-17 | Fixed (W2) | Optional `CONDUIT_SECRET_PEPPER`: HMAC-SHA256 for new secrets, rehash on login (ADR-010) |
+| CBE-18 | Fixed (W3), partly | Indexes (00141) and retention. **Left:** monthly partitioning |
+| CBE-20 | Fixed (W4) | `content_sha256` dedupe (200 with `duplicate_of`); `POST /v1/documents/{id}/reingest` |
+| CBE-21 | Partly fixed (W2) | Add or remove the sample directory; no list or import of directory rows |
+| CBE-22 | Fixed (W1) | Recover middleware (500 with the id); a panic in a stage is an audited `ERROR`. A panic inside an approved run's execution returns 500 without its own audit row |
+| CBE-23, XDX-23 | Fixed (W2; specs in the version hash on the Tracebase side) | `retry_after_ms`, `destructiveHint`, `_meta` `conduit/risk` and `conduit/approval` |
+| CBE-24 | Fixed (W1, W4) | Strict config without `CONDUIT_DEV=1` in the gateway and the worker |
+| CBE-25 | Fixed (W3, W4) | Deletion trace readable, refusal ring, decided_by name |
+| CBE-01 | Refuted | See the audit's Refuted section |
+| XDX-01 | Fixed (W2, W9) | Tracebase preset with a `conduit-connect:v1:` connection string and "Open in Tracebase" |
+| XDX-03 | Fixed (W2, merge) | Snippets from `GATEWAY_PUBLIC_URL`, never the request; compose sets it to `http://localhost:8001` |
+| XDX-04 | Fixed (W4, W9) | The sample corpus loads self-serve, so INV-5512 exists in a new workspace |
+| XDX-05 | Fixed (W3; W9 calls it from Tracebase) | `withdraw_call`; a withdrawn call can't be approved |
+| XDX-07 | Fixed (W3) | `trace_url` and `caller` stored and shown; "Open run in Tracebase" |
+| XDX-14 | Fixed (W3) | Repeated `get_call_status` polls collapsed; system tools hidden by default |
+| XDX-18 | Fixed (W9), not yet run on GitHub | `mint-dev-token`, golden MCP exchanges in `contracts/mcp/`, the joint workflow in Tracebase |
+| XDX-19 | Fixed (merge) | README: `ingest.seed` usage, the Tracebase link claim, roles and embeddings rows; `scripts/docs-lint.sh` in CI |
+| XDX-20 | Fixed (W4) | In-app hints no longer assume a source checkout (dev-only hints behind `NODE_ENV=development`) |
+| XDX-25 | **Deferred** | Shared UI kit and cross-navigation beyond the Tracebase links |
+| XDX-02, XDX-08, XDX-09, XDX-10, XDX-13, XDX-15, XDX-16, XDX-17, XDX-21, XDX-22 | Tracebase side | Fixed or tracked in Tracebase's AUDIT-PROGRESS |
+
+**Found after the merge** (QA pass and code review, no audit id; details in [phase-8/LEFTOVERS.md](phase-8/LEFTOVERS.md) C-L38 to C-L50): fixed are the empty demo workspace on a fresh compose stack, file-name titles for the sample documents, Approve enabled for the agent's creator, admin API keys approving their creator's agents' calls, the worker holding the tenant row through embedding calls, restricted titles in the admin change log, the gateway's missing retry grant on `reembed_jobs`, unbounded argon2id checks for a known key id, demoted admins keeping admin keys, DNS rebinding of the worker's BYOK check, and `ingest.reembed` needing INSERT on `tenants`. Not done: a pass with a real MCP client and real notification delivery.
+
+**Also left from Phase 8** (no finding id): migration `00210` (dropping `chunks.embedding`) not written; BYOK embedding gates are placeholders; email notifications have no rate limit; deploy/gcp would not start a Phase 8 gateway (no `REDIS_URL` or signing key). All in [phase-8/LEFTOVERS.md](phase-8/LEFTOVERS.md).

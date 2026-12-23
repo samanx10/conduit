@@ -125,7 +125,7 @@ func TestCancelHold(t *testing.T) {
 	if c.Status != approvals.StatusExpired || c.Reason == nil || *c.Reason != "audit unavailable" {
 		t.Fatalf("withdrawn call: %s %v", c.Status, c.Reason)
 	}
-	if _, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, "u1", ""); !errors.Is(err, approvals.ErrDecided) {
+	if _, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, approvals.Decider{ID: "u1"}, ""); !errors.Is(err, approvals.ErrDecided) {
 		t.Fatalf("approve withdrawn call: %v", err)
 	}
 	// The agent's retry gets a fresh hold.
@@ -160,7 +160,7 @@ func TestRevokeDuringApprovalWins(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, "u1", "")
+		_, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, approvals.Decider{ID: "u1"}, "")
 		done <- err
 	}()
 	// Wait (up to 3 s) for the decision to queue behind the revoke's row lock.
@@ -232,7 +232,7 @@ func TestRevokeAfterApprovalStopsTheRun(t *testing.T) {
 					}
 				}()
 			})
-			c, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, "u1", "")
+			c, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, approvals.Decider{ID: "u1"}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -262,7 +262,7 @@ func TestRevokeAfterApprovalStopsTheRun(t *testing.T) {
 				t.Fatalf("get_call_status: %+v", v)
 			}
 			// Settled once: nothing can run it later.
-			if _, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, "u2", ""); !errors.Is(err, approvals.ErrDecided) {
+			if _, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, approvals.Decider{ID: "u2"}, ""); !errors.Is(err, approvals.ErrDecided) {
 				t.Fatalf("second approve: %v", err)
 			}
 		})

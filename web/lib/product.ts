@@ -2,8 +2,8 @@
  * Product-specific values for the shared auth kit. This is the only kit file that
  * differs between Tracebase and Conduit; everything else is copied verbatim.
  *
- * This auth is for humans (admin and chat UI). Machine clients (agents) use
- * client-credentials JWTs, built separately (Day 5).
+ * This auth is for people (the admin app). Agents use client-credentials
+ * tokens issued by the gateway itself (/oauth/token), never these.
  */
 export const product = {
   name: "Conduit",
@@ -18,7 +18,7 @@ export const product = {
   onboarding: {
     nameStep: {
       title: "Name your workspace",
-      description: "A workspace is one tenant: its documents, tool grants, approvals and audit log.",
+      description: "A workspace holds your documents, agents, approvals and audit log. You can invite teammates once it exists.",
       placeholder: "Acme support",
     },
     sampleStep: {

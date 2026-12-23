@@ -1,6 +1,8 @@
 # Local development and self-hosting on one machine. Credentials here are not
 # secrets: a real deployment passes its own through the environment.
-# pgvector image because Conduit's retrieval needs the vector extension.
+# pgvector image because Conduit's retrieval needs the vector extension, pinned:
+# the per-tenant vector search relies on hnsw.iterative_scan (pgvector >= 0.8,
+# ADR-009), and the halfvec type and its HNSW index.
 #
 # Database logins (migration 00100, docs/DEPLOYMENT.md): `conduit` is the
 # bootstrap superuser and owns the tables; only migrate and auth-migrate use it.
@@ -12,7 +14,7 @@
 # WEB_DB_PASSWORD (URL-safe characters only: they go into connection URLs).
 services:
   db:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:1.0.0-pg17
     environment:
       POSTGRES_USER: conduit
       POSTGRES_PASSWORD: conduit
@@ -27,8 +29,8 @@ services:
       timeout: 3s
       retries: 20
 
-  # Rate limits (pipeline stage 5). Not used until the MCP pipeline lands;
-  # running it now keeps one compose file for the whole stack.
+  # Rate limits (pipeline stage 5, the token endpoint, uploads). The gateway
+  # needs it: without Redis /readyz is 503 and rate-limited calls fail closed.
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
@@ -74,6 +76,39 @@ services:
       s3:
         condition: service_healthy
 
+  # Local semantic embeddings (embedder/, ADR-009): MongoDB/mdbr-leaf-ir behind
+  # an OpenAI-compatible POST /v1/embeddings. The model files are baked into the
+  # image at a pinned revision and checked by sha256, so it needs no network at
+  # run time. Part of the full profile; to run only it next to a gateway and
+  # worker started from source:
+  #   docker compose --profile embed up -d --build embedder
+  #   EMBEDDER_URL=http://127.0.0.1:18090 (gateway and worker)
+  # Published on loopback only. If it stops, search keeps working keyword-only
+  # (responses say "degraded") and the worker waits to embed new documents.
+  embedder:
+    profiles: [full, embed]
+    build: ./embedder
+    image: conduit-embedder
+    environment:
+      EMBEDDER_MODELS: leaf-ir
+      EMBEDDER_THREADS: "2"
+      EMBEDDER_CONCURRENCY: "2"
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "127.0.0.1:18090:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    restart: on-failure
+
   # The whole stack in containers: `docker compose --profile full up --build`.
   # Plain `docker compose up` still starts only db and redis. The full profile
   # creates Better Auth's tables itself (`auth-migrate`, below) before the web
@@ -109,6 +144,10 @@ services:
     command: ["/usr/local/bin/migrate", "-dir", "/migrations", "-logins", "up"]
     environment:
       MIGRATE_DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      # New workspaces search with the local embedder; existing ones keep their
+      # space until re-embedded (python -m ingest.reembed, ADR-009).
+      # hashing-v1 runs without the embedder.
+      EMBEDDING_DEFAULT_SPACE: ${EMBEDDING_DEFAULT_SPACE:-leaf-ir-768}
       GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:-conduit-gateway-dev}
       INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD:-conduit-ingest-dev}
       WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:-conduit-web-dev}
@@ -129,12 +168,32 @@ services:
       AUTH_JWKS_URL: http://web:3001/api/auth/jwks
       AUTH_ISSUER: ${WEB_URL:-http://localhost:3001}
       CORS_ORIGINS: ${WEB_URL:-http://localhost:3001}
-      # Agent tokens (/oauth/token, /mcp): a base64 Ed25519 seed, or
-      # CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1 for a throwaway key. Neither: 503.
+      # Agent tokens (/oauth/token, /mcp): a base64 Ed25519 seed. Without one
+      # the compose default is a throwaway key (agent tokens stop working when
+      # the gateway restarts; MCP keys and client secrets keep working). The
+      # gateway refuses to start with neither (strict config).
       CONDUIT_AGENT_SIGNING_KEY: ${CONDUIT_AGENT_SIGNING_KEY:-}
-      CONDUIT_DEV_EPHEMERAL_AGENT_KEY: ${CONDUIT_DEV_EPHEMERAL_AGENT_KEY:-}
+      CONDUIT_DEV_EPHEMERAL_AGENT_KEY: ${CONDUIT_DEV_EPHEMERAL_AGENT_KEY:-1}
+      # Where agents reach this gateway and where people open the web app:
+      # every connect snippet, connection string and /.well-known document
+      # uses these, never the compose-internal names.
+      GATEWAY_PUBLIC_URL: ${GATEWAY_PUBLIC_URL:-http://localhost:8001}
+      CONDUIT_WEB_URL: ${WEB_URL:-http://localhost:3001}
+      # Base64, at least 32 bytes: new client secrets are HMAC-SHA256 with it
+      # (ADR-010). Unset: argon2id.
+      CONDUIT_SECRET_PEPPER: ${CONDUIT_SECRET_PEPPER:-}
+      # Notifications for held calls: links point at the web app; with no mail
+      # provider, email channels print to this container's log.
+      WEB_PUBLIC_URL: ${WEB_URL:-http://localhost:3001}
+      EMAIL_LOG_ONLY: ${EMAIL_LOG_ONLY:-1}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
       # Seals workspaces' model keys (BYOK). Unset: answers use the offline fake.
       CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:-}
+      # Query embeddings (ADR-009). The gateway starts without the embedder and
+      # searches keyword-only until it answers.
+      EMBEDDER_URL: ${EMBEDDER_URL:-http://embedder:8090}
+      ALLOW_BYOK_EMBEDDINGS: ${ALLOW_BYOK_EMBEDDINGS:-true}
       UPLOAD_DIR: /data/uploads
       STORAGE: ${STORAGE:-local}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://s3:8333}
@@ -158,6 +217,9 @@ services:
       s3-init:
         condition: service_completed_successfully
         required: false
+      # Started is enough: the gateway degrades while the embedder loads.
+      embedder:
+        condition: service_started
       # The gateway fetches the web app's JWKS once at startup and backs off
       # for minutes after a failure, so wait for a JWKS that answers.
       web:
@@ -172,8 +234,16 @@ services:
     # --drain default is for hosts that run the worker as a one-shot job.
     command: ["python", "-m", "ingest.worker"]
     group_add: ["65532"]
+    # On SIGTERM the worker finishes or hands back its job within
+    # INGEST_SHUTDOWN_GRACE_SECONDS (8 s); give it that before SIGKILL.
+    stop_grace_period: 15s
     environment:
       DATABASE_URL: postgres://conduit_ingest_login:${INGEST_DB_PASSWORD:-conduit-ingest-dev}@db:5432/conduit
+      # Document embeddings (ADR-009); the same key as the gateway opens a
+      # workspace's own provider key (BYOK spaces).
+      EMBEDDER_URL: ${EMBEDDER_URL:-http://embedder:8090}
+      CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:-}
+      ALLOW_BYOK_EMBEDDINGS: ${ALLOW_BYOK_EMBEDDINGS:-true}
       # Read-side settings for s3:// URIs; unused for local paths.
       S3_ENDPOINT: ${S3_ENDPOINT:-http://s3:8333}
       S3_REGION: ${S3_REGION:-us-east-1}
@@ -187,7 +257,27 @@ services:
         condition: service_completed_successfully
       uploads-init:
         condition: service_completed_successfully
+      # Jobs would only back off while it loads.
+      embedder:
+        condition: service_healthy
     restart: on-failure
+
+  # The demo workspace's documents: "Continue as demo" (and the landing page's
+  # "Run the demo") opens the read-only `acme` workspace, which only has
+  # documents once they are seeded. One shot, after the migrations, as the
+  # owner (it creates the tenant row; the worker's login can't). --if-empty
+  # leaves acme alone once it has documents, so restarts don't re-ingest it.
+  # The worker above then ingests what this queued.
+  seed:
+    profiles: [full]
+    build: ./ingest
+    image: conduit-ingest
+    command: ["python", "-m", "ingest.seed", "--tenant", "acme", "--if-empty"]
+    environment:
+      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
   # Better Auth's tables. The runtime image is standalone and has no CLI, so this
   # runs from the web build stage (same Dockerfile, cached layers). It is DDL,
@@ -220,6 +310,8 @@ services:
       BETTER_AUTH_URL: ${WEB_URL:-http://localhost:3001}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-local-compose-only-not-a-secret-0000000000}
       API_URL: http://gateway:8080
+      # The "Open in Tracebase" link on agents made from the Tracebase preset.
+      TRACEBASE_WEB_URL: ${TRACEBASE_WEB_URL:-http://localhost:3002}
       # No mail provider by default: verification and reset links go to this
       # container's log (`docker compose logs web`). Local use only; the app
       # refuses it on a public https origin. Set both of these to send mail.

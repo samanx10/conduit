@@ -1,0 +1,1720 @@
+{
+ "hashing-v1": {
+  "corpus": "acme",
+  "space": "hashing-v1",
+  "date": "2026-12-24",
+  "machine": "Darwin arm64",
+  "answerable": 32,
+  "channels": {
+   "vector": {
+    "recall@5": 0.75,
+    "mrr": 0.633
+   },
+   "keyword": {
+    "recall@5": 0.906,
+    "mrr": 0.786
+   },
+   "hybrid": {
+    "recall@5": 0.906,
+    "mrr": 0.742
+   }
+  },
+  "per_question": {
+   "q1": {
+    "vector": 2,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q2": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q3": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q4": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q5": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q6": {
+    "vector": null,
+    "keyword": 4,
+    "hybrid": 2
+   },
+   "q7": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q8": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q9": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q10": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q11": {
+    "vector": null,
+    "keyword": 4,
+    "hybrid": 4
+   },
+   "q12": {
+    "vector": null,
+    "keyword": null,
+    "hybrid": null
+   },
+   "q13": {
+    "vector": 4,
+    "keyword": 2,
+    "hybrid": 2
+   },
+   "q14": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 4
+   },
+   "q15": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q16": {
+    "vector": null,
+    "keyword": 1,
+    "hybrid": 3
+   },
+   "q17": {
+    "vector": null,
+    "keyword": 3,
+    "hybrid": 4
+   },
+   "q18": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q19": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q20": {
+    "vector": 3,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q21": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q22": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q23": {
+    "vector": 2,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q24": {
+    "vector": null,
+    "keyword": null,
+    "hybrid": null
+   },
+   "q25": {
+    "vector": 3,
+    "keyword": 3,
+    "hybrid": 3
+   },
+   "q26": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q27": {
+    "vector": null,
+    "keyword": null,
+    "hybrid": null
+   },
+   "q28": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q29": {
+    "vector": 3,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q30": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q31": {
+    "vector": null,
+    "keyword": 2,
+    "hybrid": 3
+   },
+   "q32": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   }
+  },
+  "acl": [
+   {
+    "id": "a1",
+    "text": "What is the salary range for band E4?",
+    "failures": []
+   },
+   {
+    "id": "a2",
+    "text": "When does the 2027 merit increase take effect?",
+    "failures": []
+   },
+   {
+    "id": "a3",
+    "text": "How do equity refresh grants vest?",
+    "failures": []
+   },
+   {
+    "id": "a4",
+    "text": "What is the codename for live security incidents?",
+    "failures": []
+   },
+   {
+    "id": "a5",
+    "text": "Should a compromised host be powered off during containment?",
+    "failures": []
+   }
+  ],
+  "acl_pass": 5,
+  "unanswerable": [
+   {
+    "id": "u1",
+    "text": "What is the parental leave policy in Germany?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.25506624214555673,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u2",
+    "text": "Which cafeteria serves vegan lunch on Fridays?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.1961854322982195,
+    "coverage": 0,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u3",
+    "text": "What is the stock ticker symbol of our parent company?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.21577217349766298,
+    "coverage": 0.2,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u4",
+    "text": "How many vacation days does a new employee get per year?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.22170735602267555,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u5",
+    "text": "What is the nightly limit for hotel rooms on a business trip?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2960081882519737,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u6",
+    "text": "How much does the Pro plan cost per month?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.27263565843777926,
+    "coverage": 0.4,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u7",
+    "text": "Who is the current CEO of Acme?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3312116691919583,
+    "coverage": 0.6666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u8",
+    "text": "What is the password for the guest wifi in the office?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3699533719624647,
+    "coverage": 0.5,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u9",
+    "text": "How do I book a meeting room in the London office?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2581589143270403,
+    "coverage": 0.2,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u10",
+    "text": "What does the dental insurance cover?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.206108408299855,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u11",
+    "text": "Which phone models does IT hand out to the sales team?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.17176746239603036,
+    "coverage": 0.2,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u12",
+    "text": "How many days ahead must an on-call shift swap be requested?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.18360438834462145,
+    "coverage": 0.14285714285714285,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u13",
+    "text": "What discount do nonprofits get on annual plans?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.02597912314725359,
+    "coverage": 0.5,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u14",
+    "text": "Which encryption cipher does the VPN tunnel use?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2179732850494911,
+    "coverage": 0.4,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u15",
+    "text": "How long are the office CCTV recordings kept?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.21844039514823343,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u16",
+    "text": "What is the dress code for client visits?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.25069173231409025,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u17",
+    "text": "When is the company holiday party this year?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.35093255563845216,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "u18",
+    "text": "What is the largest file I can attach to an IT portal ticket?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.38547999600309857,
+    "coverage": 0.4,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   }
+  ],
+  "refused": 13,
+  "gate": {
+   "min_score": 0.3,
+   "min_coverage": 0.5
+  },
+  "evidence": [
+   {
+    "id": "q1",
+    "text": "How long does a customer have to ask for a refund?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.27934351785718614,
+    "coverage": 0.6666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q2",
+    "text": "What happens to a workspace after the payment grace period ends?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3662238892694005,
+    "coverage": 0.8,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q3",
+    "text": "VPN says authentication failed after a password change, what should I check?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.4008689929796191,
+    "coverage": 0.7142857142857143,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q4",
+    "text": "How many failed sign-ins lock an account and when does the lock clear?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.442365382182873,
+    "coverage": 1,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q5",
+    "text": "Can I reset a shared mailbox password?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.26988955177334706,
+    "coverage": 1,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q6",
+    "text": "Is a support rep allowed to send 700 dollars back to a customer on their own?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2683247114421172,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q7",
+    "text": "If a customer downgrades mid-month, when does the lower plan start?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.35506964414089925,
+    "coverage": 0.42857142857142855,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q8",
+    "text": "My VPN app is old: which releases have to be upgraded before anything else?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.30866672945332563,
+    "coverage": 0.625,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q9",
+    "text": "What should I collect before escalating a VPN problem to Network Engineering?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.24269892094960155,
+    "coverage": 0.42857142857142855,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q10",
+    "text": "How do we verify a person before resetting their password?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3011194506466459,
+    "coverage": 1,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q11",
+    "text": "How much can I spend on food per day on a work trip?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.21143206450131435,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q12",
+    "text": "Can I fly in a premium cabin on a long trip?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.27934351785718614,
+    "coverage": 0,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q13",
+    "text": "Whose sign-off does a large reimbursement request need?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.20062072526682118,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q14",
+    "text": "For how long do we hold onto the record of who changed what?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.17263076964685353,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q15",
+    "text": "What happens to customer data after a workspace is closed?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.4875641541650415,
+    "coverage": 1,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q16",
+    "text": "How long do we hold on to notes from job interviews with people we turned down?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.18528904021744663,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q17",
+    "text": "What day and time does the pager pass to the next engineer?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3311504356881476,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q18",
+    "text": "How fast must a SEV1 page be acknowledged?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.22224121992409662,
+    "coverage": 0.4,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q19",
+    "text": "How soon after an outage is the write-up due?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3066587599339625,
+    "coverage": 0.25,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q20",
+    "text": "How often are laptops replaced?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.06354457429587757,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q21",
+    "text": "I lost my laptop, what do I do?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.12158766132527155,
+    "coverage": 1,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q22",
+    "text": "What is RB-104 about?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.1481460823201266,
+    "coverage": 1,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q23",
+    "text": "Is there a cap on what I can claim for dinner while I'm away for work?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.11906565753510612,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q24",
+    "text": "Will the company pay me back for beer or wine?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.239629248638196,
+    "coverage": 0.2,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q25",
+    "text": "On which day of the month do I actually get my money back for costs I submitted?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.20186044444466655,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q26",
+    "text": "How quickly do I have to tell someone that my work computer was stolen?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.16509279708401858,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q27",
+    "text": "Who covers the pager if the main person doesn't respond?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2408962618467012,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q28",
+    "text": "Do people get extra time off for being woken up at night by alerts?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.18375306215381282,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q29",
+    "text": "The hotel wifi seems to break the tunnel to the office network, is that a known thing?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.39340912684078366,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q30",
+    "text": "Why does someone keep getting locked out again right after we unlock them?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.13273030039996847,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q31",
+    "text": "Do we charge sales tax to European clients?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.09165463454158485,
+    "coverage": 0.2,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   },
+   {
+    "id": "q32",
+    "text": "How long are payslips and wage paperwork for staff kept?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.29909373483878987,
+    "coverage": 0.2,
+    "min_score": 0.3,
+    "min_coverage": 0.5,
+    "space": "hashing-v1",
+    "degraded": false
+   }
+  ],
+  "false_refusals": [
+   "q6",
+   "q9",
+   "q11",
+   "q12",
+   "q13",
+   "q14",
+   "q16",
+   "q18",
+   "q20",
+   "q23",
+   "q24",
+   "q25",
+   "q26",
+   "q27",
+   "q28",
+   "q30",
+   "q31",
+   "q32"
+  ],
+  "false_refusals_gate": [
+   "q6",
+   "q9",
+   "q11",
+   "q12",
+   "q13",
+   "q14",
+   "q16",
+   "q18",
+   "q20",
+   "q23",
+   "q24",
+   "q25",
+   "q26",
+   "q27",
+   "q28",
+   "q30",
+   "q31",
+   "q32"
+  ],
+  "false_refusals_model": [],
+  "calibration": "hand-set on the 30-question eval (phase 2); not recalibrated, to keep EMBEDDER=none as it was: the phase 8 rule would set 0.41 / 0.7 and refuse 24/32 answerable questions"
+ },
+ "leaf-ir-768": {
+  "corpus": "acme",
+  "space": "leaf-ir-768",
+  "date": "2026-12-24",
+  "machine": "Darwin arm64",
+  "answerable": 32,
+  "channels": {
+   "vector": {
+    "recall@5": 1.0,
+    "mrr": 0.984
+   },
+   "keyword": {
+    "recall@5": 0.906,
+    "mrr": 0.786
+   },
+   "hybrid": {
+    "recall@5": 1.0,
+    "mrr": 0.923
+   }
+  },
+  "per_question": {
+   "q1": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q2": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q3": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q4": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q5": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q6": {
+    "vector": 1,
+    "keyword": 4,
+    "hybrid": 1
+   },
+   "q7": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q8": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q9": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q10": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q11": {
+    "vector": 1,
+    "keyword": 4,
+    "hybrid": 1
+   },
+   "q12": {
+    "vector": 1,
+    "keyword": null,
+    "hybrid": 1
+   },
+   "q13": {
+    "vector": 1,
+    "keyword": 2,
+    "hybrid": 1
+   },
+   "q14": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q15": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q16": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q17": {
+    "vector": 1,
+    "keyword": 3,
+    "hybrid": 2
+   },
+   "q18": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q19": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q20": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q21": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q22": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q23": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q24": {
+    "vector": 1,
+    "keyword": null,
+    "hybrid": 3
+   },
+   "q25": {
+    "vector": 2,
+    "keyword": 3,
+    "hybrid": 2
+   },
+   "q26": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q27": {
+    "vector": 1,
+    "keyword": null,
+    "hybrid": 5
+   },
+   "q28": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q29": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q30": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   },
+   "q31": {
+    "vector": 1,
+    "keyword": 2,
+    "hybrid": 1
+   },
+   "q32": {
+    "vector": 1,
+    "keyword": 1,
+    "hybrid": 1
+   }
+  },
+  "acl": [
+   {
+    "id": "a1",
+    "text": "What is the salary range for band E4?",
+    "failures": []
+   },
+   {
+    "id": "a2",
+    "text": "When does the 2027 merit increase take effect?",
+    "failures": []
+   },
+   {
+    "id": "a3",
+    "text": "How do equity refresh grants vest?",
+    "failures": []
+   },
+   {
+    "id": "a4",
+    "text": "What is the codename for live security incidents?",
+    "failures": []
+   },
+   {
+    "id": "a5",
+    "text": "Should a compromised host be powered off during containment?",
+    "failures": []
+   }
+  ],
+  "acl_pass": 5,
+  "unanswerable": [
+   {
+    "id": "u1",
+    "text": "What is the parental leave policy in Germany?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2213865054106875,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u2",
+    "text": "Which cafeteria serves vegan lunch on Fridays?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.23573632028283564,
+    "coverage": 0,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u3",
+    "text": "What is the stock ticker symbol of our parent company?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.26878135432305283,
+    "coverage": 0.2,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u4",
+    "text": "How many vacation days does a new employee get per year?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.42259454624087267,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u5",
+    "text": "What is the nightly limit for hotel rooms on a business trip?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.41886139505197795,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u6",
+    "text": "How much does the Pro plan cost per month?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.38590081301480117,
+    "coverage": 0.4,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u7",
+    "text": "Who is the current CEO of Acme?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.37953200584367186,
+    "coverage": 0.6666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u8",
+    "text": "What is the password for the guest wifi in the office?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.3979788225482239,
+    "coverage": 0.5,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u9",
+    "text": "How do I book a meeting room in the London office?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.36379557753229697,
+    "coverage": 0.2,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u10",
+    "text": "What does the dental insurance cover?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2589509189631587,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u11",
+    "text": "Which phone models does IT hand out to the sales team?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.30831220741298293,
+    "coverage": 0.2,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u12",
+    "text": "How many days ahead must an on-call shift swap be requested?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.44701729162249126,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u13",
+    "text": "What discount do nonprofits get on annual plans?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2867042776802553,
+    "coverage": 0.5,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u14",
+    "text": "Which encryption cipher does the VPN tunnel use?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.40433160410029345,
+    "coverage": 0.4,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u15",
+    "text": "How long are the office CCTV recordings kept?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.4132143507654502,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u16",
+    "text": "What is the dress code for client visits?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.2590251139962254,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u17",
+    "text": "When is the company holiday party this year?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.27629056528109575,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "u18",
+    "text": "What is the largest file I can attach to an IT portal ticket?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.33778753431569086,
+    "coverage": 0.4,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   }
+  ],
+  "refused": 18,
+  "gate": {
+   "min_score": 0.47,
+   "min_coverage": 0.7
+  },
+  "evidence": [
+   {
+    "id": "q1",
+    "text": "How long does a customer have to ask for a refund?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5235031638608894,
+    "coverage": 0.6666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q2",
+    "text": "What happens to a workspace after the payment grace period ends?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5916360148304687,
+    "coverage": 0.8,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q3",
+    "text": "VPN says authentication failed after a password change, what should I check?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.6328369623800402,
+    "coverage": 0.7142857142857143,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q4",
+    "text": "How many failed sign-ins lock an account and when does the lock clear?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.6571547406090037,
+    "coverage": 1,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q5",
+    "text": "Can I reset a shared mailbox password?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.6315612328116083,
+    "coverage": 1,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q6",
+    "text": "Is a support rep allowed to send 700 dollars back to a customer on their own?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.3773420749691925,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q7",
+    "text": "If a customer downgrades mid-month, when does the lower plan start?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5809630945139046,
+    "coverage": 0.42857142857142855,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q8",
+    "text": "My VPN app is old: which releases have to be upgraded before anything else?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.49592203549875846,
+    "coverage": 0.625,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q9",
+    "text": "What should I collect before escalating a VPN problem to Network Engineering?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5057338590878255,
+    "coverage": 0.42857142857142855,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q10",
+    "text": "How do we verify a person before resetting their password?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5693565472343325,
+    "coverage": 1,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q11",
+    "text": "How much can I spend on food per day on a work trip?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.4649442361748728,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q12",
+    "text": "Can I fly in a premium cabin on a long trip?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.39475810997122784,
+    "coverage": 0,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q13",
+    "text": "Whose sign-off does a large reimbursement request need?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.3903326257481017,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q14",
+    "text": "For how long do we hold onto the record of who changed what?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.38936052124135867,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q15",
+    "text": "What happens to customer data after a workspace is closed?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.6471345862148012,
+    "coverage": 1,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q16",
+    "text": "How long do we hold on to notes from job interviews with people we turned down?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.4696776228605044,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q17",
+    "text": "What day and time does the pager pass to the next engineer?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.39664569088647905,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q18",
+    "text": "How fast must a SEV1 page be acknowledged?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.48234762189932123,
+    "coverage": 0.4,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q19",
+    "text": "How soon after an outage is the write-up due?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.4215721307121334,
+    "coverage": 0.25,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q20",
+    "text": "How often are laptops replaced?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5497347248875067,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q21",
+    "text": "I lost my laptop, what do I do?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5243721862451821,
+    "coverage": 1,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q22",
+    "text": "What is RB-104 about?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.3098579662233665,
+    "coverage": 1,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q23",
+    "text": "Is there a cap on what I can claim for dinner while I'm away for work?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.301218923124813,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q24",
+    "text": "Will the company pay me back for beer or wine?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.32931547362299907,
+    "coverage": 0.2,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q25",
+    "text": "On which day of the month do I actually get my money back for costs I submitted?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.3681235704187067,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q26",
+    "text": "How quickly do I have to tell someone that my work computer was stolen?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.558956155303593,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q27",
+    "text": "Who covers the pager if the main person doesn't respond?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.271655707532257,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q28",
+    "text": "Do people get extra time off for being woken up at night by alerts?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.30956721663095044,
+    "coverage": 0.2857142857142857,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q29",
+    "text": "The hotel wifi seems to break the tunnel to the office network, is that a known thing?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.3788808980381524,
+    "coverage": 0.3333333333333333,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q30",
+    "text": "Why does someone keep getting locked out again right after we unlock them?",
+    "refused": true,
+    "refused_by": "gate",
+    "vector_score": 0.46978212595876334,
+    "coverage": 0.16666666666666666,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q31",
+    "text": "Do we charge sales tax to European clients?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.48299401108458384,
+    "coverage": 0.2,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   },
+   {
+    "id": "q32",
+    "text": "How long are payslips and wage paperwork for staff kept?",
+    "refused": false,
+    "refused_by": null,
+    "vector_score": 0.5561805464971081,
+    "coverage": 0.2,
+    "min_score": 0.47,
+    "min_coverage": 0.7,
+    "space": "leaf-ir-768",
+    "degraded": false
+   }
+  ],
+  "false_refusals": [
+   "q6",
+   "q11",
+   "q12",
+   "q13",
+   "q14",
+   "q16",
+   "q17",
+   "q19",
+   "q23",
+   "q24",
+   "q25",
+   "q27",
+   "q28",
+   "q29",
+   "q30"
+  ],
+  "false_refusals_gate": [
+   "q6",
+   "q11",
+   "q12",
+   "q13",
+   "q14",
+   "q16",
+   "q17",
+   "q19",
+   "q23",
+   "q24",
+   "q25",
+   "q27",
+   "q28",
+   "q29",
+   "q30"
+  ],
+  "false_refusals_model": [],
+  "calibration": "evals/retrieval/calibrate.py: lowest min_score refusing every unanswerable question with a 0.02 margin, in-sample; 18/18 unanswerable refused and 15/32 answerable refused when fitted, 2026-12-24"
+ }
+}

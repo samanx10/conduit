@@ -63,7 +63,9 @@ func TestTokenEndpointIsMeteredAndCapped(t *testing.T) {
 		}
 	}
 	expect(post("192.0.2.1", "agt_a"), http.StatusServiceUnavailable, "cap full")
-	expect(post("192.0.2.1", "agt_b"), http.StatusTooManyRequests, "same IP again")
+	// Only failed attempts charge the IP (CBE-15): another agent behind the
+	// same address gets past the limits and waits for a slot like anyone.
+	expect(post("192.0.2.1", "agt_b"), http.StatusServiceUnavailable, "same IP, another client")
 	expect(post("192.0.2.2", "agt_a"), http.StatusTooManyRequests, "same client_id from a new IP")
 	expect(post("192.0.2.3", "agt_c"), http.StatusServiceUnavailable, "fresh IP and client, cap still full")
 }

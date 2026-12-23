@@ -306,7 +306,9 @@ PAUSED_WORKER = textwrap.dedent(
 def test_kill_9_mid_document_then_a_second_worker_resumes(
     settings: Settings, document: str, tmp_path: Path
 ) -> None:
-    env = {**os.environ, "INGEST_LEASE_SECONDS": "2"}
+    # CONDUIT_DEV=1: the test database URL is the owner, which a worker
+    # outside dev refuses (test_worker_robustness.py covers that refusal).
+    env = {**os.environ, "INGEST_LEASE_SECONDS": "2", "CONDUIT_DEV": "1"}
     marker = tmp_path / "paused"
     first = subprocess.Popen(
         [sys.executable, "-c", PAUSED_WORKER, str(marker)], cwd=INGEST_DIR, env=env

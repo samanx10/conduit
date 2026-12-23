@@ -84,7 +84,7 @@ func newHarness(t *testing.T, maxUpload int64, opts ...func(*RetrievalDeps)) har
 
 func (h harness) token(t *testing.T, tenant string) string {
 	t.Helper()
-	return h.tokenAs(t, tenant, "user_1", "user")
+	return h.tokenAs(t, tenant, "user_1", "admin")
 }
 
 func (h harness) tokenAs(t *testing.T, tenant, subject, role string) string {

@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/samanx10/conduit/gateway/internal/adminlog"
 )
 
 // Agents, tools and grants. Every query takes the tenant from a verified token
@@ -31,56 +33,61 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 func validUUID(s string) bool { return uuidPattern.MatchString(s) }
 
 type Agent struct {
-	ID        string     `json:"id"`
-	TenantID  string     `json:"tenant_id"`
-	Name      string     `json:"name"`
-	ClientID  string     `json:"client_id"`
-	CreatedBy string     `json:"created_by"`
-	CreatedAt time.Time  `json:"created_at"`
-	RevokedAt *time.Time `json:"revoked_at"`
-	Grants    []string   `json:"grants"`
+	ID          string     `json:"id"`
+	TenantID    string     `json:"tenant_id"`
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+	ClientID    string     `json:"client_id"`
+	CreatedBy   string     `json:"created_by"`
+	CreatedAt   time.Time  `json:"created_at"`
+	RevokedAt   *time.Time `json:"revoked_at"`
+	Grants      []string   `json:"grants"`
+	// Groups are the document ACL groups the agent reads as.
+	Groups []string `json:"groups"`
+	// Last successful /oauth/token and last authenticated MCP request, each
+	// written at most once a minute. Both nil: never connected.
+	LastTokenAt *time.Time `json:"last_token_at"`
+	LastCallAt  *time.Time `json:"last_call_at"`
+	// When the secret was last rotated, and until when the replaced one still
+	// works (nil once the overlap is over).
+	SecretRotatedAt   *time.Time `json:"secret_rotated_at"`
+	OldSecretValidTo  *time.Time `json:"old_secret_valid_until"`
+	Calls24h          *CallCount `json:"calls_24h,omitempty"`
+	ActiveMCPKeyCount int        `json:"active_mcp_keys"`
 }
 
-const agentColumns = `a.id, a.tenant_id, a.name, a.client_id, a.created_by, a.created_at, a.revoked_at,
-	COALESCE((SELECT array_agg(g.tool_name ORDER BY g.tool_name) FROM grants g WHERE g.agent_id = a.id), '{}')`
+// CallCount is an agent's tool calls in the last 24 hours, by outcome.
+// Denied counts every refusal (DENIED, INVALID_ARGS, RATE_LIMITED), the
+// summarised ones included.
+type CallCount struct {
+	Allowed int64 `json:"allowed"`
+	Denied  int64 `json:"denied"`
+	Held    int64 `json:"held"`
+}
+
+const agentColumns = `a.id, a.tenant_id, a.name, a.description, a.client_id, a.created_by, a.created_at, a.revoked_at,
+	COALESCE((SELECT array_agg(g.tool_name ORDER BY g.tool_name) FROM grants g WHERE g.agent_id = a.id), '{}'),
+	a.groups, a.last_token_at, a.last_call_at, a.secret_rotated_at,
+	CASE WHEN a.prev_secret_expires_at > now() THEN a.prev_secret_expires_at END,
+	(SELECT count(*) FROM agent_mcp_keys k WHERE k.agent_id = a.id AND k.revoked_at IS NULL AND k.expires_at > now())::int`
 
 func scanAgent(row pgx.Row) (Agent, error) {
 	var a Agent
-	err := row.Scan(&a.ID, &a.TenantID, &a.Name, &a.ClientID, &a.CreatedBy, &a.CreatedAt, &a.RevokedAt, &a.Grants)
+	err := row.Scan(&a.ID, &a.TenantID, &a.Name, &a.Description, &a.ClientID, &a.CreatedBy, &a.CreatedAt, &a.RevokedAt,
+		&a.Grants, &a.Groups, &a.LastTokenAt, &a.LastCallAt, &a.SecretRotatedAt, &a.OldSecretValidTo, &a.ActiveMCPKeyCount)
+	if a.Groups == nil {
+		a.Groups = []string{}
+	}
 	return a, err
 }
 
-func (s *Store) CreateAgent(ctx context.Context, tenant, name, clientID, secretHash, createdBy string) (Agent, error) {
-	if tenant == "" {
-		return Agent{}, ErrNoTenant
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Agent{}, fmt.Errorf("create agent: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	a, err := scanAgent(tx.QueryRow(ctx, `
-		WITH a AS (
-			INSERT INTO agents (tenant_id, name, client_id, secret_hash, created_by)
-			VALUES ($1, $2, $3, $4, $5)
-			RETURNING *)
-		SELECT a.id, a.tenant_id, a.name, a.client_id, a.created_by, a.created_at, a.revoked_at, '{}'::text[] FROM a`,
-		tenant, name, clientID, secretHash, createdBy))
-	if err != nil {
-		return Agent{}, err
-	}
-	// A new workspace gets the sample company's mock directory and accounts,
-	// so lookup_user and reset_password work in the samples (a no-op for a
-	// workspace that already has its own).
-	if _, err := tx.Exec(ctx, `SELECT seed_sample_directory($1)`, tenant); err != nil {
-		return Agent{}, fmt.Errorf("seed sample directory: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return Agent{}, fmt.Errorf("create agent: %w", err)
-	}
-	return a, nil
+// CreateAgent inserts an agent with no grants and its agent.create admin
+// event together. CreateAgentWith also takes grants, groups and a description.
+func (s *Store) CreateAgent(ctx context.Context, tenant, name, clientID, secretHash string, by adminlog.Actor) (Agent, error) {
+	return s.CreateAgentWith(ctx, tenant, NewAgent{Name: name, ClientID: clientID, SecretHash: secretHash}, by)
 }
 
+// Agents lists a tenant's agents, newest first, with their 24-hour call counts.
 func (s *Store) Agents(ctx context.Context, tenant string) ([]Agent, error) {
 	if tenant == "" {
 		return nil, ErrNoTenant
@@ -98,28 +105,97 @@ func (s *Store) Agents(ctx context.Context, tenant string) ([]Agent, error) {
 		}
 		out = append(out, a)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	counts, err := s.callCounts24h(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		c := counts[out[i].ID]
+		out[i].Calls24h = &c
+	}
+	return out, nil
+}
+
+// callCounts24h counts each agent's audit rows of the last day by outcome,
+// adding the refusals that were summarised into a row (00080).
+func (s *Store) callCounts24h(ctx context.Context, tenant string) (map[string]CallCount, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT e.agent_id::text, e.decision, count(*) + COALESCE(sum(c.suppressed_count), 0)
+		FROM audit_events e
+		LEFT JOIN audit_refusal_counts c ON c.first_audit_id = e.id
+		WHERE e.tenant_id = $1 AND e.created_at > now() - interval '24 hours'
+			AND e.decision IN ('ALLOWED', 'DENIED', 'INVALID_ARGS', 'RATE_LIMITED', 'PENDING_APPROVAL')
+		GROUP BY 1, 2`, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("agent call counts: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]CallCount{}
+	for rows.Next() {
+		var id, decision string
+		var n int64
+		if err := rows.Scan(&id, &decision, &n); err != nil {
+			return nil, err
+		}
+		c := out[id]
+		switch decision {
+		case "ALLOWED":
+			c.Allowed += n
+		case "PENDING_APPROVAL":
+			c.Held += n
+		default:
+			c.Denied += n
+		}
+		out[id] = c
+	}
 	return out, rows.Err()
 }
 
-// RevokeAgent is idempotent: revoking twice keeps the first timestamp.
-func (s *Store) RevokeAgent(ctx context.Context, tenant, id string) (Agent, error) {
+// RevokeAgent is idempotent: revoking twice keeps the first timestamp, and
+// only the first revoke writes an agent.revoke admin event.
+func (s *Store) RevokeAgent(ctx context.Context, tenant, id string, by adminlog.Actor) (Agent, error) {
 	if tenant == "" {
 		return Agent{}, ErrNoTenant
 	}
 	if !validUUID(id) {
 		return Agent{}, ErrNotFound
 	}
-	row := s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Agent{}, fmt.Errorf("revoke agent: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL FROM agents WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE`,
+		tenant, id).Scan(&active)
+	if errors.Is(err, errNoPoolRow) {
+		return Agent{}, ErrNotFound
+	}
+	if err != nil {
+		return Agent{}, fmt.Errorf("revoke agent: %w", err)
+	}
+	a, err := scanAgent(tx.QueryRow(ctx, `
 		WITH a AS (
 			UPDATE agents SET revoked_at = COALESCE(revoked_at, now())
 			WHERE id = $2::uuid AND tenant_id = $1
 			RETURNING *)
-		SELECT `+agentColumns+` FROM a`, tenant, id)
-	a, err := scanAgent(row)
-	if errors.Is(err, errNoPoolRow) {
-		return Agent{}, ErrNotFound
+		SELECT `+agentColumns+` FROM a`, tenant, id))
+	if err != nil {
+		return Agent{}, fmt.Errorf("revoke agent: %w", err)
 	}
-	return a, err
+	if active {
+		if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.AgentRevoke, adminlog.TargetAgent, a.ID,
+			map[string]any{"name": a.Name})); err != nil {
+			return Agent{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, fmt.Errorf("revoke agent: %w", err)
+	}
+	return a, nil
 }
 
 // AgentCredential is what /oauth/token needs to check a client.
@@ -127,31 +203,54 @@ type AgentCredential struct {
 	ID         string
 	TenantID   string
 	SecretHash string
-	Revoked    bool
+	// PrevSecretHash is the secret a rotation replaced, while its overlap
+	// window lasts; empty otherwise.
+	PrevSecretHash string
+	Revoked        bool
+	LastTokenAt    *time.Time
 }
 
 func (s *Store) AgentByClientID(ctx context.Context, clientID string) (AgentCredential, error) {
 	var c AgentCredential
-	err := s.pool.QueryRow(ctx,
-		`SELECT id, tenant_id, secret_hash, revoked_at IS NOT NULL FROM agents WHERE client_id = $1`, clientID,
-	).Scan(&c.ID, &c.TenantID, &c.SecretHash, &c.Revoked)
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, secret_hash,
+			CASE WHEN prev_secret_expires_at > now() THEN prev_secret_hash ELSE '' END,
+			revoked_at IS NOT NULL, last_token_at
+		FROM agents WHERE client_id = $1`, clientID,
+	).Scan(&c.ID, &c.TenantID, &c.SecretHash, &c.PrevSecretHash, &c.Revoked, &c.LastTokenAt)
 	if errors.Is(err, errNoPoolRow) {
 		return AgentCredential{}, ErrNotFound
 	}
 	return c, err
 }
 
-// AgentActive is stage 1's revocation check: the agent exists, belongs to the
-// tenant its token names, and has not been revoked.
-func (s *Store) AgentActive(ctx context.Context, id, tenant string) (bool, error) {
+// AgentAuth is what stage 1 reads about the agent a token names.
+type AgentAuth struct {
+	Active bool
+	Groups []string
+}
+
+// AgentState is stage 1's revocation check: the agent exists, belongs to the
+// tenant its token names, and has not been revoked. It also returns the
+// agent's document groups for stage 2.
+func (s *Store) AgentState(ctx context.Context, id, tenant string) (AgentAuth, error) {
 	if !validUUID(id) {
-		return false, nil
+		return AgentAuth{}, nil
 	}
-	var ok bool
+	var out AgentAuth
 	err := s.pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1::uuid AND tenant_id = $2 AND revoked_at IS NULL)`,
-		id, tenant).Scan(&ok)
-	return ok, err
+		`SELECT true, groups FROM agents WHERE id = $1::uuid AND tenant_id = $2 AND revoked_at IS NULL`,
+		id, tenant).Scan(&out.Active, &out.Groups)
+	if errors.Is(err, errNoPoolRow) {
+		return AgentAuth{}, nil
+	}
+	return out, err
+}
+
+// AgentActive reports whether the agent is active in tenant.
+func (s *Store) AgentActive(ctx context.Context, id, tenant string) (bool, error) {
+	st, err := s.AgentState(ctx, id, tenant)
+	return st.Active, err
 }
 
 type Tool struct {
@@ -221,23 +320,31 @@ func (s *Store) Grants(ctx context.Context, tenant, agentID string) ([]Grant, er
 }
 
 // CreateGrant only inserts when the agent is in the caller's tenant and the
-// tool exists; otherwise ErrNotFound. Granting twice is a no-op.
-func (s *Store) CreateGrant(ctx context.Context, tenant, agentID, tool, createdBy string) (Grant, error) {
+// tool exists; otherwise ErrNotFound. Granting twice is a no-op, and only the
+// grant that inserts writes a grant.add admin event.
+func (s *Store) CreateGrant(ctx context.Context, tenant, agentID, tool string, by adminlog.Actor) (Grant, error) {
 	if tenant == "" {
 		return Grant{}, ErrNoTenant
 	}
 	if !validUUID(agentID) {
 		return Grant{}, ErrNotFound
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Grant{}, fmt.Errorf("create grant: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var g Grant
-	err := s.pool.QueryRow(ctx, `
+	var inserted bool
+	// xmax is 0 on a row this statement inserted, and set on one it updated.
+	err = tx.QueryRow(ctx, `
 		INSERT INTO grants (tenant_id, agent_id, tool_name, created_by)
 		SELECT a.tenant_id, a.id, t.name, $4
 		FROM agents a, tools t
 		WHERE a.id = $2::uuid AND a.tenant_id = $1 AND t.name = $3
 		ON CONFLICT (agent_id, tool_name) DO UPDATE SET tool_name = EXCLUDED.tool_name
-		RETURNING agent_id, tool_name, created_by, created_at`,
-		tenant, agentID, tool, createdBy).Scan(&g.AgentID, &g.ToolName, &g.CreatedBy, &g.CreatedAt)
+		RETURNING agent_id, tool_name, created_by, created_at, xmax = 0`,
+		tenant, agentID, tool, by.ID).Scan(&g.AgentID, &g.ToolName, &g.CreatedBy, &g.CreatedAt, &inserted)
 	if errors.Is(err, errNoPoolRow) {
 		return Grant{}, ErrNotFound
 	}
@@ -245,17 +352,35 @@ func (s *Store) CreateGrant(ctx context.Context, tenant, agentID, tool, createdB
 	if errors.As(err, &pgErr) && pgErr.Code == "22P02" { // not a uuid
 		return Grant{}, ErrNotFound
 	}
-	return g, err
+	if err != nil {
+		return Grant{}, err
+	}
+	if inserted {
+		if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.GrantAdd, adminlog.TargetAgent, g.AgentID,
+			map[string]any{"tool": g.ToolName})); err != nil {
+			return Grant{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Grant{}, fmt.Errorf("create grant: %w", err)
+	}
+	return g, nil
 }
 
-func (s *Store) DeleteGrant(ctx context.Context, tenant, agentID, tool string) error {
+// DeleteGrant removes one grant and writes its grant.remove admin event.
+func (s *Store) DeleteGrant(ctx context.Context, tenant, agentID, tool string, by adminlog.Actor) error {
 	if tenant == "" {
 		return ErrNoTenant
 	}
 	if !validUUID(agentID) {
 		return ErrNotFound
 	}
-	tag, err := s.pool.Exec(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("delete grant: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx,
 		`DELETE FROM grants WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3`, tenant, agentID, tool)
 	if err != nil {
 		return err
@@ -263,7 +388,11 @@ func (s *Store) DeleteGrant(ctx context.Context, tenant, agentID, tool string) e
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.GrantRemove, adminlog.TargetAgent, agentID,
+		map[string]any{"tool": tool})); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // GrantedTools is the set of enabled tools one agent may call. tools/list is

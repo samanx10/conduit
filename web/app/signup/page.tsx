@@ -47,7 +47,7 @@ async function SignUp({ searchParams }: Pick<PageProps<"/signup">, "searchParams
 
   const user = await getCurrentUser();
   if (user) {
-    redirect(user.workspaceId ? destination : "/onboarding");
+    redirect(destination);
   }
 
   return <SignUpForm providers={enabledProviders} next={destination} />;

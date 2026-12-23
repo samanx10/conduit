@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/samanx10/conduit/gateway/internal/adminlog"
 	"github.com/samanx10/conduit/gateway/internal/secrets"
 )
 
@@ -94,7 +95,10 @@ func (k *KeyStore) Get(ctx context.Context, tenant string) (KeyInfo, error) {
 	return info, nil
 }
 
-func (k *KeyStore) Put(ctx context.Context, tenant, subject string, in KeyInput) (KeyInfo, error) {
+// Put stores (or replaces) the tenant's key and writes a model_key.set admin
+// event in the same transaction. The event names the provider, model and the
+// key's last four characters, never the key.
+func (k *KeyStore) Put(ctx context.Context, tenant string, by adminlog.Actor, in KeyInput) (KeyInfo, error) {
 	if !k.Enabled() {
 		return KeyInfo{}, ErrDisabled
 	}
@@ -163,8 +167,15 @@ func (k *KeyStore) Put(ctx context.Context, tenant, subject string, in KeyInput)
 			provider = EXCLUDED.provider, model = EXCLUDED.model, base_url = EXCLUDED.base_url,
 			key_sealed = EXCLUDED.key_sealed, key_last4 = EXCLUDED.key_last4,
 			updated_by = EXCLUDED.updated_by, updated_at = now()`,
-		tenant, in.Provider, in.Model, baseURL, sealed, last4, subject); err != nil {
+		tenant, in.Provider, in.Model, baseURL, sealed, last4, by.ID); err != nil {
 		return KeyInfo{}, fmt.Errorf("store model key: %w", err)
+	}
+	detail := map[string]any{"provider": in.Provider, "model": in.Model, "key_last4": last4}
+	if baseURL != nil {
+		detail["base_url"] = *baseURL
+	}
+	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.ModelKeySet, adminlog.TargetModelKey, tenant, detail)); err != nil {
+		return KeyInfo{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return KeyInfo{}, err
@@ -172,9 +183,27 @@ func (k *KeyStore) Put(ctx context.Context, tenant, subject string, in KeyInput)
 	return k.Get(ctx, tenant)
 }
 
-func (k *KeyStore) Delete(ctx context.Context, tenant string) error {
-	_, err := k.pool.Exec(ctx, `DELETE FROM tenant_model_keys WHERE tenant_id = $1`, tenant)
-	return err
+// Delete clears the tenant's key. Clearing a key that is set writes a
+// model_key.clear admin event; clearing nothing writes nothing.
+func (k *KeyStore) Delete(ctx context.Context, tenant string, by adminlog.Actor) error {
+	tx, err := k.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	var provider string
+	err = tx.QueryRow(ctx, `DELETE FROM tenant_model_keys WHERE tenant_id = $1 RETURNING provider`, tenant).Scan(&provider)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.ModelKeyClear, adminlog.TargetModelKey, tenant,
+		map[string]any{"provider": provider})); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (k *KeyStore) checkBaseURL(raw string) error {

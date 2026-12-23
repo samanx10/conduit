@@ -2,6 +2,7 @@
 
     uv run python -m ingest.seed              # acme + the globex canary tenant
     uv run python -m ingest.seed --tenant acme
+    python -m ingest.seed --tenant acme --if-empty   # compose: only a fresh stack
 
 Two tenants on purpose. `acme` is what the demo user lands in; `globex` exists
 only so the isolation suite can prove an acme caller never sees its canary.
@@ -28,7 +29,29 @@ CORPUS_ROOT = Path(__file__).resolve().parent.parent / "corpus"
 TENANT_NAMES = {"acme": "Acme", "globex": "Globex (canary tenant)"}
 
 
+MAX_TITLE = 200
+
+
 def title_for(path: Path) -> str:
+    """A sample document's title: its Markdown H1, else the file name.
+
+    "Runbook: VPN connection failures", not "Runbook vpn". Only the first
+    lines are read, and a heading inside a code fence doesn't count.
+    """
+    if path.suffix.lower() in {".md", ".markdown"}:
+        try:
+            with path.open(encoding="utf-8") as fh:
+                fenced = False
+                for _, line in zip(range(40), fh, strict=False):
+                    text = line.strip()
+                    if text.startswith(("```", "~~~")):
+                        fenced = not fenced
+                    elif not fenced and text.startswith("# "):
+                        title = text[2:].strip().strip("#").strip()
+                        if title:
+                            return title[:MAX_TITLE]
+        except (OSError, UnicodeDecodeError):
+            pass
     return path.stem.replace("-", " ").replace("_", " ").capitalize()
 
 
@@ -39,6 +62,14 @@ def acl_map(directory: Path) -> dict[str, list[str]]:
         return {}
     acl = json.loads(path.read_text(encoding="utf-8")).get("acl", {})
     return {name: [str(g) for g in groups] for name, groups in acl.items()}
+
+
+def has_documents(conn: psycopg.Connection, tenant: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT EXISTS (SELECT 1 FROM documents WHERE tenant_id = %s)", (tenant,))
+        row = cur.fetchone()
+    conn.commit()
+    return bool(row and row[0])
 
 
 def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
@@ -67,6 +98,7 @@ def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
                 VALUES (%s, %s, %s, %s, %s, 'pending', %s)
                 ON CONFLICT (tenant_id, source_uri)
                 DO UPDATE SET status = 'pending', error = NULL, acl = EXCLUDED.acl,
+                              title = EXCLUDED.title,
                               size_bytes = EXCLUDED.size_bytes, updated_at = now()
                 RETURNING id
                 """,
@@ -106,17 +138,25 @@ def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
     return queued
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Seed Conduit's demo corpus")
     parser.add_argument(
         "--tenant", action="append", help="tenant to seed (default: acme and globex)"
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--if-empty",
+        action="store_true",
+        help="leave a tenant that already has documents alone (compose runs this on every start)",
+    )
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     tenants = args.tenant or ["acme", "globex"]
     with connect() as conn:
         for tenant in tenants:
+            if args.if_empty and has_documents(conn, tenant):
+                log.info("tenant %s already has documents: left as it is", tenant)
+                continue
             count = seed_tenant(conn, tenant)
             log.info("tenant %s: %d document(s) queued", tenant, count)
     log.info("now run: uv run python -m ingest.worker --drain")

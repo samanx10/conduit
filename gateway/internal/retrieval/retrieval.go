@@ -12,6 +12,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -79,10 +81,18 @@ var ErrNoTenant = errors.New("scope has no tenant")
 
 type Repository struct {
 	pool       *pgxpool.Pool
-	embedder   embed.Embedder
+	spaces     embed.Resolver
 	textConfig string
 	rrfK       int
 	reranker   Reranker
+	efSearch   int
+	log        *slog.Logger
+	// onDegraded is called once per search that ran without its vector
+	// channel (a metric); nil is fine.
+	onDegraded func()
+	// testGUCs are extra planner settings for the search transaction, set
+	// only by this package's tests (to force the HNSW path).
+	testGUCs [][2]string
 }
 
 type Option func(*Repository)
@@ -106,12 +116,59 @@ func WithRRFK(k int) Option {
 // column. Off (nil) by default.
 func WithReranker(rr Reranker) Option { return func(r *Repository) { r.reranker = rr } }
 
+// WithSpaces sets how a tenant's embedding space and query embedder are
+// found (embed.DBResolver in the gateway). Without it every tenant searches
+// space 0 with the embedder given to NewRepository.
+func WithSpaces(res embed.Resolver) Option { return func(r *Repository) { r.spaces = res } }
+
+// WithEFSearch sets hnsw.ef_search for the vector query (RETRIEVAL_EF_SEARCH).
+func WithEFSearch(n int) Option {
+	return func(r *Repository) {
+		if n > 0 {
+			r.efSearch = n
+		}
+	}
+}
+
+// WithLogger sets where degraded searches are logged.
+func WithLogger(l *slog.Logger) Option { return func(r *Repository) { r.log = l } }
+
+// WithDegradedHook is called once for every search that ran keyword-only.
+func WithDegradedHook(f func()) Option { return func(r *Repository) { r.onDegraded = f } }
+
+// DefaultEFSearch is hnsw.ef_search per search: the candidate list the HNSW
+// scan keeps. pgvector's default is 40; 100 costs a little latency for better
+// recall, and iterative scan (below) keeps going past it when filters drop rows.
+const DefaultEFSearch = 100
+
 func NewRepository(pool *pgxpool.Pool, embedder embed.Embedder, opts ...Option) *Repository {
-	r := &Repository{pool: pool, embedder: embedder, textConfig: "english", rrfK: DefaultRRFK}
+	r := &Repository{
+		pool: pool, textConfig: "english", rrfK: DefaultRRFK, efSearch: DefaultEFSearch, log: slog.Default(),
+		spaces: embed.Static{Space: embed.HashingSpace, Embedder: embedder},
+	}
 	for _, o := range opts {
 		o(r)
 	}
 	return r
+}
+
+// ErrVectorUnavailable marks a search whose vector channel could not run
+// because the query could not be embedded. Search and Debug never return it:
+// they degrade to the keyword channel and say so (Result.Degraded).
+var ErrVectorUnavailable = errors.New("vector channel unavailable")
+
+// Result is a search with what produced it: the tenant's embedding space,
+// its answer gate, and whether the vector channel was skipped.
+type Result struct {
+	Hits []Hit
+	// Space is the embedding space's name ("leaf-ir-768").
+	Space string
+	// Degraded is true when the query could not be embedded (embedder down,
+	// slow or refusing the key), so only the keyword channel ran.
+	Degraded bool
+	// MinScore and MinCoverage are the space's evidence gate (answer.Supported).
+	MinScore    float64
+	MinCoverage float64
 }
 
 const (
@@ -131,37 +188,77 @@ func clampLimit(n int) int {
 
 // Search returns the top chunks for one query in the requested mode.
 func (r *Repository) Search(ctx context.Context, scope Scope, q Query) ([]Hit, error) {
+	res, err := r.SearchInfo(ctx, scope, q)
+	return res.Hits, err
+}
+
+// SearchInfo is Search plus the space it ran in and whether it degraded.
+// When the query can't be embedded, vector mode returns no hits and hybrid
+// is keyword-only; neither is an error.
+func (r *Repository) SearchInfo(ctx context.Context, scope Scope, q Query) (Result, error) {
 	if scope.Tenant == "" {
-		return nil, ErrNoTenant
+		return Result{}, ErrNoTenant
 	}
 	mode, err := ParseMode(string(q.Mode))
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	limit := clampLimit(q.Limit)
+	res := Result{}
 
-	switch mode {
-	case ModeVector:
-		return r.vector(ctx, scope, q.Text, limit)
-	case ModeKeyword:
-		return r.keyword(ctx, scope, q.Text, limit)
-	default:
-		vec, kw, err := r.channels(ctx, scope, q.Text, max(limit, candidatesPerChannel))
+	if mode == ModeKeyword {
+		// No embedding needed; still report the space for the UI.
+		sp, err := r.spaces.Resolve(ctx, scope.Tenant)
 		if err != nil {
-			return nil, err
+			return Result{}, err
 		}
-		return truncate(Fuse(r.rrfK, vec, kw), limit), nil
+		res.setSpace(sp.Space)
+		res.Hits, err = r.keyword(ctx, scope, q.Text, limit)
+		return res, err
 	}
+
+	n := limit
+	if mode == ModeHybrid {
+		n = max(limit, candidatesPerChannel)
+	}
+	vec, sp, err := r.vectorChannel(ctx, scope, q.Text, n)
+	if err != nil && !errors.Is(err, ErrVectorUnavailable) {
+		return Result{}, err
+	}
+	res.setSpace(sp)
+	res.Degraded = err != nil
+	if mode == ModeVector {
+		res.Hits = vec
+		return res, nil
+	}
+	kw, err := r.keyword(ctx, scope, q.Text, n)
+	if err != nil {
+		return Result{}, err
+	}
+	res.Hits = truncate(Fuse(r.rrfK, vec, kw), limit)
+	return res, nil
 }
 
-func (r *Repository) channels(ctx context.Context, scope Scope, text string, n int) (vec, kw []Hit, err error) {
-	if vec, err = r.vector(ctx, scope, text, n); err != nil {
-		return nil, nil, err
+func (res *Result) setSpace(sp embed.Space) {
+	res.Space, res.MinScore, res.MinCoverage = sp.Name, sp.MinEvidenceScore, sp.MinCoverage
+}
+
+// vectorChannel resolves the tenant's space and runs the vector query in it.
+// It returns ErrVectorUnavailable (with the space) when the query could not
+// be embedded, and logs and counts that once.
+func (r *Repository) vectorChannel(ctx context.Context, scope Scope, text string, n int) ([]Hit, embed.Space, error) {
+	sp, err := r.spaces.Resolve(ctx, scope.Tenant)
+	if err != nil {
+		return nil, embed.Space{}, err
 	}
-	if kw, err = r.keyword(ctx, scope, text, n); err != nil {
-		return nil, nil, err
+	hits, err := r.vector(ctx, scope, sp, text, n)
+	if errors.Is(err, ErrVectorUnavailable) {
+		r.log.WarnContext(ctx, "search degraded to keyword only", "tenant", scope.Tenant, "space", sp.Space.Name, "error", err)
+		if r.onDegraded != nil {
+			r.onDegraded()
+		}
 	}
-	return vec, kw, nil
+	return hits, sp.Space, err
 }
 
 func truncate(h []Hit, n int) []Hit {
@@ -171,35 +268,78 @@ func truncate(h []Hit, n int) []Hit {
 	return h
 }
 
-func (r *Repository) vector(ctx context.Context, scope Scope, text string, limit int) ([]Hit, error) {
-	vectors, err := r.embedder.Embed(ctx, []string{text})
+func (r *Repository) vector(ctx context.Context, scope Scope, sp embed.Resolved, text string, limit int) ([]Hit, error) {
+	vec, err := sp.Query.EmbedQuery(ctx, embed.NormaliseQuery(text))
 	if err != nil {
-		return nil, fmt.Errorf("embed query: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrVectorUnavailable, err)
 	}
 	// A query with no terms ("*", punctuation) embeds to the zero vector, whose
 	// cosine distance to everything is NaN: no direction, so no vector hits,
 	// the same as the keyword channel's empty tsquery. (A NaN score also can't
 	// be encoded as JSON, which made /v1/search answer 200 with an empty body.)
-	// The same goes for a stored chunk with no terms, hence the vector_norm
+	// The same goes for a stored chunk with no terms, hence the l2_norm
 	// filter: it is checked per row and leaves the ORDER BY to the index.
-	if isZero(vectors[0]) {
+	if isZero(vec) {
 		return nil, nil
 	}
-	hits, err := r.scopedQuery(ctx, scope, `
-		SELECT id, document_id, title, text, page, section, 1 - (embedding <=> $3) AS score
-		FROM visible
-		WHERE vector_norm(embedding) > 0
-		ORDER BY embedding <=> $3, id
-		LIMIT $4`,
-		pgvector.NewVector(vectors[0]), limit)
+	// The space id is a literal, not a parameter: the partial HNSW index of
+	// each space (WHERE space = N, migration 00200) only matches a constant.
+	// It is a smallint read from embedding_spaces, never request input.
+	sql := fmt.Sprintf(`
+		SELECT v.id, v.document_id, v.title, v.text, v.page, v.section, 1 - (e.embedding <=> $3::halfvec) AS score
+		FROM visible v
+		JOIN chunk_embeddings e ON e.chunk_id = v.id
+		WHERE e.space = %d AND e.tenant_id = $1 AND l2_norm(e.embedding) > 0
+		ORDER BY e.embedding <=> $3::halfvec, v.id
+		LIMIT $4`, sp.Space.ID)
+	var hits []Hit
+	err = r.searchTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		hits, err = r.scopedQueryWith(ctx, tx, scope, sql, pgvector.NewHalfVector(vec), limit)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("vector search: %w", err)
 	}
+	// relaxed_order may return rows slightly out of distance order; put them
+	// back (ties by id, as the SQL orders them).
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].id < hits[j].id
+	})
 	for i := range hits {
 		s := hits[i].Score
 		hits[i].VectorScore = &s
 	}
 	return hits, nil
+}
+
+// searchTx runs the vector query in a transaction with the HNSW settings it
+// needs. hnsw.iterative_scan = relaxed_order (pgvector >= 0.8) makes the index
+// scan keep going until LIMIT rows have passed the tenant and ACL filter: a
+// small tenant beside millions of other tenants' chunks used to get its
+// ef_search candidates filtered away and an empty vector channel (ADR-008).
+func (r *Repository) searchTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only; nothing to keep
+	settings := append([][2]string{
+		{"hnsw.ef_search", fmt.Sprint(r.efSearch)},
+		{"hnsw.iterative_scan", "relaxed_order"},
+	}, r.testGUCs...)
+	for _, kv := range settings {
+		if _, err := tx.Exec(ctx, `SELECT set_config($1, $2, true)`, kv[0], kv[1]); err != nil {
+			return fmt.Errorf("set %s: %w", kv[0], err)
+		}
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *Repository) keyword(ctx context.Context, scope Scope, text string, limit int) ([]Hit, error) {
@@ -229,7 +369,7 @@ func (r *Repository) keyword(ctx context.Context, scope Scope, text string, limi
 // tenant"; otherwise the caller's groups must overlap the chunk's allow-list.
 // Only chunks of ready documents are visible.
 const visibleChunks = `
-	SELECT c.id, c.document_id, d.title, c.text, c.page, c.section, c.embedding, c.tsv
+	SELECT c.id, c.document_id, d.title, c.text, c.page, c.section, c.tsv
 	FROM chunks c
 	JOIN documents d ON d.id = c.document_id
 	WHERE c.tenant_id = $1
@@ -241,6 +381,17 @@ const visibleChunks = `
 // from $3; it must select id, document_id, title, text, page, section, score.
 // There is no way to reach the chunks table from here without the filter.
 func (r *Repository) scopedQuery(ctx context.Context, scope Scope, sql string, args ...any) ([]Hit, error) {
+	return r.scopedQueryWith(ctx, r.pool, scope, sql, args...)
+}
+
+// querier is a pool or a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// scopedQueryWith is scopedQuery on a given pool or transaction (the vector
+// query runs in one, for its SET LOCALs). Same filter, same contract.
+func (r *Repository) scopedQueryWith(ctx context.Context, q querier, scope Scope, sql string, args ...any) ([]Hit, error) {
 	// A caller with no tenant can never see a chunk. Failing closed here means
 	// a missing claim can't turn into a cross-tenant read further down.
 	if scope.Tenant == "" {
@@ -251,7 +402,7 @@ func (r *Repository) scopedQuery(ctx context.Context, scope Scope, sql string, a
 		groups = []string{}
 	}
 	all := append([]any{scope.Tenant, groups}, args...)
-	rows, err := r.pool.Query(ctx, "WITH visible AS ("+visibleChunks+")\n"+sql, all...)
+	rows, err := q.Query(ctx, "WITH visible AS ("+visibleChunks+")\n"+sql, all...)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,60 @@
+{
+  "about": "tools/call of a granted low-risk tool",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "caller": {
+            "agent": "it-triage-conduit",
+            "product": "tracebase",
+            "version": "v1"
+          },
+          "idempotency_key": "run_0123456789ab:1:0",
+          "trace_id": "run_0123456789ab",
+          "trace_url": "http://localhost:3002/app/runs/run_0123456789ab"
+        },
+        "arguments": {
+          "query": "refund"
+        },
+        "name": "search_documents"
+      }
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "_meta": {
+          "conduit/audit_id": 1,
+          "conduit/decision": "ALLOWED"
+        },
+        "content": [
+          {
+            "text": "{\"hits\":[{\"chunk_id\":\"c_1\",\"document_id\":\"00000000-0000-4000-8000-000000000001\",\"page\":null,\"score\":0.03278688524590164,\"section\":null,\"text\":\"Refund policy: customers get refunds within 30 days.\",\"title\":\"Policy\"}]}",
+            "type": "text"
+          }
+        ],
+        "structuredContent": {
+          "hits": [
+            {
+              "chunk_id": "c_1",
+              "document_id": "00000000-0000-4000-8000-000000000001",
+              "page": null,
+              "score": 0.03278688524590164,
+              "section": null,
+              "text": "Refund policy: customers get refunds within 30 days.",
+              "title": "Policy"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

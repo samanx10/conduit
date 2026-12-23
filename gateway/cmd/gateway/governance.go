@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -36,7 +37,18 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	if err := registry.AddSystem(approvals.StatusToolDef, held.StatusTool()); err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)
 	}
-	gov := &server.Governance{Audit: audit.New(st.Pool()), Registry: registry, Approvals: held}
+	hasher, err := auth.NewSecretHasher(cfg.Agents.SecretPepper)
+	if err != nil {
+		return nil, nil, err
+	}
+	gov := &server.Governance{Audit: audit.New(st.Pool()), Registry: registry, Approvals: held, Hasher: hasher,
+		Agents: server.AgentSettings{
+			PublicURL: cfg.Agents.PublicURL, WebURL: cfg.Agents.WebURL, RotateOverlap: cfg.Agents.RotateOverlap,
+			MaxAgents: cfg.Agents.MaxAgents, MCPKeyTTL: cfg.Agents.MCPKeyTTL,
+		}}
+	if !hasher.Peppered() {
+		log.Info("client secrets use argon2id; set CONDUIT_SECRET_PEPPER for HMAC-SHA256 (ADR-010)")
+	}
 
 	var key *auth.AgentKey
 	switch {
@@ -72,15 +84,20 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 		PerAgent: ratelimit.Limit{PerMinute: cfg.AgentRatePerMinute, Burst: cfg.AgentRateBurst},
 	}
 	pipe := pipeline.New(registry, st, limiter, held, gov.Audit, log)
-	authn := pipeline.Authenticator{Tokens: tokens, Agents: st}
+	activity := st.NewActivity(time.Minute, log)
+	authn := pipeline.Authenticator{Tokens: tokens, Agents: st, Keys: st, Seen: activity}
 
 	gov.Tokens, gov.Key = tokens, key
 	gov.TokenLimiter = ratelimit.NewRedis(rdb)
 	gov.TokenLimit = ratelimit.Limit{PerMinute: cfg.OAuthRatePerMinute, Burst: cfg.OAuthRateBurst}
+	gov.TokenIPLimit = ratelimit.Limit{PerMinute: cfg.Agents.OAuthIPRatePerMinute, Burst: cfg.Agents.OAuthIPRateBurst}
 	gov.TrustProxy = cfg.TrustProxy
-	gov.MCP = http.Handler(mcp.New(authn, st, registry, pipe, log))
+	handler := mcp.New(authn, st, registry, pipe, log)
+	handler.SetResourceMetadata(cfg.Agents.PublicURL + "/.well-known/oauth-protected-resource/mcp")
+	gov.MCP = http.Handler(handler)
+	gov.StaticMCP = handler.StaticKeys()
 	log.Info("governed tool path ready", "tools", registry.Names(), "agent_kid", key.KeyID(),
 		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst,
 		"agent_rate_per_minute", cfg.AgentRatePerMinute, "agent_burst", cfg.AgentRateBurst, "approval_ttl", cfg.ApprovalTTL)
-	return gov, func() { _ = rdb.Close() }, nil
+	return gov, func() { activity.Wait(); _ = rdb.Close() }, nil
 }

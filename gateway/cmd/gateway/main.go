@@ -19,6 +19,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/config"
 	"github.com/samanx10/conduit/gateway/internal/embed"
+	"github.com/samanx10/conduit/gateway/internal/obs"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
 	"github.com/samanx10/conduit/gateway/internal/secrets"
@@ -28,7 +29,8 @@ import (
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// Lines logged with a request's context carry its id, tenant and agent (obs).
+	log := slog.New(obs.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel()})))
 	if err := run(log); err != nil {
 		log.Error("fatal", "error", err)
 		os.Exit(1)
@@ -36,15 +38,29 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
+	// Without CONDUIT_DEV=1, every setting that has a laptop default must be
+	// set explicitly; the error names all of the missing ones at once.
+	if err := config.CheckRequired(); err != nil {
+		return err
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
+	log.Info("config", cfg.Summary()...)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	st, err := store.New(ctx, cfg.DatabaseURL)
+	st, err := store.NewWithOptions(ctx, cfg.DatabaseURL, store.Options{
+		MaxConns:          cfg.DB.MaxConns,
+		MinIdleConns:      cfg.DB.MinIdleConns,
+		MaxConnIdleTime:   cfg.DB.MaxConnIdleTime,
+		MaxConnLifetime:   cfg.DB.MaxConnLifetime,
+		HealthCheckPeriod: cfg.DB.HealthCheckPeriod,
+		StatementTimeout:  cfg.DB.StatementTimeout,
+		LockTimeout:       cfg.DB.LockTimeout,
+	})
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
@@ -62,23 +78,44 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("jwks: %w", err)
 	}
 	verifier := auth.NewHumanVerifier(keys, cfg.AuthIssuer, cfg.AuthAudience, cfg.TenantClaim)
-	repo, deps, err := retrievalDeps(st, cfg, log)
+	repo, deps, spaces, err := retrievalDeps(st, cfg, log)
 	if err != nil {
 		return err
 	}
-	closeUploads, err := uploadLimits(&deps, cfg, log)
+	if err := checkEmbeddings(ctx, st, spaces, cfg, log); err != nil {
+		return err
+	}
+	rdb, err := uploadLimits(&deps, cfg, log)
 	if err != nil {
 		return err
 	}
-	defer closeUploads()
+	defer func() { _ = rdb.Close() }()
 
-	api := server.New(st, verifier, repo, log, cfg.CORSOrigins).WithRetrieval(deps)
+	api := server.New(st, verifier, repo, log, cfg.CORSOrigins).WithRetrieval(deps).
+		WithWorkspace(server.WorkspaceDeps{UploadPerHour: cfg.UploadPerHour, MaxAgents: cfg.Agents.MaxAgents}).
+		WithMetrics(cfg.MetricsToken, cfg.Dev).
+		WithEmbeddings(embeddingSettings(st, spaces, cfg))
+	// Rate limits and uploads fail closed without Redis, so it is part of
+	// being ready; one PING per 2 s however often the probe asks.
+	api.AddReadyCheck("redis", server.CachedCheck(2*time.Second, func(ctx context.Context) error {
+		err := rdb.Ping(ctx).Err()
+		if err != nil {
+			obs.DependencyErrors.Inc("redis", "ping")
+		}
+		return err
+	}))
+	if cfg.Embeddings.EmbedderURL != "" {
+		api.AddReadyCheck("embedder", server.CachedCheck(5*time.Second, embedderReady(st, spaces)))
+	}
 	gov, closeGov, err := governance(ctx, cfg, st, repo, log)
 	if err != nil {
 		return err
 	}
 	defer closeGov()
 	api.SetGovernance(gov)
+	if err := startOversight(ctx, cfg, st, api, gov, log); err != nil {
+		return err
+	}
 	// Stored objects of deleted documents whose first delete failed.
 	go api.SweepStorageDeletions(ctx, time.Minute)
 
@@ -97,7 +134,7 @@ func run(log *slog.Logger) error {
 
 	errs := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.Addr, "embedding_model", cfg.EmbeddingModel)
+		log.Info("listening", "addr", cfg.Addr, "embedder_url_set", cfg.Embeddings.EmbedderURL != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
@@ -128,15 +165,19 @@ func run(log *slog.Logger) error {
 	return nil
 }
 
-// checkContract refuses to start when the gateway's idea of the embedding model
+// checkContract refuses to start when the gateway's idea of the schema
 // disagrees with the database's. A query embedded by a different model than the
 // corpus returns plausible nonsense and no error, which is the worst kind of
-// bug; this turns it into a failed deploy.
+// bug; this turns it into a failed deploy. Which model a tenant uses is in
+// embedding_spaces now (ADR-009); checkEmbeddings checks the running ones.
 func checkContract(ctx context.Context, st *store.Store, cfg config.Config) error {
-	// Queries are embedded by embed.NewHashing whatever EMBEDDING_MODEL says, so
-	// a database and config that agree on another model would still be wrong.
-	if model := embed.NewHashing(cfg.EmbeddingDim).Model(); cfg.EmbeddingModel != model {
-		return fmt.Errorf("EMBEDDING_MODEL is %q but this gateway embeds queries with %q only", cfg.EmbeddingModel, model)
+	// EMBEDDING_MODEL and EMBEDDING_DIM are deprecated: a space row names the
+	// model, and every space is 768 wide (chunk_embeddings is halfvec(768)).
+	if cfg.EmbeddingModel != embed.HashingModel {
+		return fmt.Errorf("EMBEDDING_MODEL=%q is no longer read: a workspace's model is its embedding space (embedding_spaces, ADR-009); unset EMBEDDING_MODEL and see EMBEDDER_URL", cfg.EmbeddingModel)
+	}
+	if cfg.EmbeddingDim != embed.Width {
+		return fmt.Errorf("EMBEDDING_DIM=%d: every embedding space is %d wide (unset EMBEDDING_DIM)", cfg.EmbeddingDim, embed.Width)
 	}
 	// chunks.tsv is GENERATED with a literal 'english' config (db/migrations);
 	// any other query config stems differently from the index and misses.
@@ -147,23 +188,63 @@ func checkContract(ctx context.Context, st *store.Store, cfg config.Config) erro
 	if err != nil {
 		return err
 	}
-	if settings.EmbeddingModel != cfg.EmbeddingModel {
-		return fmt.Errorf("embedding model mismatch: database has %q, gateway configured for %q (re-embed the corpus or fix EMBEDDING_MODEL)",
-			settings.EmbeddingModel, cfg.EmbeddingModel)
-	}
-	if settings.EmbeddingDim != cfg.EmbeddingDim {
-		return fmt.Errorf("embedding dim mismatch: database has %d, gateway configured for %d", settings.EmbeddingDim, cfg.EmbeddingDim)
-	}
 	if settings.TextSearchConfig != cfg.TextSearchConfig {
 		return fmt.Errorf("text search config mismatch: database has %q, gateway configured for %q", settings.TextSearchConfig, cfg.TextSearchConfig)
 	}
-	columnDim, err := st.EmbeddingColumnDim(ctx)
+	return nil
+}
+
+// checkEmbeddings looks at every embedding space a tenant searches (or is
+// moving to). A local space needs EMBEDDER_URL: without it the instance
+// default refuses to start, and any other local space warns. Each local
+// space's sidecar is asked for the canary vector and compared with the
+// fingerprint the worker stored: different vectors mean a different model or
+// revision behind EMBEDDER_URL, so the gateway refuses to start; no answer
+// means the sidecar is down, so the gateway starts degraded (keyword-only
+// search in those spaces) and says so.
+func checkEmbeddings(ctx context.Context, st *store.Store, res *embed.DBResolver, cfg config.Config, log *slog.Logger) error {
+	spaces, err := res.Spaces(ctx)
 	if err != nil {
 		return err
 	}
-	if columnDim != settings.EmbeddingDim {
-		return fmt.Errorf("chunks.embedding is vector(%d) but settings says %d: the migration and the settings row disagree",
-			columnDim, settings.EmbeddingDim)
+	def, err := embed.TenantSpaceIDs(ctx, st.Pool(), "")
+	if err != nil {
+		return err
+	}
+	used, err := embed.SpacesInUse(ctx, st.Pool())
+	if err != nil {
+		return err
+	}
+	log.Info("embedding spaces", "default", spaces[def.Active].Name, "in_use", len(used),
+		"byok_allowed", cfg.Embeddings.AllowBYOK)
+	for _, id := range used {
+		space, ok := spaces[id]
+		if !ok {
+			return fmt.Errorf("a tenant uses embedding space %d, which is not in embedding_spaces", id)
+		}
+		if space.Provider != embed.ProviderLocal {
+			continue
+		}
+		if cfg.Embeddings.EmbedderURL == "" {
+			if id == def.Active {
+				return fmt.Errorf("the default embedding space %s runs on the local embedder: set EMBEDDER_URL (docker compose: http://embedder:8090), or make hashing-v1 the default (migrate set-default-space hashing-v1)", space.Name)
+			}
+			log.Warn("EMBEDDER_URL is not set: tenants on this space search keyword-only", "space", space.Name)
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := res.CheckLocal(cctx, space)
+		cancel()
+		switch {
+		case errors.Is(err, embed.ErrFingerprint):
+			return err
+		case err != nil:
+			log.Warn("embedder unreachable: tenants on this space search keyword-only until it answers", "space", space.Name, "error", err)
+		case space.Fingerprint == nil:
+			log.Info("embedder answers; no fingerprint stored yet (the worker stores it on first ingest)", "space", space.Name)
+		default:
+			log.Info("embedder answers with the stored fingerprint", "space", space.Name)
+		}
 	}
 	return nil
 }
@@ -187,27 +268,35 @@ func checkRole(ctx context.Context, st *store.Store, cfg config.Config, log *slo
 }
 
 // retrievalDeps wires hybrid retrieval, uploads, cited answers and BYOK keys.
-func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retrieval.Repository, server.RetrievalDeps, error) {
+func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retrieval.Repository, server.RetrievalDeps, *embed.DBResolver, error) {
 	reranker, err := retrieval.NewReranker(cfg.Reranker)
 	if err != nil {
-		return nil, server.RetrievalDeps{}, err
+		return nil, server.RetrievalDeps{}, nil, err
 	}
-	repo := retrieval.NewRepository(st.Pool(), embed.NewHashing(cfg.EmbeddingDim),
+	box, err := secrets.FromEnv(cfg.SecretsKey, cfg.Dev)
+	if err != nil {
+		return nil, server.RetrievalDeps{}, nil, err
+	}
+	spaces := embeddingSpaces(st, cfg, box)
+	repo := retrieval.NewRepository(st.Pool(), embed.NewHashing(embed.Width),
+		retrieval.WithSpaces(spaces),
+		retrieval.WithEFSearch(cfg.Embeddings.EFSearch),
+		retrieval.WithLogger(log),
+		retrieval.WithDegradedHook(func() {
+			spaces.NoteDegraded()
+			obs.SearchDegraded.Inc()
+		}),
 		retrieval.WithTextSearchConfig(cfg.TextSearchConfig),
 		retrieval.WithRRFK(cfg.RRFK),
 		retrieval.WithReranker(reranker))
 
 	storage, err := newStorage(cfg, log)
 	if err != nil {
-		return nil, server.RetrievalDeps{}, err
+		return nil, server.RetrievalDeps{}, nil, err
 	}
 	trigger, err := upload.NewTrigger(cfg.IngestTrigger)
 	if err != nil {
-		return nil, server.RetrievalDeps{}, err
-	}
-	box, err := secrets.FromEnv(cfg.SecretsKey, cfg.Dev)
-	if err != nil {
-		return nil, server.RetrievalDeps{}, err
+		return nil, server.RetrievalDeps{}, nil, err
 	}
 	switch {
 	case box == nil:
@@ -229,7 +318,31 @@ func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retri
 		MaxUploadBytes: cfg.MaxUploadBytes,
 		Answers:        answer.NewService(repo, keys, cfg.AnswerMinScore),
 		Keys:           keys,
-	}, nil
+	}, spaces, nil
+}
+
+// embeddingSettings is the workspace's embeddings page behind
+// /v1/settings/embeddings.
+func embeddingSettings(st *store.Store, spaces *embed.DBResolver, cfg config.Config) *embed.Settings {
+	keys, _ := spaces.BYOK.(*embed.Keys)
+	return embed.NewSettings(st.Pool(), spaces, keys, cfg.Embeddings.EmbedderURL != "", cfg.Embeddings.AllowBYOK)
+}
+
+// embeddingSpaces builds the resolver that gives every search its tenant's
+// space: the local sidecar at EMBEDDER_URL (one pooled client, the space's
+// pinned model per call) and, unless ALLOW_BYOK_EMBEDDINGS=false, each
+// workspace's own provider with its sealed key.
+func embeddingSpaces(st *store.Store, cfg config.Config, box *secrets.Box) *embed.DBResolver {
+	res := embed.NewDBResolver(st.Pool())
+	res.Cache = embed.NewCache(cfg.Embeddings.CacheSize)
+	if cfg.Embeddings.EmbedderURL != "" {
+		res.Local = embed.OpenAI{BaseURL: cfg.Embeddings.EmbedderURL, Timeout: cfg.Embeddings.QueryTimeout, HTTP: embed.LocalHTTP}
+	}
+	res.AllowBYOK = cfg.Embeddings.AllowBYOK
+	if box != nil {
+		res.BYOK = embed.NewKeys(st.Pool(), box, cfg.Dev, cfg.Embeddings.BYOKTimeout)
+	}
+	return res
 }
 
 // uploadLimits sets the per-tenant quota and the per-user upload rate. The
@@ -238,7 +351,7 @@ func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retri
 // is down, uploads fail closed like tool calls. Burst equals the hourly rate:
 // a person can drop a folder of files at once, then the allowance refills
 // over the hour.
-func uploadLimits(deps *server.RetrievalDeps, cfg config.Config, log *slog.Logger) (func(), error) {
+func uploadLimits(deps *server.RetrievalDeps, cfg config.Config, log *slog.Logger) (*redis.Client, error) {
 	deps.Quota = store.Quota{MaxDocuments: cfg.TenantMaxDocs, MaxBytes: cfg.TenantMaxBytes}
 	deps.UploadLimit = ratelimit.Limit{PerMinute: cfg.UploadPerHour, Burst: cfg.UploadPerHour, Period: time.Hour}
 	opts, err := redis.ParseURL(cfg.RedisURL)
@@ -249,7 +362,16 @@ func uploadLimits(deps *server.RetrievalDeps, cfg config.Config, log *slog.Logge
 	deps.UploadLimiter = ratelimit.NewRedis(rdb)
 	log.Info("uploads", "tenant_max_documents", cfg.TenantMaxDocs, "tenant_max_bytes", cfg.TenantMaxBytes,
 		"upload_rate_per_hour", cfg.UploadPerHour)
-	return func() { _ = rdb.Close() }, nil
+	return rdb, nil
+}
+
+// logLevel is LOG_LEVEL (debug, info, warn, error), info by default.
+func logLevel() slog.Level {
+	var l slog.Level
+	if err := l.UnmarshalText([]byte(os.Getenv("LOG_LEVEL"))); err != nil {
+		return slog.LevelInfo
+	}
+	return l
 }
 
 // newStorage picks where uploaded bytes live: a local directory (default; the
@@ -279,4 +401,35 @@ func newStorage(cfg config.Config, log *slog.Logger) (upload.Storage, error) {
 	}
 	log.Info("uploads", "storage", st.Describe())
 	return st, nil
+}
+
+// embedderReady asks the sidecar for the canary vector of every local space
+// a tenant uses. Unreachable is degraded, not unready: search in those
+// spaces runs keyword-only and every other request is unaffected. A
+// different vector than the stored fingerprint means another model behind
+// EMBEDDER_URL, which would return plausible nonsense: that is unready.
+func embedderReady(st *store.Store, res *embed.DBResolver) server.ReadyCheck {
+	return func(ctx context.Context) error {
+		spaces, err := res.Spaces(ctx)
+		if err != nil {
+			return err
+		}
+		used, err := embed.SpacesInUse(ctx, st.Pool())
+		if err != nil {
+			return err
+		}
+		for _, id := range used {
+			space, ok := spaces[id]
+			if !ok || space.Provider != embed.ProviderLocal {
+				continue
+			}
+			switch err := res.CheckLocal(ctx, space); {
+			case errors.Is(err, embed.ErrUnavailable):
+				return fmt.Errorf("%w: %w", server.ErrDegraded, err)
+			case err != nil:
+				return err
+			}
+		}
+		return nil
+	}
 }

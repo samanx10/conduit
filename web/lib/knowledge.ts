@@ -26,6 +26,10 @@ export type SearchDebug = {
   fused: RankedHit[];
   reranked: RankedHit[] | null;
   reranker: string;
+  /** The embedding space the query ran in (ADR-009); absent on older gateways. */
+  space?: string;
+  /** True when the query couldn't be embedded and the search ran keyword-only. */
+  degraded?: boolean;
 };
 
 export type Citation = {
@@ -47,6 +51,9 @@ export type Answer = {
   /** On a refusal: "gate" means no model was called; "model" means passages were sent and the model declined or cited none. */
   refused_by?: "gate" | "model";
   reason?: "no_evidence" | "model_declined" | "no_valid_citation";
+  /** The embedding space the evidence came from, and whether its vector channel was down. */
+  space?: string;
+  degraded?: boolean;
 };
 
 export type { Provider };

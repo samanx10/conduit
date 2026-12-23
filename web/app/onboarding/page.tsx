@@ -3,8 +3,10 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 
+import { LoadSampleButton } from "@/components/app/knowledge/LoadSampleButton";
 import { AuthShell } from "@/components/auth/AuthShell";
 import { NameWorkspaceForm } from "@/components/auth/NameWorkspaceForm";
+import { getSampleStatus } from "@/lib/documents";
 import { product } from "@/lib/product";
 import { requireUser } from "@/lib/session";
 
@@ -76,27 +78,31 @@ function NameStep({ defaultValue }: { defaultValue: string }) {
   );
 }
 
-function SampleStep() {
-  const { sampleStep } = product.onboarding;
+async function SampleStep() {
+  // A reload mid-load picks up the progress instead of offering the button again.
+  const status = await getSampleStatus();
   return (
     <>
       <StepCount current={2} />
-      <h1 className="mt-2 text-xl font-semibold tracking-tight text-fg">{sampleStep.title}</h1>
-      <p className="mt-2 text-sm text-muted">{sampleStep.description}</p>
+      <h1 className="mt-2 text-xl font-semibold tracking-tight text-fg">Load the sample documents</h1>
+      <p className="mt-2 text-sm text-muted">
+        Twelve documents from Acme, a made-up company: policies, runbooks and three files with planted prompt
+        injections. Ask them questions, then watch the risk gate hold a risky tool call. You can delete them later.
+      </p>
       <div className="mt-8 flex flex-col gap-3">
-        {/* STUB (Day 1): seeding needs the API (Day 2). /app explains what's missing. */}
-        <Link
-          href="/app?sample=requested"
-          className="inline-flex h-11 items-center justify-center rounded-sm bg-accent px-4 text-sm font-medium text-on-accent transition-colors duration-150 hover:bg-fg"
-        >
-          {sampleStep.action}
-        </Link>
+        <LoadSampleButton initial={status.ok ? status.data : null} redirectTo="/app/documents" size="lg" />
         <Link
           href="/app"
           className="inline-flex min-h-11 items-center justify-center self-center rounded-sm px-3 text-sm text-muted underline-offset-4 hover:text-fg hover:underline"
         >
           Skip for now
         </Link>
+        {process.env.NODE_ENV === "development" ? (
+          <p className="text-center text-xs text-dim">
+            Dev: the ingest worker does the loading. If nothing moves, run{" "}
+            <code className="font-mono text-fg">uv run python -m ingest.worker</code> in <code className="font-mono">ingest/</code>.
+          </p>
+        ) : null}
       </div>
     </>
   );

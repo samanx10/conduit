@@ -86,8 +86,15 @@ def test_nul_bytes_are_stripped_from_pdf_pages(tmp_path: Path, monkeypatch):
         page.insert_text((72, 72), "hello world")
         doc.save(path)
 
-    real = extract_mod._page_text
-    monkeypatch.setattr(extract_mod, "_page_text", lambda p: real(p) + "\x00tail")
+    real = extract_mod._page_dict
+
+    def with_nul(page):
+        data = real(page)
+        spans = data["blocks"][0]["lines"][0]["spans"]
+        spans.append({**spans[-1], "text": "\x00tail"})
+        return data
+
+    monkeypatch.setattr(extract_mod, "_page_dict", with_nul)
     pages = extract(path)
     assert "\x00" not in pages[0].text
     assert "tail" in pages[0].text

@@ -1,0 +1,52 @@
+# ADR-009: Local semantic embeddings, one vector space per model
+
+- **Status:** accepted (2026-12-24)
+- **Context:** Until now every vector was hashing-v1 (ADR-003): lexical, offline and deterministic, but not semantic. On the retrieval eval its vector channel trails keyword search, so a paraphrased question that shares no words with its passage is found by neither channel, and the answer gate's vector score barely separates an answerable question from an unanswerable one. Embeddings also lived in one column, `chunks.embedding vector(768)`, so a second model needed a migration and a full re-embed with search broken in between (ADR-008's consequences). Phase 8 adds a real model that runs in the deployment, lets a workspace bring its own provider, and lets a workspace move between them without losing search.
+
+## Decision
+
+1. **Model: `MongoDB/mdbr-leaf-ir`, fp32 ONNX, in a sidecar.** 23M parameters, Apache-2.0, 768 dimensions (a 384 to 768 dense layer after mean pooling), pinned to revision `4262131b32c3182bd06e67e92ae69d7bd66e0c5c`. It runs in `embedder/`, a small stdlib HTTP server around ONNX Runtime that speaks the OpenAI `POST /v1/embeddings` shape, with the model files baked into the image and checked by sha256. Queries get the model's prefix (`Represent this sentence for searching relevant passages: `); passages get none. The gateway (queries) and the worker (chunks) both call it, so there is one implementation of the model, and its vectors are held to sentence-transformers' by `contracts/embedding-leaf-ir.json` (cosine >= 0.999, CI's embedder job).
+2. **Spike (re-run 2026-12-24, Apple M5, 10 cores; `embedder/tools/compare_exports.py`, `python -m embedder.bench`).** The fallback (`snowflake-arctic-embed-m-v1.5`) was not needed.
+
+   | Export | min cosine vs sentence-transformers | batch vs single | query p50, 1 / 2 / 4 threads | chunks/s, batch 64, 1 / 2 / 4 threads |
+   | --- | --- | --- | --- | --- |
+   | fp32 `model.onnx` | 1.0000 | 1.0000 | 1.61 / 1.27 / 1.14 ms | 188 / 287 / 364 |
+   | int8 `model_quantized.onnx` | 0.99773 | 0.99890 | 1.40 / 1.02 / 0.82 ms | faster |
+   | fp16 | 1.0000 | 1.0000 | slower than fp32 on CPU | |
+
+   The plan preferred int8; it misses the 0.999 contract (its batch and single vectors disagree too), so **fp32 ships**. The cost is about 0.3 ms per query. Server benchmark on fp32 with ~217-token passages, batches of 256: 2 threads p50 1.39 ms / p95 1.42 ms per query, 124 chunks/s; cold start 0.06 s after the image is built; peak RSS about 250 MB (compose caps it at 512 MB).
+3. **Embedding spaces.** Migration 00200 adds `embedding_spaces` (one row per model: provider, model, prefixes, its answer gate and a canary fingerprint) and `chunk_embeddings (chunk_id, space, tenant_id, embedding halfvec(768))` with **one partial HNSW index per space**. The gateway writes the space id into its vector query as a literal so the planner matches the partial index; a bind parameter would not. Spaces seeded: 0 `hashing-v1`, 1 `leaf-ir-768`, 2 `openai-768` (OpenAI-compatible, `dimensions: 768`), 3 `gemini-768` (`outputDimensionality: 768`). `halfvec` halves the index for no measurable loss at 768 dims. Existing vectors are copied into space 0, and a compat trigger copies any vector still written to `chunks.embedding` into space 0, so fixtures and tools that predate this keep working until 00210 drops the column.
+4. **A workspace searches exactly one space.** `tenants.embedding_space` (NULL follows `settings.default_space`) is the space search reads; `tenants.embedding_space_next` is the one a switch is filling. While a switch runs, new chunks are written to both, and search stays on the old space until the last re-embed job flips the tenant in the same transaction that writes its vectors, then deletes the old space's rows. `migrate set-default-space` (or `EMBEDDING_DEFAULT_SPACE` after `up`) changes the default for new workspaces and pins existing ones to the old default, since that is where their vectors are. Compose defaults to `leaf-ir-768`; a bare install and the tests stay on `hashing-v1`.
+5. **Small tenants beside large ones.** The vector query runs in a read-only transaction with `hnsw.iterative_scan = relaxed_order` and `hnsw.ef_search = 100` (`RETRIEVAL_EF_SEARCH`), and Go re-sorts the relaxed order. This needs pgvector >= 0.8; compose and CI pin `pgvector/pgvector:1.0.0-pg17`. `TestSmallTenantIsNotStarvedByOthers` forces the HNSW plan beside 5,000 foreign vectors: with iterative scan off the small tenant gets nothing back, with it on it gets its 3 vectors. This closes ADR-008's first consequence.
+6. **Degrade, don't fail.** Query embeddings have a 250 ms timeout (`EMBED_QUERY_TIMEOUT`), a bounded LRU cache with singleflight, and no retries. When a query can't be embedded (sidecar down, BYOK provider down or out of quota, no key) search runs keyword-only and every response says `degraded: true`; `/v1/answer` then gates on keyword coverage alone, so it refuses rather than errors. The worker treats an unreachable embedder like unreachable storage (back off, no attempt used) and a rejected key as a document failure with a reason.
+7. **Fingerprint canary.** The first write to a local space stores the vector of a fixed canary sentence on its row. At start the gateway embeds the canary and compares (cosine >= 0.999): a different model behind `EMBEDDER_URL` refuses to start, an unreachable embedder starts degraded. The worker checks once per process and writes nothing on a mismatch. A default space of `leaf-ir-768` without `EMBEDDER_URL` refuses to start.
+8. **Per-space answer gate, calibrated.** `min_evidence_score` and `min_coverage` live on the space row (`ANSWER_MIN_SCORE > 0` still overrides for every space). `evals/retrieval/calibrate.py` sets them: the lowest min_score refusing every unanswerable question with a 0.02 margin, min_coverage likewise above every unanswerable's keyword coverage, in-sample on the 50-question eval. Numbers below. `hashing-v1` keeps its phase 2 gate (0.30 / 0.5) so `EMBEDDER=none` behaves as before; the BYOK spaces carry placeholders because CI has no key.
+9. **Re-embed jobs are their own queue.** `reembed_jobs` (leased, fenced, fair across tenants by the same turn table the ingest queue uses, run when the ingest queue is idle) rather than `ingest_jobs` with a kind: a re-embed must not mark a ready document as ingesting or take the one open ingest job a document may have, and it reads chunks rather than the source file. `python -m ingest.reembed --tenant <id> | --all-tenants --space <name> [--drain]` and `PUT /v1/settings/embeddings` queue them; choosing the current space cancels (jobs and partial vectors go), choosing the target again retries failed documents, and a workspace with nothing ready switches at once. Lock order is tenant row, then job row, everywhere.
+10. **Bring your own embeddings.** An admin can store an OpenAI-compatible or Gemini key for the workspace. It is sealed with AES-256-GCM under `CONDUIT_SECRETS_KEY`, bound to `embedding:<tenant>` as associated data (a sealed key copied to another workspace doesn't open), shown back only as its last four characters, and every change writes an admin event. Choosing a BYOK space needs explicit consent that document text and queries leave the deployment. Provider calls go through a guard that refuses internal addresses after DNS resolution and follows no redirects (dev mode excepted), and error messages never echo a response body. The key's model can't change while a space uses it (that would mix two models in one space); the key can rotate. `ALLOW_BYOK_EMBEDDINGS=false` turns the feature off for the deployment.
+
+## Measured (evals/retrieval, 2026-12-24, Apple M5)
+
+Method: on the seeded corpus, `evals/retrieval/run.py --space <name>` moves acme to the space through `python -m ingest.reembed --drain` (the worker's code), boots the real gateway as its runtime login and asks the 50 questions: 32 answerable (19 paraphrased), 5 ACL, 18 unanswerable (8 near misses whose topic is in the corpus). Answerable questions score recall@5 and MRR per channel over the documents that answer them. Then `calibrate.py` sweeps the gate from the evidence `/v1/answer` reports.
+
+| Space | vector recall@5 / MRR | keyword | hybrid | ACL | gate | unanswerable refused | false refusals |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| hashing-v1 | 0.750 / 0.633 | 0.906 / 0.786 | 0.906 / 0.742 | 5/5 | 0.30 / 0.5 (phase 2) | 13/18 | 18/32 |
+| hashing-v1, phase 8 rule | | | | | 0.41 / 0.7 | 18/18 | 24/32 |
+| leaf-ir-768 | **1.000 / 0.984** | 0.906 / 0.786 | **1.000 / 0.923** | 5/5 | 0.47 / 0.7 (calibrated) | 18/18 | 15/32 |
+
+At the same refuse-everything-unanswerable rule, leaf-ir refuses 15 answerable questions to hashing's 24. That is still a lot: the highest-scoring unanswerable question (0.447, "How many days ahead must an on-call shift swap be requested?") scores above 14 answerable ones, so on this corpus a vector threshold alone can't separate them. The calibration is in-sample and the corpus is twelve short documents; treat both columns as indicative.
+
+## Consequences
+
+- The default compose stack runs one more container (about 250 MB resident) and the image carries the model (93 MB of the 890 MB image). A deployment can stay on hashing-v1 with no sidecar.
+- Switching a workspace's space costs one embedding pass over its chunks; search is never empty in between, but answers keep the old space's quality until the flip.
+- `chunks.embedding` is legacy and nullable. 00210 drops it and the compat trigger once nothing writes it; until then fixtures that still write it land in space 0.
+- The answer gate refuses more often with a semantic model calibrated to refuse every unanswerable question. Lowering min_score trades false refusals for answering near misses: the sweep is in `calibrate.py`'s output.
+- `/healthz` stays 200 when the embedder is down, by design: the gateway works, degraded. A readiness check that failed on it would take search down with it.
+
+## Revisit if
+
+- A larger or multilingual corpus moves recall or the false-refusal count materially, or a better small model under the same licence passes the 0.999 contract.
+- int8 export quality improves to the contract (it would cut query latency by about 25 %).
+- BYOK spaces get a calibration run with a real key.
+- A deployment's re-embed throughput (about 120 chunks/s at 2 threads) is too slow for its corpus.

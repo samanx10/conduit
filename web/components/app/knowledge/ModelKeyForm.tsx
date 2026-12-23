@@ -1,12 +1,15 @@
 "use client";
 
-import { KeyRound } from "lucide-react";
-import { useActionState, useState, useTransition } from "react";
+import { KeyRound, PlugZap } from "lucide-react";
+import { useActionState, useRef, useState, useTransition } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { clearModelKey, type KeyFormState, saveModelKey } from "@/lib/knowledge-actions";
+import type { KeyTest } from "@/lib/document-format";
+import { formatDuration } from "@/lib/format";
+import { submitKeepingValues } from "@/lib/form-submit";
+import { clearModelKey, type KeyFormState, saveModelKey, testModelKey } from "@/lib/knowledge-actions";
 import type { ModelKey } from "@/lib/knowledge";
 import { DEFAULT_MODEL, type Provider, PROVIDER_LABEL, takesBaseURL } from "@/lib/providers";
 import { cn } from "@/lib/utils";
@@ -32,9 +35,40 @@ const PROVIDERS: { value: Provider; label: string; hint: string }[] = [
  */
 export function ModelKeyForm({ current }: { current: ModelKey }) {
   const [provider, setProvider] = useState<Provider>(current.provider ?? "anthropic");
-  const [state, action, saving] = useActionState<KeyFormState, FormData>(saveModelKey, { error: null, saved: false });
+  // A key that saved is tested straight away, so a typo shows now, not on the next question.
+  const formRef = useRef<HTMLFormElement>(null);
+  // A refused key stays in the field to fix; a saved one is cleared (the form never shows it again).
+  const [state, action, saving] = useActionState<SaveState, FormData>(
+    async (prev, form) => {
+      const saved = await saveModelKey(prev, form);
+      if (!saved.saved) return { ...saved, test: null, testError: null };
+      const keyField = formRef.current?.elements.namedItem("api_key");
+      if (keyField instanceof HTMLInputElement) keyField.value = "";
+      const t = await testModelKey();
+      return { ...saved, test: t.ok ? t.data : null, testError: t.ok ? null : t.error };
+    },
+    { error: null, saved: false, test: null, testError: null },
+  );
   const [clearError, setClearError] = useState<string | null>(null);
   const [clearing, startClear] = useTransition();
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const [test, setTest] = useState<KeyTest | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [testing, startTest] = useTransition();
+
+  function runTest() {
+    startTest(async () => {
+      const res = await testModelKey();
+      if (res.ok) {
+        setTest(res.data);
+        setTestError(null);
+      } else {
+        setTest(null);
+        setTestError(res.error);
+      }
+    });
+  }
+
 
   if (!current.enabled) {
     return (
@@ -59,31 +93,54 @@ export function ModelKeyForm({ current }: { current: ModelKey }) {
             </span>
             {current.base_url ? <span className="font-mono text-xs text-muted">{current.base_url}</span> : null}
           </p>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <p role="alert" className="text-xs text-danger empty:hidden">
               {clearError}
             </p>
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={clearing}
-              onClick={() =>
-                startClear(async () => {
-                  const res = await clearModelKey();
-                  setClearError(res.error);
-                })
-              }
-            >
-              {clearing ? <Spinner /> : null}
-              Clear key
-            </Button>
+            {confirmingClear ? (
+              <>
+                <span className="text-xs text-fg">Answers go back to the offline fake model.</span>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={clearing}
+                  onClick={() =>
+                    startClear(async () => {
+                      const res = await clearModelKey();
+                      setClearError(res.error);
+                      if (!res.error) {
+                        setConfirmingClear(false);
+                        setTest(null);
+                      }
+                    })
+                  }
+                >
+                  {clearing ? <Spinner /> : null}
+                  Clear key
+                </Button>
+                <Button variant="ghost" size="sm" disabled={clearing} onClick={() => setConfirmingClear(false)}>
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button size="sm" disabled={testing} onClick={runTest}>
+                  {testing ? <Spinner /> : <PlugZap />}
+                  Test
+                </Button>
+                <Button variant="danger" size="sm" onClick={() => setConfirmingClear(true)}>
+                  Clear key
+                </Button>
+              </>
+            )}
           </div>
+          <TestResult test={test} error={testError} testing={testing} />
         </div>
       ) : (
         <p className="text-sm text-muted">No key stored. Answers come from the offline fake model.</p>
       )}
 
-      <form action={action} className="flex max-w-lg flex-col gap-4">
+      <form ref={formRef} onSubmit={submitKeepingValues(action)} className="flex max-w-lg flex-col gap-4">
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-2 text-13 text-muted">Provider</legend>
           {PROVIDERS.map((p) => (
@@ -139,13 +196,41 @@ export function ModelKeyForm({ current }: { current: ModelKey }) {
         <div className="flex flex-wrap items-center gap-3">
           <Button type="submit" variant="primary" disabled={saving}>
             {saving ? <Spinner /> : null}
-            Save key
+            {saving ? "Saving and testing" : "Save key"}
           </Button>
           <p role={state.error ? "alert" : "status"} className={cn("text-xs empty:hidden", state.error ? "text-danger" : "text-muted")}>
-            {state.error ?? (state.saved ? "Saved. Only the last four characters are kept visible." : "")}
+            {state.error ??
+              (state.saved && current.configured ? "Saved. Only the last four characters are kept visible." : "")}
           </p>
+          {/* Once the key is cleared, the test of it no longer says anything. */}
+          {state.saved && current.configured ? (
+            <TestResult test={state.test} error={state.testError} testing={false} />
+          ) : null}
         </div>
       </form>
     </div>
+  );
+}
+
+type SaveState = KeyFormState & { test: KeyTest | null; testError: string | null };
+
+/** The last key test: ok and how long one tiny call took, or the provider's error. */
+function TestResult({ test, error, testing }: { test: KeyTest | null; error: string | null; testing: boolean }) {
+  const failed = error !== null || (test !== null && !test.ok);
+  return (
+    <p
+      role={failed ? "alert" : "status"}
+      className={cn("w-full text-xs empty:hidden", failed ? "text-danger" : "text-muted")}
+    >
+      {testing
+        ? "Testing the key with one short call…"
+        : error
+          ? `The test could not run: ${error}`
+          : test
+            ? test.ok
+              ? `Works: ${test.model} answered in ${formatDuration(test.latency_ms)}.`
+              : `The provider refused the key${test.error ? `: ${test.error}` : "."}`
+            : ""}
+    </p>
   );
 }

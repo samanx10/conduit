@@ -1,0 +1,24 @@
+{
+  "about": "Golden MCP exchanges emitted by gateway/internal/server/contract_test.go. Tracebase's stand-in gateway serves the same files (tracebase/api/tests/contracts/conduit-mcp). Regenerate with CONDUIT_CONTRACTS_UPDATE=1 go test ./internal/server -run TestMCPContract.",
+  "requires": [
+    "withdraw_call",
+    "conduit/risk"
+  ],
+  "scenarios": [
+    "token",
+    "tools_list",
+    "call_ok",
+    "call_refused",
+    "call_held",
+    "status_pending",
+    "status_approved",
+    "call_held_again",
+    "status_rejected",
+    "call_held_third",
+    "withdraw",
+    "withdraw_again",
+    "status_withdrawn",
+    "status_unknown",
+    "unauthorized"
+  ]
+}

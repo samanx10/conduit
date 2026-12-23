@@ -1,0 +1,53 @@
+{
+  "about": "tools/call of a tool the agent isn't granted: DENIED",
+  "request": {
+    "json": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "caller": {
+            "agent": "it-triage-conduit",
+            "product": "tracebase",
+            "version": "v1"
+          },
+          "idempotency_key": "run_0123456789ab:1:0",
+          "trace_id": "run_0123456789ab",
+          "trace_url": "http://localhost:3002/app/runs/run_0123456789ab"
+        },
+        "arguments": {
+          "email": "ann@acme.example"
+        },
+        "name": "lookup_user"
+      }
+    },
+    "method": "POST",
+    "path": "/mcp"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "_meta": {
+          "conduit/audit_id": 2,
+          "conduit/decision": "DENIED"
+        },
+        "content": [
+          {
+            "text": "{\"audit_id\":2,\"code\":\"DENIED\",\"message\":\"tool not granted\"}",
+            "type": "text"
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "audit_id": 2,
+          "code": "DENIED",
+          "message": "tool not granted"
+        }
+      }
+    }
+  }
+}

@@ -10,7 +10,16 @@ import { Button } from "@/components/ui/button";
  * embeddings go at once, and it can't be undone. The request goes to
  * /api/documents/[id], which forwards it to the gateway with the session's token.
  */
-export function DeleteDocumentButton({ documentId, title }: { documentId: string; title: string }) {
+export function DeleteDocumentButton({
+  documentId,
+  title,
+  afterDelete,
+}: {
+  documentId: string;
+  title: string;
+  /** Where to go once it is gone (the detail page leaves for the list). */
+  afterDelete?: string;
+}) {
   const router = useRouter();
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
@@ -28,7 +37,8 @@ export function DeleteDocumentButton({ documentId, title }: { documentId: string
       }
       // 404: already gone (another tab, another member). Refresh either way.
       setConfirming(false);
-      router.refresh();
+      if (afterDelete) router.push(afterDelete);
+      else router.refresh();
     } catch {
       setError("Delete failed: the app could not be reached.");
     } finally {
@@ -51,7 +61,7 @@ export function DeleteDocumentButton({ documentId, title }: { documentId: string
           </Button>
         </>
       ) : (
-        <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(true)}>
+        <Button type="button" variant="ghost" size="sm" aria-label={`Delete ${title}`} onClick={() => setConfirming(true)}>
           Delete
         </Button>
       )}

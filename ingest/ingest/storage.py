@@ -1,7 +1,8 @@
 """Read an uploaded document from wherever the gateway stored it.
 
-documents.source_uri is either an absolute path (STORAGE=local: the worker
-sees the same directory) or s3://bucket/key (STORAGE=s3: any S3-compatible
+documents.source_uri is an absolute path (STORAGE=local: the worker sees the
+same directory), sample://<corpus>/<file> (the bundled sample corpus, read in
+place) or s3://bucket/key (STORAGE=s3: any S3-compatible
 store, e.g. AWS S3, Cloudflare R2, MinIO, or GCS through its interoperability
 API). For s3:// the object is downloaded to a temporary file, so extraction
 (PyMuPDF wants a path) works the same for both.
@@ -35,6 +36,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ingest.extract import ExtractionError
+from ingest.sample import SAMPLE_SCHEME
+from ingest.sample import resolve as resolve_sample
 
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 TIMEOUT_SECONDS = 60
@@ -72,6 +75,10 @@ class S3Settings:
 @contextlib.contextmanager
 def local_copy(uri: str, s3: S3Settings | None = None) -> Iterator[Path]:
     """Yield a local path holding the document's bytes, cleaned up afterwards."""
+    if uri.startswith(SAMPLE_SCHEME):
+        # The bundled sample corpus (ingest/sample.py), read in place.
+        yield resolve_sample(uri)
+        return
     if not uri.startswith("s3://"):
         yield Path(uri)
         return

@@ -12,13 +12,14 @@ import (
 // anything else is the gateway's error and is not shown to the caller.
 //
 // A high-risk tool never runs here, even if a misconfigured pipeline skipped
-// the risk gate: it runs only from an approval (internal/approvals).
+// the risk gate: it runs only from an approval (internal/approvals), or when
+// the risk gate applied a workspace policy that allows it (PolicyAllowed).
 type Execute struct{}
 
 func (Execute) Name() string { return "execute" }
 
 func (Execute) Run(ctx context.Context, call *Call) Decision {
-	if call.Entry.Risk == "high" {
+	if call.Entry.Risk == "high" && !call.PolicyAllowed {
 		return Decision{Code: Error, Reason: "high-risk tool reached execute without an approval",
 			Err: errors.New("risk gate bypassed")}
 	}

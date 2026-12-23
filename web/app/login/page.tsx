@@ -49,7 +49,7 @@ async function Login({ searchParams }: Pick<PageProps<"/login">, "searchParams">
   // Already signed in: don't show the form again.
   const user = await getCurrentUser();
   if (user) {
-    redirect(user.workspaceId ? destination : "/onboarding");
+    redirect(destination);
   }
 
   return (

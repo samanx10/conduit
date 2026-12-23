@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samanx10/conduit/gateway/internal/adminlog"
 	"github.com/samanx10/conduit/gateway/internal/testdb"
 )
 
@@ -21,7 +22,7 @@ func TestQuotaHoldsUnderConcurrentUploads(t *testing.T) {
 
 	quota := Quota{MaxDocuments: 3, MaxBytes: 1 << 20}
 	for i := range 2 {
-		if _, err := st.EnqueueDocument(ctx, tenant, "Doc", fmt.Sprintf("/tmp/q/%s/%d.md", tenant, i), "text/markdown", 100, quota); err != nil {
+		if _, err := st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Doc", SourceURI: fmt.Sprintf("/tmp/q/%s/%d.md", tenant, i), Mime: "text/markdown", Size: 100}, quota); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -32,7 +33,7 @@ func TestQuotaHoldsUnderConcurrentUploads(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := st.EnqueueDocument(ctx, tenant, "Doc", fmt.Sprintf("/tmp/q/%s/r%d.md", tenant, i), "text/markdown", 100, quota)
+			_, err := st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Doc", SourceURI: fmt.Sprintf("/tmp/q/%s/r%d.md", tenant, i), Mime: "text/markdown", Size: 100}, quota)
 			mu.Lock()
 			defer mu.Unlock()
 			var q ErrQuota
@@ -64,19 +65,19 @@ func TestByteQuotaAndDeleteFreesIt(t *testing.T) {
 	tenant := testdb.Tenant(t, pool, "quota_bytes")
 	quota := Quota{MaxDocuments: 100, MaxBytes: 1000}
 
-	first, err := st.EnqueueDocument(ctx, tenant, "Big", "/tmp/qb/"+tenant+"/1.md", "text/markdown", 900, quota)
+	first, err := st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Big", SourceURI: "/tmp/qb/" + tenant + "/1.md", Mime: "text/markdown", Size: 900}, quota)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = st.EnqueueDocument(ctx, tenant, "Too much", "/tmp/qb/"+tenant+"/2.md", "text/markdown", 200, quota)
+	_, err = st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Too much", SourceURI: "/tmp/qb/" + tenant + "/2.md", Mime: "text/markdown", Size: 200}, quota)
 	var q ErrQuota
 	if !errors.As(err, &q) {
 		t.Fatalf("over the byte cap: got %v", err)
 	}
-	if _, err := st.DeleteDocument(ctx, tenant, nil, first.DocumentID, "user_1"); err != nil {
+	if _, err := st.DeleteDocument(ctx, tenant, nil, first.DocumentID, adminlog.Actor{ID: "user_1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueDocument(ctx, tenant, "Fits now", "/tmp/qb/"+tenant+"/3.md", "text/markdown", 200, quota); err != nil {
+	if _, err := st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Fits now", SourceURI: "/tmp/qb/" + tenant + "/3.md", Mime: "text/markdown", Size: 200}, quota); err != nil {
 		t.Fatalf("deleting a document must free its bytes: %v", err)
 	}
 }
@@ -88,7 +89,7 @@ func TestDeleteDocument(t *testing.T) {
 	tenant := testdb.Tenant(t, pool, "delete_doc")
 	other := testdb.Tenant(t, pool, "delete_other")
 
-	q, err := st.EnqueueDocument(ctx, tenant, "Runbook", "/tmp/d/"+tenant+".md", "text/markdown", 42, Quota{})
+	q, err := st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Runbook", SourceURI: "/tmp/d/" + tenant + ".md", Mime: "text/markdown", Size: 42}, Quota{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,10 +102,16 @@ func TestDeleteDocument(t *testing.T) {
 
 	// Another tenant, a malformed id and an unknown id all read as not found.
 	for name, call := range map[string]func() error{
-		"other tenant": func() error { _, err := st.DeleteDocument(ctx, other, nil, q.DocumentID, "user_2"); return err },
-		"not a uuid":   func() error { _, err := st.DeleteDocument(ctx, tenant, nil, "1 OR 1=1", "user_1"); return err },
+		"other tenant": func() error {
+			_, err := st.DeleteDocument(ctx, other, nil, q.DocumentID, adminlog.Actor{ID: "user_2"})
+			return err
+		},
+		"not a uuid": func() error {
+			_, err := st.DeleteDocument(ctx, tenant, nil, "1 OR 1=1", adminlog.Actor{ID: "user_1"})
+			return err
+		},
 		"unknown": func() error {
-			_, err := st.DeleteDocument(ctx, tenant, nil, "00000000-0000-0000-0000-000000000000", "user_1")
+			_, err := st.DeleteDocument(ctx, tenant, nil, "00000000-0000-0000-0000-000000000000", adminlog.Actor{ID: "user_1"})
 			return err
 		},
 	} {
@@ -116,16 +123,25 @@ func TestDeleteDocument(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE documents SET acl = '{hr}' WHERE id = $1`, q.DocumentID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DeleteDocument(ctx, tenant, []string{"finance"}, q.DocumentID, "user_1"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.DeleteDocument(ctx, tenant, []string{"finance"}, q.DocumentID, adminlog.Actor{ID: "user_1"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("restricted document deleted by a non-member: %v", err)
 	}
 
-	del, err := st.DeleteDocument(ctx, tenant, []string{"hr"}, q.DocumentID, "user_1")
+	del, err := st.DeleteDocument(ctx, tenant, []string{"hr"}, q.DocumentID, adminlog.Actor{ID: "user_1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if del.Chunks != 3 || del.Title != "Runbook" || del.StorageDeletion == 0 {
 		t.Fatalf("deleted %+v", del)
+	}
+	// The refused deletes above wrote nothing; this one wrote one admin event.
+	events, err := adminlog.Recent(ctx, pool, tenant, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Action != adminlog.DocumentDelete || events[0].TargetID != q.DocumentID ||
+		events[0].Actor != "user_1" || events[0].Detail["chunks"] != 3.0 || events[0].Detail["title"] != nil {
+		t.Fatalf("admin events %+v", events)
 	}
 	var docs, chunks, jobs int
 	_ = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM documents WHERE id = $1),
@@ -153,7 +169,7 @@ func TestDeleteDocument(t *testing.T) {
 	}
 
 	// Deleting it again is not found, and writes no second trace.
-	if _, err := st.DeleteDocument(ctx, tenant, []string{"hr"}, q.DocumentID, "user_1"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.DeleteDocument(ctx, tenant, []string{"hr"}, q.DocumentID, adminlog.Actor{ID: "user_1"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second delete: %v", err)
 	}
 
@@ -210,7 +226,7 @@ func TestQuotaWaitsForAnUploadInFlight(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := st.EnqueueDocument(ctx, tenant, "Second", "/tmp/w/2.md", "text/markdown", 1, quota)
+		_, err := st.EnqueueDocument(ctx, Upload{Tenant: tenant, Title: "Second", SourceURI: "/tmp/w/2.md", Mime: "text/markdown", Size: 1}, quota)
 		done <- err
 	}()
 	select {

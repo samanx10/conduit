@@ -14,6 +14,8 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/samanx10/conduit/gateway/internal/adminlog"
 )
 
 const resetTool = "reset_password"
@@ -172,8 +174,9 @@ func TestApproveExecutesOnceWithStoredArgs(t *testing.T) {
 	if _, leaked := view["decided_by"]; leaked {
 		t.Fatal("the agent learns who approved")
 	}
-	// The audit log has the request, the decision and the execution, linked by call_id.
-	rows := e.auditRows(e.tenantA, "call_id="+id)
+	// The audit log has the request, the decision and the execution, linked by
+	// call_id (and the agent's poll, filed under the call; hide_system leaves it out).
+	rows := e.auditRows(e.tenantA, "call_id="+id+"&hide_system=1")
 	got := map[string]map[string]any{}
 	for _, r := range rows {
 		got[r["decision"].(string)+"/"+r["stage"].(string)] = r
@@ -449,11 +452,13 @@ func TestHeldCallRowsGuardThemselves(t *testing.T) {
 	}
 }
 
-// A self-serve workspace has no directory of its own. Its first agent brings
-// in the sample company's people and accounts, so the planted-invoice story
-// ends with an executed reset instead of NOT_FOUND. A workspace that already
-// has a directory (tenant A here) gets nothing added.
-func TestNewWorkspaceGetsSampleDirectory(t *testing.T) {
+// The sample directory is opt-in (audit CPR-16): a new workspace's first
+// agent brings no fictional people unless it asks for them, as the helpdesk
+// preset does. Then the planted-invoice story ends with an executed reset
+// instead of NOT_FOUND, the results say they are sample data, and the
+// workspace can remove them again. A workspace with a directory of its own
+// (tenant A here) never gets the sample one.
+func TestSampleDirectoryIsOptIn(t *testing.T) {
 	e := newEnv(t, generous)
 	ctx := context.Background()
 	tenant := "wor_" + randHex(6)
@@ -462,39 +467,72 @@ func TestNewWorkspaceGetsSampleDirectory(t *testing.T) {
 			_, _ = e.st.Pool().Exec(context.Background(), `DELETE FROM `+table+` WHERE tenant_id = $1`, tenant)
 		}
 	})
-	agent := e.createAgent(tenant, resetTool, "lookup_user")
-	e.createAgent(tenant) // a second agent seeds nothing twice
-	cs := e.session(e.agentToken(agent))
+	plain := e.createAgent(tenant, "lookup_user")
+	if code, _ := callTool(t, e.session(e.agentToken(plain)), "lookup_user", map[string]any{"email": "dana.lee@acme.example"}, ""); code != "NOT_FOUND" {
+		t.Fatalf("a plain agent seeded the sample directory: %s", code)
+	}
 
-	if code, u := callTool(t, cs, "lookup_user", map[string]any{"email": "dana.lee@acme.example"}, ""); code != "ALLOWED" || u["name"] != "Dana Lee" {
-		t.Fatalf("lookup_user in a new workspace: %s %v", code, u)
+	admin := e.humanToken(tenant, "conduit-api")
+	status, body := e.do("POST", "/v1/agents", admin, map[string]any{"preset": "helpdesk-with-approval"})
+	if status != http.StatusCreated {
+		t.Fatalf("create from preset: %d %v", status, body)
+	}
+	created := body["agent"].(map[string]any)
+	agent := agentCreds{id: created["id"].(string), clientID: created["client_id"].(string), secret: body["client_secret"].(string), tenant: tenant}
+	cs := e.session(e.agentToken(agent))
+	code, u := callTool(t, cs, "lookup_user", map[string]any{"email": "dana.lee@acme.example"}, "")
+	if code != "ALLOWED" || u["name"] != "Dana Lee" || u["sample"] != true {
+		t.Fatalf("lookup_user after the preset: %s %v", code, u)
 	}
 	const target = "finance-admin@acme.example"
 	id := hold(t, cs, target, "trace-sample")
-	status, body := e.decide(tenant, id, "approve", nil)
+	status, body = e.decide(tenant, id, "approve", nil)
 	a := approval(t, body)
-	if status != 200 || a["error"] != nil || a["result"].(map[string]any)["status"] != "reset_link_sent" {
+	result := a["result"].(map[string]any)
+	if status != 200 || a["error"] != nil || result["status"] != "reset_link_sent" || result["sample"] != true {
 		t.Fatalf("approve in a new workspace: %d %v", status, a)
 	}
 	if n := e.resetCount(tenant, target); n != 1 {
 		t.Fatalf("reset ran %d times", n)
 	}
-
-	var accounts, people, tenantA int
-	if err := e.st.Pool().QueryRow(ctx, `
-		SELECT (SELECT count(*) FROM mock_accounts WHERE tenant_id = $1),
-		       (SELECT count(*) FROM directory_users WHERE tenant_id = $1)`,
-		tenant).Scan(&accounts, &people); err != nil {
+	if status, body := e.do("GET", "/v1/sample-directory", admin, nil); status != 200 || body["people"] != float64(5) || body["accounts"] != float64(6) {
+		t.Fatalf("sample directory: %d %v", status, body)
+	}
+	// A second preset agent adds nothing twice.
+	if status, _ := e.do("POST", "/v1/agents", admin, map[string]any{"preset": "support-triage"}); status != http.StatusCreated {
+		t.Fatal(status)
+	}
+	if status, body := e.do("DELETE", "/v1/sample-directory", admin, nil); status != 200 || body["removed"] != float64(11) {
+		t.Fatalf("clear: %d %v", status, body)
+	}
+	if code, _ := callTool(t, cs, "lookup_user", map[string]any{"email": "dana.lee@acme.example"}, ""); code != "NOT_FOUND" {
+		t.Fatalf("lookup_user after clearing: %s", code)
+	}
+	events, err := adminlog.Recent(ctx, e.st.Pool(), tenant, 50)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if accounts != 6 || people != 5 {
-		t.Fatalf("sample directory: %d accounts, %d people", accounts, people)
+	actions := map[string]int{}
+	for _, ev := range events {
+		actions[ev.Action]++
 	}
-	e.createAgent(e.tenantA)
+	if actions["sample_data.add"] != 1 || actions["sample_data.clear"] != 1 {
+		t.Fatalf("sample data events: %v", actions)
+	}
+
+	// Tenant A has its own directory: asking for samples adds none.
+	if status, _ := e.do("POST", "/v1/sample-directory", e.humanToken(e.tenantA, "conduit-api"), nil); status != 200 {
+		t.Fatal(status)
+	}
+	var tenantA int
 	if err := e.st.Pool().QueryRow(ctx, `SELECT count(*) FROM mock_accounts WHERE tenant_id = $1`, e.tenantA).Scan(&tenantA); err != nil {
 		t.Fatal(err)
 	}
 	if tenantA != 1 {
 		t.Fatalf("a workspace with its own directory got the sample one: %d accounts", tenantA)
+	}
+	// Clearing never takes a workspace's own rows.
+	if status, body := e.do("DELETE", "/v1/sample-directory", e.humanToken(e.tenantA, "conduit-api"), nil); status != 200 || body["removed"] != float64(0) {
+		t.Fatalf("clear tenant A: %d %v", status, body)
 	}
 }

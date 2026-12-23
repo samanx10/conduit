@@ -56,8 +56,25 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 	if call.TraceID != "" {
 		e.TraceID = &call.TraceID
 	}
+	if call.TraceURL != "" {
+		e.TraceURL = &call.TraceURL
+	}
+	if len(call.Caller) > 0 {
+		e.Caller = call.Caller
+	}
 	if out.Hold != nil {
 		e.CallID = &out.Hold.CallID
+	}
+	// A status poll (get_call_status, withdraw_call) is filed under the call
+	// it reads. An agent polling a call whose state has not changed gets one
+	// row per state; later identical polls only count into it (XDX-14).
+	var poll Poll
+	if r, ok := call.Result.(PollResult); ok && out.Code == Allowed && out.Err == nil {
+		poll.CallID, poll.State = r.PollState()
+		if poll.CallID != "" {
+			e.CallID = &poll.CallID
+			poll.State = call.Tool + ":" + poll.State
+		}
 	}
 	// The audit write must not be lost because the caller hung up mid-call.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -69,8 +86,27 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 		}
 		return p.audit.WriteRefusal(ctx, e, key, p.now())
 	}
+	if pw, ok := p.audit.(PollWriter); ok && poll.CallID != "" && e.TenantID != "" {
+		return pw.WritePoll(ctx, e, poll.CallID, poll.State)
+	}
 	id, err := p.audit.Write(ctx, e)
 	return id, true, err
+}
+
+// PollResult is a tool result that reports on a held call: get_call_status's
+// and withdraw_call's (approvals.StatusView). State is what the poll saw.
+type PollResult interface {
+	PollState() (callID, state string)
+}
+
+// Poll is a status poll's key in the audit log.
+type Poll struct{ CallID, State string }
+
+// PollWriter is an Auditor that collapses repeated identical polls
+// (audit.Log.WritePoll). It returns the state's audit row id and whether this
+// call wrote it.
+type PollWriter interface {
+	WritePoll(ctx context.Context, e audit.Event, callID, state string) (int64, bool, error)
 }
 
 // schemaKeys is the set of top-level properties a tool's input schema names.

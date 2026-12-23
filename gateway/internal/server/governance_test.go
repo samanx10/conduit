@@ -33,9 +33,11 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/embed"
 	"github.com/samanx10/conduit/gateway/internal/mcp"
+	"github.com/samanx10/conduit/gateway/internal/notify"
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/server"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
@@ -59,8 +61,12 @@ type env struct {
 	emailA   string
 	emailB   string
 	stopHTTP func()
+	api      *server.Server
+	activity *store.Activity
 
 	approvals *approvals.Service
+	notify    *notify.Service
+	policies  *approvals.Policies
 }
 
 func newEnv(t *testing.T, limit ratelimit.Limit) *env {
@@ -70,6 +76,13 @@ func newEnv(t *testing.T, limit ratelimit.Limit) *env {
 
 // newEnvTTL sets how long a held call waits (the expiry tests use a second).
 func newEnvTTL(t *testing.T, limit ratelimit.Limit, ttl time.Duration) *env {
+	t.Helper()
+	return newEnvWith(t, limit, ttl, nil)
+}
+
+// newEnvWith lets a test change the governance wiring (caps, limits, the
+// secret hasher) before the server starts serving.
+func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak func(*server.Governance)) *env {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -84,6 +97,15 @@ func newEnvTTL(t *testing.T, limit ratelimit.Limit, ttl time.Duration) *env {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	e := &env{t: t, st: st, tenantA: "it_a_" + randHex(4), tenantB: "it_b_" + randHex(4)}
+	// The tenants go when the test ends, and with them anything a route left
+	// queued (a sample load), which a worker sharing the database would claim.
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for _, id := range []string{e.tenantA, e.tenantB} {
+			_, _ = st.Pool().Exec(ctx, `DELETE FROM ingest_jobs WHERE tenant_id = $1`, id)
+			_, _ = st.Pool().Exec(ctx, `DELETE FROM tenants WHERE id = $1`, id)
+		}
+	})
 	embedder := embed.NewHashing(768)
 	e.chunkA = e.seedTenant(embedder, e.tenantA, "Refund policy: customers get refunds within 30 days.")
 	e.chunkB = e.seedTenant(embedder, e.tenantB, "Refund policy for the other tenant. "+canary+"-TEST secret partner terms.")
@@ -120,12 +142,22 @@ func newEnvTTL(t *testing.T, limit ratelimit.Limit, ttl time.Duration) *env {
 		t.Fatal(err)
 	}
 	e.approvals = held
+	// Oversight, wired as cmd/gateway/oversight.go does.
+	if err := registry.AddSystem(approvals.WithdrawToolDef, held.WithdrawTool()); err != nil {
+		t.Fatal(err)
+	}
+	box, _ := secrets.FromEnv("", true)
+	e.notify = notify.New(st.Pool(), box, notify.Config{WebURL: "http://web.test", AllowPrivate: true, EmailLogOnly: true}, log)
+	e.policies = approvals.NewPolicies(st.Pool(), 0)
+	held.SetNotifier(e.notify)
+	held.SetPolicies(e.policies)
 	auditLog := audit.New(st.Pool())
 	pipe := pipeline.New(registry, st, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: limit}, held, auditLog, log)
 	// One refusal window per test: a minute boundary mid-test must not split it.
 	started := time.Now()
 	pipe.SetClock(func() time.Time { return started })
-	handler := mcp.New(pipeline.Authenticator{Tokens: e.tokens, Agents: st}, st, registry, pipe, log)
+	e.activity = st.NewActivity(time.Minute, log)
+	handler := mcp.New(pipeline.Authenticator{Tokens: e.tokens, Agents: st, Keys: st, Seen: e.activity}, st, registry, pipe, log)
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	e.human = priv
@@ -137,10 +169,23 @@ func newEnvTTL(t *testing.T, limit ratelimit.Limit, ttl time.Duration) *env {
 	verifier := auth.NewHumanVerifier(auth.StaticKeySet{Set: set}, humanIssuer, "conduit-api", "tenant")
 
 	api := server.New(st, verifier, repo, log, nil)
-	api.SetGovernance(&server.Governance{Tokens: e.tokens, Key: key, MCP: handler, Audit: auditLog, Registry: registry, Approvals: held})
-	srv := httptest.NewServer(api.Handler())
+	srv := httptest.NewUnstartedServer(nil)
+	e.url = "http://" + srv.Listener.Addr().String()
+	gov := &server.Governance{Tokens: e.tokens, Key: key, MCP: handler, StaticMCP: handler.StaticKeys(), Audit: auditLog,
+		Registry: registry, Approvals: held, TokenLimiter: ratelimit.NewMemory(),
+		TokenLimit: ratelimit.Limit{PerMinute: 6000, Burst: 1000},
+		Agents:     server.AgentSettings{PublicURL: e.url, WebURL: "http://web.test", RotateOverlap: 10 * time.Minute, MaxAgents: 100}}
+	handler.SetResourceMetadata(e.url + "/.well-known/oauth-protected-resource/mcp")
+	if tweak != nil {
+		tweak(gov)
+	}
+	api.SetGovernance(gov)
+	api.SetOversight(&server.Oversight{Notify: e.notify, Policies: e.policies})
+	srv.Config.Handler = api.Handler()
+	srv.Start()
 	t.Cleanup(srv.Close)
-	e.url = srv.URL
+	t.Cleanup(e.activity.Wait)
+	e.api = api
 	return e
 }
 
@@ -173,7 +218,7 @@ func (e *env) seedTenant(embedder embed.Embedder, tenant, text string) string {
 func (e *env) humanToken(tenant string, aud string) string {
 	now := time.Now()
 	tok, _ := jwt.NewBuilder().Issuer(humanIssuer).Audience([]string{aud}).Subject("user_it").
-		IssuedAt(now).Expiration(now.Add(5*time.Minute)).Claim("role", "user").Claim("tenant", tenant).Build()
+		IssuedAt(now).Expiration(now.Add(5*time.Minute)).Claim("role", "admin").Claim("tenant", tenant).Build()
 	key, _ := jwk.Import(e.human)
 	_ = key.Set(jwk.KeyIDKey, "web")
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.EdDSA(), key))
@@ -312,14 +357,15 @@ func TestToolsListIsTheGrantTable(t *testing.T) {
 		}
 		return strings.Join(out, ",")
 	}
-	// The grant table, plus get_call_status, which every agent has.
-	if got := names(res); got != "get_call_status,search_documents" {
+	// The grant table, plus the system tools every agent has: get_call_status
+	// and withdraw_call, for its own held calls.
+	if got := names(res); got != "get_call_status,search_documents,withdraw_call" {
 		t.Fatalf("tools/list = %v", got)
 	}
 
 	none := e.createAgent(e.tenantA)
 	res, err = e.session(e.agentToken(none)).ListTools(context.Background(), nil)
-	if err != nil || names(res) != "get_call_status" {
+	if err != nil || names(res) != "get_call_status,withdraw_call" {
 		t.Fatalf("agent with no grants sees %v (%v)", names(res), err)
 	}
 }

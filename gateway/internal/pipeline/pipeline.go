@@ -14,9 +14,12 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"time"
 
+	"github.com/samanx10/conduit/gateway/internal/obs"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
 	"github.com/samanx10/conduit/gateway/internal/tools"
 )
@@ -51,6 +54,9 @@ type Decision struct {
 	// Err is an internal error (logged, stored on the audit row, never sent
 	// to the caller verbatim) or a tool-level error such as "not found".
 	Err error
+	// RetryAfter is set on RATE_LIMITED: how long until the call would be
+	// allowed. The caller sees it as retry_after_ms (audit CBE-23).
+	RetryAfter time.Duration
 }
 
 func (d Decision) Decided() bool { return d.Code != "" }
@@ -59,6 +65,11 @@ func (d Decision) Decided() bool { return d.Code != "" }
 type Agent struct {
 	ID     string
 	Tenant string
+	// Groups are the document ACL groups the agent reads as (agents.groups);
+	// stage 2 puts them in the retrieval scope.
+	Groups []string
+	// KeyID is the MCP key the request used, empty for an agent token.
+	KeyID string
 }
 
 // Call is one tools/call as it moves through the stages.
@@ -70,6 +81,12 @@ type Call struct {
 	Tool    string
 	Args    json.RawMessage
 	TraceID string
+	// From the request's _meta (contract K3), validated at the edge: a link
+	// to the caller's own view of the run, who is calling (product, agent,
+	// version), and a key that makes a resent high-risk call the same call.
+	TraceURL       string
+	Caller         json.RawMessage
+	IdempotencyKey string
 
 	// Filled in by the stages.
 	Scope  retrieval.Scope
@@ -77,6 +94,9 @@ type Call struct {
 	Result any
 	// Hold is set by the risk gate when a high-risk call is parked.
 	Hold *Hold
+	// PolicyAllowed is set by the risk gate when a workspace policy lets a
+	// high-risk tool run without a person (mode allow).
+	PolicyAllowed bool
 }
 
 type Stage interface {
@@ -120,7 +140,7 @@ func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, holds H
 		Grant{Registry: registry, Grants: grants},
 		Validate{},
 		limiter,
-		RiskGate{Holds: holds},
+		RiskGate{Holds: holds, Policies: policiesOf(holds)},
 		Execute{},
 	)
 	return &Pipeline{
@@ -144,12 +164,23 @@ func NewWithStages(stages []Stage, auditor Auditor, log *slog.Logger) *Pipeline 
 // SetClock replaces the clock that picks a refusal's audit window (tests).
 func (p *Pipeline) SetClock(now func() time.Time) { p.now = now }
 
+// SetPolicies gives the risk gate the workspace approval policies
+// (approvals.Policies). Without them every tool's risk decides.
+func (p *Pipeline) SetPolicies(src PolicySource) {
+	for i, st := range p.stages {
+		if g, ok := st.(RiskGate); ok {
+			g.Policies = src
+			p.stages[i] = g
+		}
+	}
+}
+
 func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	start := time.Now()
 	out := Outcome{StageUS: map[string]int64{}}
 	for _, stage := range p.stages {
 		t := time.Now()
-		d := stage.Run(ctx, call)
+		d := p.runStage(ctx, stage, call)
 		us := time.Since(t).Microseconds()
 		if _, ok := stage.(Authenticate); ok {
 			// The token was verified at the edge; its time belongs to stage 1.
@@ -174,11 +205,16 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	}
 	out.TotalUS = time.Since(start).Microseconds() + call.AuthUS
 
+	if out.Code == Error {
+		p.log.ErrorContext(ctx, "tool call failed", "stage", out.Stage, "tool", call.Tool,
+			"reason", out.Reason, "error", out.Err)
+	}
+
 	// Stage 8.
 	t := time.Now()
-	id, first, err := p.record(ctx, call, out)
+	id, first, err := p.recordSafely(ctx, call, out)
 	if err != nil {
-		p.log.Error("audit write failed; withholding the result", "error", err, "tool", call.Tool)
+		p.log.ErrorContext(ctx, "audit write failed; withholding the result", "error", err, "tool", call.Tool)
 		if out.Hold != nil && out.Hold.Created {
 			// The risk gate stored the call before this write failed. Left
 			// alone it would sit in the inbox, approvable, with nothing in the
@@ -200,10 +236,54 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	if out.Hold != nil && p.holds != nil {
 		if err := p.holds.LinkAudit(context.WithoutCancel(ctx), call.Scope.Tenant, out.Hold.CallID, id); err != nil {
 			// The hold and its audit row both exist; only the back-link is missing.
-			p.log.Error("link held call to its audit row", "error", err, "call_id", out.Hold.CallID)
+			p.log.ErrorContext(ctx, "link held call to its audit row", "error", err, "call_id", out.Hold.CallID)
 		}
 	}
+	observe(out)
 	return out
+}
+
+// runStage runs one stage. A panic in it is the gateway's error, decided by
+// that stage: the call fails closed and still gets its audit row, so a bug in
+// a tool or a stage is a visible ERROR in the log, not a dropped connection
+// and a call nobody can account for.
+func (p *Pipeline) runStage(ctx context.Context, stage Stage, call *Call) (d Decision) {
+	defer func() {
+		if v := recover(); v != nil {
+			obs.Panics.Inc("pipeline")
+			p.log.ErrorContext(ctx, "panic in pipeline stage", "stage", stage.Name(), "tool", call.Tool,
+				"panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			d = Decision{Code: Error, Reason: "internal error", Err: fmt.Errorf("panic in %s stage: %v", stage.Name(), v)}
+		}
+	}()
+	return stage.Run(ctx, call)
+}
+
+// recordSafely is record with a panic turned into a failed write, which
+// withholds the result like any other audit failure.
+func (p *Pipeline) recordSafely(ctx context.Context, call *Call, out Outcome) (id int64, first bool, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			obs.Panics.Inc("pipeline")
+			p.log.ErrorContext(ctx, "panic writing the audit row", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			id, first, err = 0, false, fmt.Errorf("panic in audit: %v", v)
+		}
+	}()
+	return p.record(ctx, call, out)
+}
+
+// observe feeds the call into the metrics: its decision and deciding stage,
+// and how long each stage took.
+func observe(out Outcome) {
+	stage := out.Stage
+	if stage == "" {
+		stage = "none"
+	}
+	obs.ToolCalls.Inc(string(out.Code), stage)
+	for name, us := range out.StageUS {
+		obs.StageSeconds.Observe(float64(us)/1e6, name)
+	}
+	obs.CallSeconds.Observe(float64(out.TotalUS) / 1e6)
 }
 
 // HoldCanceler is a Holder that can withdraw a hold it just created. The
@@ -215,12 +295,12 @@ type HoldCanceler interface {
 func (p *Pipeline) cancelHold(ctx context.Context, tenant, callID string) {
 	c, ok := p.holds.(HoldCanceler)
 	if !ok {
-		p.log.Error("held call has no audit row and could not be withdrawn", "call_id", callID)
+		p.log.ErrorContext(ctx, "held call has no audit row and could not be withdrawn", "call_id", callID)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := c.CancelHold(ctx, tenant, callID, "audit unavailable"); err != nil {
-		p.log.Error("withdraw held call with no audit row", "error", err, "call_id", callID)
+		p.log.ErrorContext(ctx, "withdraw held call with no audit row", "error", err, "call_id", callID)
 	}
 }

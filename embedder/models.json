@@ -1,0 +1,26 @@
+{
+  "note": "Models this image can serve. Each is pinned by Hugging Face revision and every file by sha256; embedder.fetch refuses a file whose hash differs, and the server checks them again at start (EMBEDDER_VERIFY=1). Only Apache-2.0 or MIT models are listed here (ADR-009).",
+  "models": {
+    "leaf-ir": {
+      "repo": "MongoDB/mdbr-leaf-ir",
+      "revision": "4262131b32c3182bd06e67e92ae69d7bd66e0c5c",
+      "license": "Apache-2.0",
+      "dim": 768,
+      "max_tokens": 512,
+      "onnx": "onnx/model.onnx",
+      "pooling": "mean",
+      "dense": "2_Dense/model.safetensors",
+      "normalize": true,
+      "query_prefix": "Represent this sentence for searching relevant passages: ",
+      "doc_prefix": "",
+      "files": {
+        "onnx/model.onnx": "9546f40fdbf194103951b7dd3bbf82a14489cab8cc55e9540c13f1dce957573f",
+        "onnx/model.onnx_data": "c509bc3c7759c3d851cf610b02b47908e5456f334c19743fa74b1a4cee8fdc27",
+        "tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+        "2_Dense/model.safetensors": "b3e7c0e1ef65e39a5ef1ca3bc5e4aef5feafb6e204bd161503145ed062f12c69",
+        "2_Dense/config.json": "95727b5a377737b5df1b579e28d716d1587201ce2130e41820fca7142feddde7",
+        "1_Pooling/config.json": "b4105bf48c5257a542a7e1968cef220b3ecd49ae24943143279650c4ac6e30a0"
+      }
+    }
+  }
+}

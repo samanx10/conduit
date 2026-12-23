@@ -5,22 +5,19 @@ What exists today versus what is still design: [STATUS.md](../STATUS.md).
 
 | Dir | What |
 | --- | --- |
-| `web/` | Next.js 16: landing page, human sign-in (Better Auth), onboarding, protected `/app` |
-| `gateway/` | Go: everything an agent or the admin UI calls. Today `/healthz`, `/me`, `/v1/documents`, `/v1/search` |
-| `ingest/` | Python worker: claim job, extract, chunk, embed, quality report. No HTTP surface |
-| `evals/` | Python, black-box over HTTP: retrieval quality, tenant isolation |
+| `web/` | Next.js 16: landing page, human sign-in (Better Auth with organizations), onboarding, the `/app` admin app |
+| `gateway/` | Go: everything an agent or the admin UI calls (`/v1/*`, `/mcp`, `/oauth/token`, probes, `/metrics`), plus `migrate`, `seed-agent` and `mint-dev-token` |
+| `ingest/` | Python worker: claim job, extract, chunk, embed, quality report, sample load, re-embed. No HTTP surface |
+| `embedder/` | Python sidecar: local leaf-ir embeddings behind an OpenAI-compatible `POST /v1/embeddings` ([ADR-009](adr/009-local-semantic-embeddings.md)) |
+| `evals/` | Python, black-box over HTTP: retrieval quality per embedding space, tenant isolation, governance, security |
 | `db/migrations/` | Plain SQL, the single owner of the schema |
-| `contracts/` | Cross-language fixtures both test suites read |
+| `contracts/` | Cross-language fixtures: embedding golden vectors, and the MCP exchanges Tracebase's tests load (`contracts/mcp/`) |
 | `docs/adr/` | Architecture decisions |
-
-Auth code in `web/` comes from the shared kit (`../kit`). Edit it there, then run
-`node ../kit/sync.mjs . --web-only` from the repo root (`--web-only` because
-Conduit has no Python API: [ADR-002](adr/002-go-gateway-python-ingestion.md)).
-That auth is for humans. Agents will use client-credentials tokens, built separately.
 
 ## Run locally
 
-Needs Docker, Go 1.25+, Node 22+, pnpm 10, uv.
+Needs Docker, Go 1.25+, Node 22+, pnpm 10, uv (Python 3.13; `onnxruntime` has no wheel for 3.15
+yet, so set `UV_PYTHON=3.13` if uv picks a newer one).
 
 ```bash
 docker compose up -d --wait                 # Postgres + pgvector on :15433, Redis on :16379
@@ -28,34 +25,96 @@ docker compose up -d --wait                 # Postgres + pgvector on :15433, Red
 cd web
 cp .env.example .env.local                  # then set BETTER_AUTH_SECRET
 pnpm install
-pnpm auth:migrate                           # creates the auth tables (as the owner)
+pnpm auth:migrate                           # Better Auth's tables, organizations and teams included (as the owner)
 
 cd ../gateway
 export GATEWAY_DB_PASSWORD=conduit-gateway-dev INGEST_DB_PASSWORD=conduit-ingest-dev WEB_DB_PASSWORD=conduit-web-dev
-go run ./cmd/migrate -logins up             # apply db/migrations (goose) as the owner, then make the runtime logins
-DATABASE_URL=postgres://conduit_gateway_login:conduit-gateway-dev@127.0.0.1:15433/conduit \
-  go run ./cmd/gateway                      # http://localhost:8001/healthz
+go run ./cmd/migrate -logins up             # db/migrations (goose) as the owner, then the runtime logins and their grants
+CONDUIT_DEV=1 DATABASE_URL=postgres://conduit_gateway_login:conduit-gateway-dev@127.0.0.1:15433/conduit \
+  go run ./cmd/gateway                      # http://localhost:8001/readyz
 
 cd ../ingest
 uv sync
 uv run python -m ingest.seed                # queue the acme corpus + the globex canary tenant (as the owner)
 DATABASE_URL=postgres://conduit_ingest_login:conduit-ingest-dev@127.0.0.1:15433/conduit \
-  uv run python -m ingest.worker --drain    # extract, chunk, embed, then exit
+  uv run python -m ingest.worker            # uploads, sample loads and re-embeds; --drain to stop when idle
 
 cd ../web
 DATABASE_URL=postgres://conduit_web_login:conduit-web-dev@127.0.0.1:15433/conduit \
   pnpm dev                                  # http://localhost:3001
 ```
 
-The services run as logins that own no tables, so they can't switch off the audit
-log's triggers ([DEPLOYMENT.md, Database roles](DEPLOYMENT.md#database-roles)).
-`web/.env.local` keeps the owner's URL for `pnpm auth:migrate`; the `DATABASE_URL` in the
-shell wins over it for `pnpm dev`. If you run `pnpm auth:migrate` after `migrate`, run
-`go run ./cmd/migrate logins` again so the web login is granted the new tables. The gateway refuses to start as the owner (`conduit`, a
-superuser in compose) unless `CONDUIT_DEV=1`, which only warns.
+**`CONDUIT_DEV=1`.** Without it the gateway refuses to start unless `DATABASE_URL`,
+`REDIS_URL`, `AUTH_JWKS_URL`, `AUTH_ISSUER` and `CONDUIT_AGENT_SIGNING_KEY` are all set
+(it lists every missing one at once); `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1` counts as a
+signing key. With it, the laptop defaults apply and a throwaway agent key is not needed.
+The worker needs `CONDUIT_DEV=1` too when it runs without `DATABASE_URL` or as the owner.
 
-Sign in with "Continue as demo" and `/app` lists the documents the worker
-ingested, with each one's quality report.
+The services run as logins that own no tables, so they can't switch off the audit log's
+triggers ([DEPLOYMENT.md, Database roles](DEPLOYMENT.md#database-roles)). Order on a fresh
+database: `migrate up`, then `pnpm auth:migrate`, then `migrate -logins up` again, so the web
+login is granted the organization tables. `web/.env.local` keeps the owner's URL for
+`pnpm auth:migrate`; the `DATABASE_URL` in the shell wins over it for `pnpm dev`. Users from
+before organizations are moved into one on their next request, or all at once with
+`pnpm workspaces:migrate`.
+
+Sign up with email (the confirmation link is printed in the `pnpm dev` log), name the
+workspace, and **Load sample documents**: the worker expands the acme corpus into your
+workspace. Or choose **Continue as demo** for the read-only, seeded `acme` workspace.
+Uploads and the sample load need the worker running.
+
+### Roles
+
+Every `/v1` route has a least role (`gateway/internal/server/roles.go`): demo reads, member
+uploads, admin manages agents, grants, keys, channels, policies, members and approvals,
+owner deletes the workspace. A new route must be added to `wantRoles` in
+`gateway/internal/server/roles_test.go`, or `TestRouteRoleTable` fails. Hand-minted test
+tokens need `role: admin` (or owner) for admin routes; a token with no role is a member.
+Invitations are emailed (printed to the `pnpm dev` log locally) and open `/invite/<id>`.
+
+### Semantic search (the embedder)
+
+Without `EMBEDDER_URL` every workspace on a local space searches keyword-only, and
+`hashing-v1` (the default for new workspaces unless you set one) works with nothing else.
+To run the local model:
+
+```bash
+cd embedder && uv sync && uv run python -m embedder.fetch   # about 90 MB, pinned revision, sha256-checked
+uv run python -m embedder.server                            # 127.0.0.1:8090
+# or: docker compose --profile embed up -d --build embedder  (published on 127.0.0.1:18090)
+export EMBEDDER_URL=http://127.0.0.1:8090                   # for the gateway and the worker
+```
+
+New workspaces get the instance default space: `go run ./cmd/migrate set-default-space
+leaf-ir-768` (or `-default-space` / `EMBEDDING_DEFAULT_SPACE` with `up`). Existing ones stay
+where their vectors are until moved, either from Settings → Search embeddings (a background
+re-embed; search stays on the old space until the switch) or by hand:
+
+```bash
+cd ingest && uv run python -m ingest.reembed --tenant acme --space leaf-ir-768 --drain
+```
+
+### Notifications
+
+Channels are added in Settings → Notifications. Locally, set `EMAIL_LOG_ONLY=1` on the
+gateway and email channels print to its log; with `CONDUIT_DEV=1` a webhook receiver on
+localhost works (`NOTIFY_ALLOW_PRIVATE`). Webhook and Slack URLs are sealed, so they need
+`CONDUIT_SECRETS_KEY` (BYOK uses the same key; `CONDUIT_DEV=1` allows a built-in
+development key). Webhooks are signed `X-Conduit-Signature: t=<unix>,v1=<hex
+HMAC-SHA256(secret, "<t>.<body>")>`; receivers should reject timestamps older than 5 minutes.
+
+### Agents from the command line
+
+```bash
+cd gateway
+go run ./cmd/seed-agent -tenant acme -grants search_documents,get_passage   # prints client credentials once
+CONDUIT_DEV=1 go run ./cmd/mint-dev-token -tenant acme                      # a 1-hour admin API key, as JSON
+```
+
+Re-running `seed-agent` with the same `-name` rotates that agent's secret (same id and audit
+history); `-sample-people` adds the sample directory if the workspace has none. New
+workspaces have no sample people: `POST /v1/sample-directory`, the preset checkbox or
+Settings → Sample data adds them. `mint-dev-token` refuses without `CONDUIT_DEV=1`.
 
 ### Uploads in an S3-compatible bucket (optional)
 
@@ -76,45 +135,79 @@ cd gateway && go test -run S3 ./internal/upload/
 cd ingest  && uv run pytest tests/test_storage.py
 ```
 
+### Environment added in Phase 8
+
+Gateway (defaults in brackets): `GATEWAY_PUBLIC_URL` [`http://localhost:8001`],
+`CONDUIT_WEB_URL` [`AUTH_ISSUER`], `CONDUIT_SECRET_PEPPER` [unset], `ROTATE_OVERLAP` [10m],
+`TENANT_MAX_AGENTS` [100], `MCP_KEY_TTL` [2160h], `OAUTH_IP_RATE_PER_MINUTE` /
+`OAUTH_IP_RATE_BURST` [300 / 60], `WEB_PUBLIC_URL` [`http://localhost:3001`],
+`RESEND_API_KEY` + `EMAIL_FROM`, `EMAIL_LOG_ONLY`, `NOTIFY_ALLOW_PRIVATE` [on with
+`CONDUIT_DEV=1`], `OVERSIGHT_INTERVAL` [30s], `APPROVAL_UNKNOWN_AFTER` [5m],
+`NOTIFY_INTERVAL` [5s], `EMBEDDER_URL`, `EMBED_QUERY_TIMEOUT` [250ms], `EMBED_BYOK_TIMEOUT`
+[2s], `EMBED_CACHE_SIZE` [10000], `RETRIEVAL_EF_SEARCH` [100], `ALLOW_BYOK_EMBEDDINGS`
+[true], `DB_MAX_CONNS` [20], `DB_MIN_IDLE_CONNS` [2], `DB_MAX_CONN_IDLE` [5m],
+`DB_MAX_CONN_LIFETIME` [1h], `DB_HEALTH_CHECK` [30s], `DB_STATEMENT_TIMEOUT` [5s],
+`DB_LOCK_TIMEOUT` [2s], `METRICS_TOKEN` [unset: `/metrics` open with `CONDUIT_DEV=1`, else
+404], `LOG_LEVEL` [info]. Worker: `INGEST_JOB_TIMEOUT_SECONDS` [300],
+`INGEST_JOB_BUDGET_SECONDS` [max(2 × timeout, 600)], `INGEST_SHUTDOWN_GRACE_SECONDS` [8],
+`LOG_FORMAT` [json; text with `CONDUIT_DEV=1`], `INGEST_CORPUS_DIR` [`ingest/corpus`],
+`EMBEDDER_URL`, `CONDUIT_SECRETS_KEY`, `ALLOW_BYOK_EMBEDDINGS`, `EMBED_DOC_TIMEOUT` [120s],
+`EMBED_LOCAL_BATCH` [64], `EMBED_BYOK_TIMEOUT` [60s], `EMBED_BYOK_BATCH` [128],
+`REEMBED_LEASE_SECONDS` [120]. Migrate: `EMBEDDING_DEFAULT_SPACE`. Web: `TRACEBASE_WEB_URL`
+[`http://localhost:3002`], `GATEWAY_PUBLIC_URL` (fallback only when the gateway's
+`/.well-known/conduit` can't be read). `EMBEDDING_MODEL` and `EMBEDDING_DIM` are
+deprecated: only `hashing-v1` and `768` are accepted. Full table: [DEPLOYMENT.md](DEPLOYMENT.md).
+
 ## The contracts that must not drift
 
-Two languages read the same database, so three things are pinned rather than
-assumed. Breaking any of them fails a test or a startup, never a demo:
+Two languages read the same database, so these are pinned rather than assumed. Breaking
+any of them fails a test or a startup, never a demo:
 
-1. **Schema:** only `db/migrations` creates or alters tables. Neither service
-   migrates. (Better Auth's own tables stay owned by `web/`.)
-2. **Embedding model, dimension and text-search config:** a row in `settings`.
-   The worker embeds chunks with them, the gateway embeds queries with them, and
-   the gateway refuses to start if its configuration disagrees, or if the
-   `chunks.embedding` column is a different width than `settings` claims. A query
-   embedded by a different model than the corpus returns nonsense with no error.
-3. **The embedder itself:** `hashing-v1` exists in Go and in Python
-   ([ADR-003](adr/003-hashing-embedder-default.md)). `contracts/embedding-hashing-v1.json`
-   holds golden vectors generated by the Python side and asserted by both suites.
-   Regenerate deliberately: `cd ingest && PYTHONPATH=. uv run python tests/test_embed.py`.
+1. **Schema:** only `db/migrations` creates or alters tables. Neither service migrates.
+   (Better Auth's own tables stay owned by `web/`.)
+2. **Embedding spaces:** each workspace searches one row of `embedding_spaces` (model,
+   provider, width 768, gate thresholds). The worker writes chunk vectors in the workspace's
+   space (and its next one during a switch); the gateway embeds queries in the same space.
+   For a local space the worker stores a fingerprint of a canary vector, and the gateway
+   refuses to start if the embedder behind `EMBEDDER_URL` answers differently. The
+   text-search config stays in `settings`.
+3. **The embedders:** `hashing-v1` exists in Go and in Python
+   ([ADR-003](adr/003-hashing-embedder-default.md)), pinned by
+   `contracts/embedding-hashing-v1.json` (regenerate: `cd ingest && PYTHONPATH=. uv run
+   python tests/test_embed.py`). leaf-ir is pinned by `contracts/embedding-leaf-ir.json`
+   against sentence-transformers (cosine ≥ 0.999).
+4. **MCP wire format for Tracebase:** `contracts/mcp/*.json`, written by `TestMCPContract`.
+   After a deliberate change: `CONDUIT_CONTRACTS_UPDATE=1 go test ./internal/server -run
+   TestMCPContract`, commit, and run Tracebase's `scripts/sync-conduit-contracts.sh`.
 
 Chunk ids in citations are `c_<id>`; error codes are `DENIED`, `INVALID_ARGS`,
-`RATE_LIMITED`, `PENDING_APPROVAL`, `APPROVED`, `REJECTED`.
+`RATE_LIMITED`, `PENDING_APPROVAL`, `APPROVED`, `REJECTED`; audit decisions add `EXPIRED`,
+`WITHDRAWN` and `ERROR`.
 
 ## Evals
 
 They start the real gateway binary and talk to it over HTTP, so they score the
-service an agent would call. The harness starts it as `conduit_gateway_login`, which it
-creates with `migrate logins` (password `GATEWAY_DB_PASSWORD`, default
-`conduit-gateway-dev`; `GATEWAY_DATABASE_URL` overrides the whole URL), so the suites
-also prove the gateway's grants are enough. `DATABASE_URL` stays the owner, for fixtures. The harness plays the part of the web app: it signs
-its own tokens and serves a JWKS on localhost, so no Next.js process is needed.
+service an agent would call. The harness starts it as `conduit_gateway_login` (password
+`GATEWAY_DB_PASSWORD`, default `conduit-gateway-dev`; `GATEWAY_DATABASE_URL` overrides the
+whole URL), so the suites also prove the gateway's grants are enough. `DATABASE_URL` stays
+the owner, for fixtures. The harness plays the part of the web app: it signs its own tokens
+and serves a JWKS on localhost, so no Next.js process is needed. Two eval runs on one machine
+at once share the dev Redis and the worker queue; run one at a time.
 
 ```bash
 cd evals && uv sync
-uv run python retrieval/run.py              # recall@5 and MRR, per question
-uv run pytest                               # tenant isolation: the globex canary
+uv run pytest                                            # isolation, governance, onboarding, ACL'd uploads
+uv run python retrieval/run.py                           # recall@5, MRR, gate, on the corpus tenant's space
+EMBEDDER_URL=http://127.0.0.1:8090 uv run python retrieval/run.py --space leaf-ir-768   # moves acme first
+uv run python retrieval/calibrate.py --space leaf-ir-768 [--write]                     # refit the gate
+uv run python governance/latency.py                      # fails if pipeline overhead p95 > 10 ms
+uv run python security/run.py                            # injection and canary tables
 ```
 
 ## Sign-in setup
 
-Email + password and "Continue as demo" work with no extra setup. Confirmation
-and reset links are printed to the `pnpm dev` log until an email provider is set.
+Email + password and "Continue as demo" work with no extra setup. Confirmation, reset and
+invitation links are printed to the `pnpm dev` log until an email provider is set.
 
 | Method | What to set in `web/.env.local` |
 | --- | --- |
@@ -129,23 +222,36 @@ after editing the file.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Gateway exits with "embedding model mismatch" | `settings` and `EMBEDDING_MODEL` disagree | Fix the env var, or re-embed the corpus after changing the settings row. This check is deliberate: the alternative is silently wrong retrieval |
-| Gateway exits with "chunks.embedding is vector(N) but settings says M" | The migration and the settings row were edited apart | Correct `db/migrations` and re-run them on a fresh database |
-| `/app` says "Gateway not reachable" | The gateway isn't running, or `API_URL` points elsewhere | `go run ./cmd/gateway` in `gateway/`; `API_URL` should be `http://localhost:8001` |
-| A document stays `pending` | No worker has drained the queue | `uv run python -m ingest.worker --drain` |
-| A document is `failed` | Extraction failed; the reason is in `documents.error` and shown in `/app` | Fix or replace the file, then re-seed |
+| Gateway exits with "missing required settings: …" | Strict config: not a laptop run | Set the listed variables, or `CONDUIT_DEV=1` on a laptop |
+| Gateway exits with "the default embedding space leaf-ir-768 runs on the local embedder" | The instance default is a local space and `EMBEDDER_URL` is unset | Start the embedder and set `EMBEDDER_URL`, or `go run ./cmd/migrate set-default-space hashing-v1` |
+| Gateway exits with "embedding fingerprint mismatch: the embedder at EMBEDDER_URL returns different vectors…" | A different model or revision answers at `EMBEDDER_URL` than the one the vectors were made with | Point `EMBEDDER_URL` at the right embedder, or re-embed the workspaces on that space |
+| Gateway exits with "EMBEDDING_MODEL=… is no longer read" | An old env file | Unset `EMBEDDING_MODEL` and `EMBEDDING_DIM`; a workspace's model is its embedding space |
+| Search results say "Keyword only" (`degraded: true`) | The query couldn't be embedded (embedder down or slow) | Start the embedder; `/readyz` shows `embedder: degraded` meanwhile |
+| A page says "You need the admin role to do this" (403 `FORBIDDEN_ROLE`) | Your role in the workspace is member | An admin changes the role in Settings → Members |
+| `/app` says the gateway can't be reached | The gateway isn't running, or `API_URL` points elsewhere | `go run ./cmd/gateway` in `gateway/`; `API_URL` should be `http://localhost:8001` |
+| A document stays `pending` | No worker is running | `uv run python -m ingest.worker` (add `CONDUIT_DEV=1` without `DATABASE_URL`) |
+| Worker exits with "database role: … the append-only triggers do not bind it" | It connects as the owner | Use `conduit_ingest_login`, or `CONDUIT_DEV=1` on a laptop |
+| A document is `failed` | Extraction failed (or timed out); the reason is on the document | Fix or replace the file, then Retry on its row |
+| The sample load fails with "the sample corpus is not installed with this worker" | `INGEST_CORPUS_DIR` doesn't point at `ingest/corpus` | Run the worker from `ingest/`, or set the variable |
 | Sign-in returns `INVALID_ORIGIN` | `BETTER_AUTH_URL` doesn't match the origin in the browser bar (port included) | Set it exactly, restart `pnpm dev` |
 | Google shows `redirect_uri_mismatch` | The OAuth client's redirect URI differs from `<BETTER_AUTH_URL>/api/auth/callback/google` | Add the exact URI in the Google Cloud console |
 | Sign-up fails in production with "Email is not configured" | `RESEND_API_KEY` or `EMAIL_FROM` missing. Deliberate: dropping confirmation links silently would lock every new user out | Set both; `EMAIL_FROM` must use a domain verified in Resend |
 | Gateway exits with "database role: conduit is a superuser" | It connects as the owner, which can switch off the audit log's triggers | Use `conduit_gateway_login` (above), or `CONDUIT_DEV=1` on a laptop |
-| `permission denied for table …` from a service | Its login is missing the group, or a new table has no grant | `go run ./cmd/migrate logins` with the `*_DB_PASSWORD` variables; a new table needs grants in its migration (header of `00100_runtime_roles.sql`) |
+| `permission denied for table …` from a service | Its login is missing the group, or a new table has no grant | `go run ./cmd/migrate logins` with the `*_DB_PASSWORD` variables (again after `pnpm auth:migrate`); a new table needs grants in its migration and a row in `TestRuntimeGrantsCoverEveryRelation` |
 | A page shows "Something went wrong", console says `ECONNREFUSED 127.0.0.1:15433` | The Postgres container stopped | `docker compose up -d --wait`. Data lives in a volume, nothing is lost |
 
 ## Checks
 
+The full check on a fresh database is in `SETUP.md` (section 6) and in CI. Per directory:
+
 ```bash
-cd gateway && gofmt -l . && go vet ./... && go test -race ./...
-cd ingest  && uv run ruff check . && uv run pytest
-cd evals   && uv run ruff check . && uv run pytest
-cd web     && pnpm lint && pnpm test && pnpm build
+cd gateway  && gofmt -l . && go vet ./... && go test -race -count=1 ./...
+cd ingest   && uv run ruff check . && uv run pyright && uv run pytest -q
+cd embedder && uv run ruff check . && uv run ruff format --check . && uv run pyright && EMBEDDER_REQUIRE_MODELS=1 uv run pytest -q
+cd evals    && uv run ruff check . && uv run pytest -q
+cd web      && pnpm lint && pnpm next typegen && pnpm exec tsc --noEmit && pnpm test && pnpm build
+scripts/docs-lint.sh
 ```
+
+`web/lib/workspace-db.test.ts` runs against a real database with Better Auth's tables when
+`WORKSPACE_TEST_DATABASE_URL` is set (the owner URL); it skips otherwise.
