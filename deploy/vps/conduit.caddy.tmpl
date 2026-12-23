@@ -1,0 +1,66 @@
+# Conduit's sites on the shared Caddy (deploy/vps/edge). deploy.sh renders this
+# from .env into /srv/edge/sites/conduit.caddy; edit the template, not the copy.
+# The only placeholders are the two hostnames, CONDUIT_WEB_HOST and CONDUIT_API_HOST.
+# Caddy gets the certificates itself (Let's Encrypt, or its internal CA for
+# *.localhost) and redirects http to https.
+
+(conduit_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+		-X-Powered-By
+	}
+}
+
+# The web app (Next.js). Streaming responses (React Server Components, answers
+# as they are written) go out as they are produced.
+${CONDUIT_WEB_HOST} {
+	import conduit_headers
+	header {
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+	encode zstd gzip
+	request_body {
+		max_size 25MB
+	}
+	reverse_proxy conduit-web:3001 {
+		# The only client-IP header the web app reads (AUTH_IP_HEADERS=x-real-ip):
+		# replaced here, so a client can't choose its own.
+		header_up X-Real-IP {remote_host}
+		flush_interval -1
+	}
+}
+
+# The gateway: /mcp (streamable HTTP), /oauth/token, /.well-known, /v1.
+${CONDUIT_API_HOST} {
+	import conduit_headers
+	header Referrer-Policy "no-referrer"
+	request_body {
+		max_size 25MB
+	}
+
+	# Prometheus text stays off the internet; scrape it over the edge network
+	# (http://conduit-gateway:8001/metrics with METRICS_TOKEN).
+	handle /metrics* {
+		respond 404
+	}
+
+	# MCP: no compression and no buffering, so streamed responses and
+	# server-sent events reach the agent as they are written.
+	@mcp path /mcp /mcp/*
+	handle @mcp {
+		reverse_proxy conduit-gateway:8001 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy conduit-gateway:8001 {
+			flush_interval -1
+		}
+	}
+}

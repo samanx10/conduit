@@ -25,7 +25,9 @@ workspace's own OpenAI-compatible or Gemini key (ADR-009). pgvector 0.8 or later
 > page. Phase 8 (2026-12-24) added the embedder, strict config and new environment; that
 > compose file was checked with `docker compose config -q` and its services were run from
 > source, but the images were not rebuilt and the stack was not brought up again. No
-> production host has been chosen (docs/SHIP-PLAN.md, decision 2). The Google Cloud scripts
+> production host has been chosen (docs/SHIP-PLAN.md, decision 2); the VPS path in
+> [VPS.md](VPS.md) (Phase 9) was brought up end to end on a laptop behind Caddy, not yet on
+> a real server. The Google Cloud scripts
 > below are one optional target, adapted from Tracebase's and **never run** against Conduit,
 > and need changes before they would start a Phase 8 gateway (see their known gaps).
 
@@ -158,6 +160,13 @@ Roles are cluster-wide and grants are per database, so several databases on one 
 share the roles and logins. `migrate down` past 00100 revokes this database's grants and
 drops a group role only when no other database still grants it anything; its logins then
 lose the membership until the next `migrate logins`.
+
+## A VPS with Docker Compose and Caddy (`deploy/vps/`)
+
+The supported production path: one Ubuntu server with Docker, Conduit and Tracebase each in
+their own compose project behind one shared Caddy, with generated secrets, migrations and
+runtime logins on every deploy, health-gated startup, nightly backups and a restore script.
+The runbook, from an empty server to rollback, is [VPS.md](VPS.md).
 
 ## Run it with Docker Compose (any machine)
 
@@ -445,4 +454,6 @@ Same for `conduit-gateway`. Migrations don't roll back automatically.
 spaces, the second with the embedder from source) and web jobs, and an `images` job that
 builds all four images, checks the embedder image offline, applies migrations with the
 gateway image's `migrate` binary and drains the queue from the ingest image. CI does not
-deploy. The Phase 8 jobs have not run on GitHub yet.
+deploy. The Phase 8 jobs have not run on GitHub yet. `.github/workflows/release.yml` builds the
+five images `deploy/vps/compose.yml` runs and pushes them to GHCR (`sha-<commit>` on every push
+to main, `latest` on main, `<version>` on `v*` tags); it has not run yet either.

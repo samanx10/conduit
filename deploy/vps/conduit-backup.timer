@@ -1,0 +1,12 @@
+# Runs conduit-backup.service every night (see that file to install).
+[Unit]
+Description=Nightly Conduit backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=20m
+# A run missed while the server was off happens at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

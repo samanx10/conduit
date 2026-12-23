@@ -59,7 +59,13 @@ export async function sendEmail(
   }
   // A logged reset link is an account takeover for whoever reads the log.
   const origin = env.BETTER_AUTH_URL ?? "";
-  if (env.NODE_ENV === "production" && /^https:\/\//.test(origin) && !/^https:\/\/(localhost|127\.0\.0\.1)([:/]|$)/.test(origin)) {
+  // *.localhost always resolves to this machine (RFC 6761), so a local stack behind
+  // a TLS proxy (https://conduit.localhost) still counts as local.
+  if (
+    env.NODE_ENV === "production" &&
+    /^https:\/\//.test(origin) &&
+    !/^https:\/\/(localhost|127\.0\.0\.1|[a-z0-9.-]+\.localhost)([:/]|$)/i.test(origin)
+  ) {
     throw new Error("EMAIL_LOG_ONLY is for local use. Set RESEND_API_KEY and EMAIL_FROM to send mail from " + origin);
   }
 

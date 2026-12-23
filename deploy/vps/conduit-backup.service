@@ -1,0 +1,20 @@
+# Daily Conduit backup and audit retention (docs/VPS.md, "Backups").
+# Install:
+#   sudo cp deploy/vps/conduit-backup.service deploy/vps/conduit-backup.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now conduit-backup.timer
+# Run once now:  sudo systemctl start conduit-backup.service ; journalctl -u conduit-backup
+# The paths assume the checkout at /srv/apps/conduit; edit them if it lives elsewhere.
+[Unit]
+Description=Conduit backup (Postgres dump, roles, uploads) and audit pruning
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/apps/conduit/deploy/vps
+ExecStart=/srv/apps/conduit/deploy/vps/backup.sh
+# Deletes audit rows past each workspace's retention, as the owner.
+ExecStart=/usr/bin/docker compose --project-directory /srv/apps/conduit/deploy/vps -f /srv/apps/conduit/deploy/vps/compose.yml --profile ops run --rm --no-deps prune-audit
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h

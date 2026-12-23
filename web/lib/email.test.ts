@@ -30,6 +30,16 @@ test("production prints only with the explicit EMAIL_LOG_ONLY=1 opt-in", async (
   assert.match(String(info.mock.calls[0]?.arguments[0]), /\[email:dev\] to:/);
 });
 
+test("EMAIL_LOG_ONLY is refused on a public https origin, allowed on *.localhost", async (t) => {
+  const env = { NODE_ENV: "production", EMAIL_LOG_ONLY: "1" };
+  await assert.rejects(sendEmail(message, { ...env, BETTER_AUTH_URL: "https://conduit.example.com" }), /for local use/);
+  await assert.rejects(sendEmail(message, { ...env, BETTER_AUTH_URL: "https://localhost.example.com" }), /for local use/);
+  const info = t.mock.method(console, "info", () => {});
+  await sendEmail(message, { ...env, BETTER_AUTH_URL: "https://localhost:3001" });
+  await sendEmail(message, { ...env, BETTER_AUTH_URL: "https://conduit.localhost" });
+  assert.equal(info.mock.callCount(), 2);
+});
+
 test("with a provider, posts to Resend with the key and the message", async () => {
   let request: { url: string; init: RequestInit } | undefined;
   const fakeFetch = (async (url: string, init: RequestInit) => {

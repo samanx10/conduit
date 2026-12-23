@@ -335,7 +335,7 @@ uv run python -m ingest.seed                       # demo corpus: acme and the g
 CONDUIT_DEV=1 uv run python -m ingest.worker       # uploads, the sample load, re-embeds
 ```
 
-Semantic search needs the embedder sidecar (`cd embedder && uv run python -m embedder.fetch && uv run python -m embedder.server`, then `EMBEDDER_URL=http://127.0.0.1:8090` for the gateway and worker); without it everything runs on `hashing-v1`. Google, GitHub and email delivery need credentials; everything else runs with none. The whole stack also runs in containers (`docker compose --profile full up --build`). Full guide: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); hosting: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+Semantic search needs the embedder sidecar (`cd embedder && uv run python -m embedder.fetch && uv run python -m embedder.server`, then `EMBEDDER_URL=http://127.0.0.1:8090` for the gateway and worker); without it everything runs on `hashing-v1`. Google, GitHub and email delivery need credentials; everything else runs with none. The whole stack also runs in containers (`docker compose --profile full up --build`). Full guide: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); hosting: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), and on one VPS with Caddy: [docs/VPS.md](docs/VPS.md).
 
 ---
 
@@ -345,7 +345,7 @@ The Phase 6 [implementation audit](docs/AUDIT.md) found 41 issues and the Phase 
 
 - **Your own tools.** Workspaces can't register their own HTTP tools or MCP servers yet; the catalog is the four built-in tools.
 - **Fewer false refusals.** Local semantic embeddings found every answerable passage in the eval, but the evidence gate still refuses about half the answerable questions to refuse every unanswerable one.
-- **Production hosting.** Any container host works (docs/DEPLOYMENT.md); the Google Cloud scripts have never been run.
+- **Production hosting.** A VPS runbook with Caddy, compose, backups and GHCR images is ready (docs/VPS.md) and was tested end to end on a laptop; it has not run on a real server yet. Any container host works (docs/DEPLOYMENT.md); the Google Cloud scripts have never been run.
 
 ---
 

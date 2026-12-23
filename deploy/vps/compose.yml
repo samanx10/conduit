@@ -1,0 +1,413 @@
+# Conduit on one VPS (docs/VPS.md). Run from this directory, with ./.env written by
+# init-env.sh:
+#
+#   ./deploy.sh            build, migrate, start, wait for health, install the Caddy site
+#
+# By hand (what deploy.sh does):
+#
+#   docker compose up -d --wait postgres redis
+#   docker compose run --rm auth-migrate && docker compose run --rm migrate
+#   docker compose up -d --wait
+#
+# Only the shared Caddy stack (deploy/vps/edge) publishes ports. Web and gateway
+# join its external `edge` network as conduit-web:3001 and conduit-gateway:8001;
+# everything else is on private networks. Every service that serves traffic
+# connects to Postgres as its own runtime login, never as the owner
+# (docs/DEPLOYMENT.md, "Database roles"); only the one-shot jobs use the owner.
+#
+# Profiles: `seed` adds the demo workspace's documents (off by default, SEED_DEMO=1
+# in .env makes deploy.sh run it); `ops` holds prune-audit, run daily by
+# conduit-backup.service.
+name: conduit
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Apps: no privileges, restart on failure or reboot.
+x-app: &app
+  restart: unless-stopped
+  logging: *logging
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+# One-shot jobs: run, exit, never restart.
+x-job: &job
+  restart: "no"
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # Postgres 17 with pgvector (>= 0.8 for hnsw.iterative_scan, ADR-009). Pinned like
+  # the dev compose; POSTGRES_IMAGE overrides it. `conduit` is the owner: it owns
+  # the tables and is used only by auth-migrate, migrate, seed, prune-audit and backups.
+  postgres:
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:1.0.0-pg17}
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      POSTGRES_USER: conduit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run init-env.sh}
+      POSTGRES_DB: conduit
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    # Sized for a 4 GB box shared with Tracebase. Raise shared_buffers to about a
+    # quarter of POSTGRES_MEMORY on a bigger host.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-512MB}
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - max_connections=100
+    shm_size: 256m
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U conduit -d conduit"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${POSTGRES_MEMORY:-768m}
+
+  # Rate limits and the gateway's readiness. Password-protected, append-only file
+  # on, capped in memory. Rate-limit keys are disposable, so the oldest go first.
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # redis-cli reads it, so the healthcheck and `docker compose exec redis redis-cli`
+      # authenticate without the password on a command line.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run init-env.sh}
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --requirepass "$$REDISCLI_AUTH" --appendonly yes
+        --appendfsync everysec --save "" --maxmemory ${REDIS_MAXMEMORY:-96mb}
+        --maxmemory-policy allkeys-lru
+    volumes:
+      - redisdata:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: ${REDIS_MEMORY:-128m}
+
+  # Local embeddings (MongoDB/mdbr-leaf-ir, ADR-009). The model files are baked
+  # into the image and sha256-checked, so it needs no network and no cache volume.
+  embedder:
+    <<: *app
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-embedder:${IMAGE_TAG:-latest}
+    build:
+      context: ../../embedder
+    environment:
+      EMBEDDER_MODELS: leaf-ir
+      EMBEDDER_THREADS: ${EMBEDDER_THREADS:-2}
+      EMBEDDER_CONCURRENCY: ${EMBEDDER_CONCURRENCY:-2}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: ${EMBEDDER_MEMORY:-512m}
+
+  # Better Auth's tables (DDL, so as the owner). The runtime web image is standalone
+  # and has no CLI; this runs from the web Dockerfile's build stage, published as
+  # conduit-web-migrate. Runs before migrate, so migrate's -logins grants the web
+  # login those tables.
+  auth-migrate:
+    <<: *job
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-web-migrate:${IMAGE_TAG:-latest}
+    build:
+      context: ../../web
+      target: build
+    command: ["pnpm", "auth:migrate"]
+    environment:
+      DATABASE_URL: postgres://conduit:${POSTGRES_PASSWORD}@postgres:5432/conduit
+      BETTER_AUTH_URL: https://${CONDUIT_WEB_HOST:?run init-env.sh}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?run init-env.sh}
+      AUTH_IP_HEADERS: x-real-ip
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # db/migrations as the owner, then (-logins) create or re-password the three
+  # runtime logins and re-grant Better Auth's tables. Forward-only: a rollback of
+  # the images does not roll the schema back (docs/VPS.md, "Rollback").
+  migrate:
+    <<: *job
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-gateway:${IMAGE_TAG:-latest}
+    command: ["/usr/local/bin/migrate", "-dir", "/migrations", "-logins", "up"]
+    environment:
+      MIGRATE_DATABASE_URL: postgres://conduit:${POSTGRES_PASSWORD}@postgres:5432/conduit
+      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?run init-env.sh}
+      INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD:?run init-env.sh}
+      WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:?run init-env.sh}
+      # New workspaces search with the local embedder; hashing-v1 runs without it.
+      EMBEDDING_DEFAULT_SPACE: ${EMBEDDING_DEFAULT_SPACE:-leaf-ir-768}
+    read_only: true
+    cap_drop: [ALL]
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      auth-migrate:
+        condition: service_completed_successfully
+
+  # A fresh volume is root-owned. The gateway (distroless nonroot, 65532) writes
+  # uploads; the worker reads them through group 65532.
+  uploads-init:
+    <<: *job
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-ingest:${IMAGE_TAG:-latest}
+    user: "0:0"
+    command: ["sh", "-c", "chown 65532:65532 /data/uploads && chmod 0750 /data/uploads"]
+    network_mode: none
+    volumes:
+      - uploads:/data/uploads
+
+  web:
+    <<: *app
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-web:${IMAGE_TAG:-latest}
+    build:
+      context: ../../web
+    environment:
+      # Better Auth's tables only.
+      DATABASE_URL: postgres://conduit_web_login:${WEB_DB_PASSWORD}@postgres:5432/conduit
+      BETTER_AUTH_URL: https://${CONDUIT_WEB_HOST}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+      SITE_URL: https://${CONDUIT_WEB_HOST}
+      # Server-side calls to the gateway stay on the private network.
+      API_URL: http://gateway:8001
+      GATEWAY_PUBLIC_URL: https://${CONDUIT_API_HOST:?run init-env.sh}
+      TRACEBASE_WEB_URL: ${TRACEBASE_WEB_URL:-}
+      # Caddy replaces X-Real-IP with the client address (conduit.caddy.tmpl), so
+      # Better Auth's per-IP limits key on the real client.
+      AUTH_IP_HEADERS: x-real-ip
+      # Sign-up mail. EMAIL_LOG_ONLY is refused on a public https origin.
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      EMAIL_LOG_ONLY: ${EMAIL_LOG_ONLY:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      NODE_OPTIONS: --max-old-space-size=${WEB_HEAP_MB:-320}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+      - /app/.next/cache:size=128m,mode=1777
+      # Next.js writes prerendered pages here at run time.
+      - /app/.next/server/route-cache:size=64m,mode=1777
+    networks:
+      backend: {}
+      egress: {}
+      edge:
+        aliases: [conduit-web]
+    # Healthy once the JWKS answers, which also needs Better Auth's tables.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/api/auth/jwks"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: ${WEB_MEMORY:-512m}
+
+  gateway:
+    <<: *app
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-gateway:${IMAGE_TAG:-latest}
+    build:
+      context: ../..
+      dockerfile: gateway/Dockerfile
+    environment:
+      ADDR: ":8001"
+      # Strict config (no CONDUIT_DEV): these five must be set or it refuses to start.
+      DATABASE_URL: postgres://conduit_gateway_login:${GATEWAY_DB_PASSWORD}@postgres:5432/conduit
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      AUTH_JWKS_URL: http://web:3001/api/auth/jwks
+      AUTH_ISSUER: https://${CONDUIT_WEB_HOST}
+      CONDUIT_AGENT_SIGNING_KEY: ${CONDUIT_AGENT_SIGNING_KEY:?run init-env.sh}
+      CORS_ORIGINS: https://${CONDUIT_WEB_HOST}
+      # Public addresses: connect snippets, /.well-known, notification links.
+      GATEWAY_PUBLIC_URL: https://${CONDUIT_API_HOST}
+      CONDUIT_WEB_URL: https://${CONDUIT_WEB_HOST}
+      WEB_PUBLIC_URL: https://${CONDUIT_WEB_HOST}
+      CONDUIT_SECRET_PEPPER: ${CONDUIT_SECRET_PEPPER:?run init-env.sh}
+      CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:?run init-env.sh}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      # Behind exactly one proxy (Caddy), which sets X-Forwarded-For itself.
+      TRUST_PROXY: "1"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_MAX_CONNS: ${GATEWAY_DB_MAX_CONNS:-10}
+      EMBEDDER_URL: http://embedder:8090
+      ALLOW_BYOK_EMBEDDINGS: ${ALLOW_BYOK_EMBEDDINGS:-true}
+      # Email notification channels.
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      EMAIL_LOG_ONLY: ${EMAIL_LOG_ONLY:-}
+      # Uploads: the local volume by default; STORAGE=s3 and the S3_* settings for a bucket.
+      UPLOAD_DIR: /data/uploads
+      STORAGE: ${STORAGE:-local}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_PREFIX: ${S3_PREFIX:-}
+      S3_PATH_STYLE: ${S3_PATH_STYLE:-false}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    volumes:
+      - uploads:/data/uploads
+    networks:
+      backend: {}
+      egress: {}
+      edge:
+        aliases: [conduit-gateway]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck", "/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    # It drains for up to 40 s on SIGTERM (an approved call may run for 30 s).
+    stop_grace_period: 45s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      uploads-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      embedder:
+        condition: service_started
+      # It fetches the web app's JWKS at startup and backs off after a failure.
+      web:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: ${GATEWAY_MEMORY:-384m}
+
+  # Polls the queue forever: uploads, sample loads, re-embeds.
+  ingest:
+    <<: *app
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-ingest:${IMAGE_TAG:-latest}
+    build:
+      context: ../../ingest
+    command: ["python", "-m", "ingest.worker"]
+    group_add: ["65532"]
+    # It finishes or hands back its job within INGEST_SHUTDOWN_GRACE_SECONDS (8 s).
+    stop_grace_period: 15s
+    environment:
+      DATABASE_URL: postgres://conduit_ingest_login:${INGEST_DB_PASSWORD}@postgres:5432/conduit
+      EMBEDDER_URL: http://embedder:8090
+      CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY}
+      ALLOW_BYOK_EMBEDDINGS: ${ALLOW_BYOK_EMBEDDINGS:-true}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_PATH_STYLE: ${S3_PATH_STYLE:-false}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    volumes:
+      - uploads:/data/uploads:ro
+    networks: [backend, egress]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      uploads-init:
+        condition: service_completed_successfully
+      embedder:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: ${INGEST_MEMORY:-768m}
+
+  # Optional: the read-only demo workspace (`acme`) behind "Continue as demo".
+  # As the owner (it creates the tenant row); --if-empty leaves it alone afterwards.
+  seed:
+    <<: *job
+    profiles: [seed]
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-ingest:${IMAGE_TAG:-latest}
+    command: ["python", "-m", "ingest.seed", "--tenant", "acme", "--if-empty"]
+    environment:
+      DATABASE_URL: postgres://conduit:${POSTGRES_PASSWORD}@postgres:5432/conduit
+    read_only: true
+    cap_drop: [ALL]
+    networks: [backend]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # Daily, from conduit-backup.service: deletes audit rows past each workspace's
+  # retention. As the owner (the runtime logins are refused on audit_prunes).
+  prune-audit:
+    <<: *job
+    profiles: [ops]
+    image: ${IMAGE_REGISTRY:-ghcr.io/samanx10}/conduit-gateway:${IMAGE_TAG:-latest}
+    command: ["/usr/local/bin/migrate", "-dir", "/migrations", "prune-audit"]
+    environment:
+      MIGRATE_DATABASE_URL: postgres://conduit:${POSTGRES_PASSWORD}@postgres:5432/conduit
+    read_only: true
+    cap_drop: [ALL]
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:
+  uploads:
+
+networks:
+  # Postgres, Redis and the embedder: no route out.
+  backend:
+    internal: true
+  # Outbound internet for the services that call out (BYOK model and embedding
+  # providers, Resend, OAuth providers, webhooks).
+  egress: {}
+  # The shared Caddy stack's network (deploy/vps/edge, `edge.sh install`).
+  edge:
+    external: true
+    name: edge

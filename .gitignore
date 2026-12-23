@@ -16,6 +16,12 @@ __pycache__/
 # Local uploads (UPLOAD_DIR default)
 /.data/
 
+# VPS deploy (deploy/vps): the generated settings and the deploy log stay on the server
+/deploy/vps/.env
+/deploy/vps/.deploy-history
+/deploy/vps/edge/.env
+/deploy/vps/edge/sites/
+
 # Secrets: compose reads ./.env on its own
 .env
 .env.*

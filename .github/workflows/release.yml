@@ -1,0 +1,88 @@
+name: Release images
+
+# Builds the five images deploy/vps/compose.yml runs and pushes them to GHCR:
+#   ghcr.io/<owner>/conduit-{gateway,ingest,web,web-migrate,embedder}
+# tagged sha-<full commit sha> on every push, latest on main, and <version> plus
+# <major>.<minor> on v* tags. A VPS deploys one with
+#   IMAGE_TAG=sha-<sha> ./deploy/vps/deploy.sh --pull   (docs/VPS.md)
+# CI (ci.yml) still runs every check; this only publishes.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gateway
+            context: .
+            file: gateway/Dockerfile
+            target: ""
+          - name: ingest
+            context: ingest
+            file: ingest/Dockerfile
+            target: ""
+          - name: web
+            context: web
+            file: web/Dockerfile
+            target: ""
+          # The web build stage, which has Better Auth's CLI (the auth-migrate job).
+          - name: web-migrate
+            context: web
+            file: web/Dockerfile
+            target: build
+          - name: embedder
+            context: embedder
+            file: embedder/Dockerfile
+            target: ""
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/conduit-${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: latest=false
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=conduit-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=conduit-${{ matrix.name }}
