@@ -4,8 +4,11 @@
 //	5 rate limit    6 risk gate     7 execute  8 audit
 //
 // One file per stage. Stages 1 to 7 run in order and each returns a Decision;
-// the first one that decides ends the call. Stage 8 always runs, for allowed
-// calls, denials and errors alike, and records how long every stage took.
+// the first one that decides ends the call. Stage 5 has a per-agent half that
+// runs before the grant stage (AgentLimiter), so refused calls are metered
+// too. Stage 8 always runs, for allowed calls, denials and errors alike, and
+// records how long every stage took; refusals are summarised per minute
+// (audit.WriteRefusal).
 package pipeline
 
 import (
@@ -35,6 +38,11 @@ const (
 	// closed: the call does not run.
 	Error Code = "ERROR"
 )
+
+// Refusal reports whether c is a refusal: the pipeline said no before the tool
+// could run. Refusals are summarised in the audit log; every other outcome
+// gets a row of its own.
+func (c Code) Refusal() bool { return c == Denied || c == InvalidArgs || c == RateLimited }
 
 // Decision is what a stage returns. The zero value means "carry on".
 type Decision struct {
@@ -78,12 +86,16 @@ type Stage interface {
 
 type Outcome struct {
 	Decision
-	Stage   string
-	Result  any
-	Hold    *Hold
-	AuditID int64
-	StageUS map[string]int64
-	TotalUS int64
+	Stage  string
+	Result any
+	Hold   *Hold
+	// AuditID is the call's audit row. For a refusal that was summarised it
+	// is the row of the window's first refusal of the same kind
+	// (Summarised), which counts this one.
+	AuditID    int64
+	Summarised bool
+	StageUS    map[string]int64
+	TotalUS    int64
 }
 
 type Pipeline struct {
@@ -91,31 +103,46 @@ type Pipeline struct {
 	audit  Auditor
 	holds  Holder
 	log    *slog.Logger
+	// known reports a tool name the registry has (nil: every name). A
+	// refusal of an unknown name is counted under audit.UnknownTool.
+	known func(string) bool
+	now   func() time.Time
 }
 
 // New wires the stages in their fixed order. holds is where the risk gate
 // parks high-risk calls; nil makes every high-risk call fail closed.
 func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, holds Holder, auditor Auditor, log *slog.Logger) *Pipeline {
+	stages := []Stage{Authenticate{}, TenantScope{}}
+	if limiter.PerAgent.PerMinute > 0 {
+		stages = append(stages, AgentLimiter{Store: limiter.Store, Limit: limiter.PerAgent})
+	}
+	stages = append(stages,
+		Grant{Registry: registry, Grants: grants},
+		Validate{},
+		limiter,
+		RiskGate{Holds: holds},
+		Execute{},
+	)
 	return &Pipeline{
-		stages: []Stage{
-			Authenticate{},
-			TenantScope{},
-			Grant{Registry: registry, Grants: grants},
-			Validate{},
-			limiter,
-			RiskGate{Holds: holds},
-			Execute{},
+		stages: stages,
+		audit:  auditor,
+		holds:  holds,
+		log:    log,
+		known: func(name string) bool {
+			_, ok := registry.Get(name)
+			return ok
 		},
-		audit: auditor,
-		holds: holds,
-		log:   log,
+		now: time.Now,
 	}
 }
 
 // NewWithStages is for tests that need to swap a stage.
 func NewWithStages(stages []Stage, auditor Auditor, log *slog.Logger) *Pipeline {
-	return &Pipeline{stages: stages, audit: auditor, log: log}
+	return &Pipeline{stages: stages, audit: auditor, log: log, now: time.Now}
 }
+
+// SetClock replaces the clock that picks a refusal's audit window (tests).
+func (p *Pipeline) SetClock(now func() time.Time) { p.now = now }
 
 func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 	start := time.Now()
@@ -149,7 +176,7 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 
 	// Stage 8.
 	t := time.Now()
-	id, err := p.record(ctx, call, out)
+	id, first, err := p.record(ctx, call, out)
 	if err != nil {
 		p.log.Error("audit write failed; withholding the result", "error", err, "tool", call.Tool)
 		if out.Hold != nil && out.Hold.Created {
@@ -164,6 +191,7 @@ func (p *Pipeline) Run(ctx context.Context, call *Call) Outcome {
 		out.Hold = nil
 	}
 	out.AuditID = id
+	out.Summarised = err == nil && !first
 	out.StageUS["audit"] = time.Since(t).Microseconds()
 
 	// A re-send that found a pending twin links too: if the request that

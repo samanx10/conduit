@@ -25,21 +25,34 @@ Needs Docker, Go 1.25+, Node 22+, pnpm 10, uv.
 ```bash
 docker compose up -d --wait                 # Postgres + pgvector on :15433, Redis on :16379
 
-cd gateway
-go run ./cmd/migrate up                     # apply db/migrations (goose)
-go run ./cmd/gateway                        # http://localhost:8001/healthz
+cd web
+cp .env.example .env.local                  # then set BETTER_AUTH_SECRET
+pnpm install
+pnpm auth:migrate                           # creates the auth tables (as the owner)
+
+cd ../gateway
+export GATEWAY_DB_PASSWORD=conduit-gateway-dev INGEST_DB_PASSWORD=conduit-ingest-dev WEB_DB_PASSWORD=conduit-web-dev
+go run ./cmd/migrate -logins up             # apply db/migrations (goose) as the owner, then make the runtime logins
+DATABASE_URL=postgres://conduit_gateway_login:conduit-gateway-dev@127.0.0.1:15433/conduit \
+  go run ./cmd/gateway                      # http://localhost:8001/healthz
 
 cd ../ingest
 uv sync
-uv run python -m ingest.seed                # queue the acme corpus + the globex canary tenant
-uv run python -m ingest.worker --drain      # extract, chunk, embed, then exit
+uv run python -m ingest.seed                # queue the acme corpus + the globex canary tenant (as the owner)
+DATABASE_URL=postgres://conduit_ingest_login:conduit-ingest-dev@127.0.0.1:15433/conduit \
+  uv run python -m ingest.worker --drain    # extract, chunk, embed, then exit
 
 cd ../web
-cp .env.example .env.local                  # then set BETTER_AUTH_SECRET
-pnpm install
-pnpm auth:migrate                           # creates the auth tables
-pnpm dev                                    # http://localhost:3001
+DATABASE_URL=postgres://conduit_web_login:conduit-web-dev@127.0.0.1:15433/conduit \
+  pnpm dev                                  # http://localhost:3001
 ```
+
+The services run as logins that own no tables, so they can't switch off the audit
+log's triggers ([DEPLOYMENT.md, Database roles](DEPLOYMENT.md#database-roles)).
+`web/.env.local` keeps the owner's URL for `pnpm auth:migrate`; the `DATABASE_URL` in the
+shell wins over it for `pnpm dev`. If you run `pnpm auth:migrate` after `migrate`, run
+`go run ./cmd/migrate logins` again so the web login is granted the new tables. The gateway refuses to start as the owner (`conduit`, a
+superuser in compose) unless `CONDUIT_DEV=1`, which only warns.
 
 Sign in with "Continue as demo" and `/app` lists the documents the worker
 ingested, with each one's quality report.
@@ -86,7 +99,10 @@ Chunk ids in citations are `c_<id>`; error codes are `DENIED`, `INVALID_ARGS`,
 ## Evals
 
 They start the real gateway binary and talk to it over HTTP, so they score the
-service an agent would call. The harness plays the part of the web app: it signs
+service an agent would call. The harness starts it as `conduit_gateway_login`, which it
+creates with `migrate logins` (password `GATEWAY_DB_PASSWORD`, default
+`conduit-gateway-dev`; `GATEWAY_DATABASE_URL` overrides the whole URL), so the suites
+also prove the gateway's grants are enough. `DATABASE_URL` stays the owner, for fixtures. The harness plays the part of the web app: it signs
 its own tokens and serves a JWKS on localhost, so no Next.js process is needed.
 
 ```bash
@@ -121,6 +137,8 @@ after editing the file.
 | Sign-in returns `INVALID_ORIGIN` | `BETTER_AUTH_URL` doesn't match the origin in the browser bar (port included) | Set it exactly, restart `pnpm dev` |
 | Google shows `redirect_uri_mismatch` | The OAuth client's redirect URI differs from `<BETTER_AUTH_URL>/api/auth/callback/google` | Add the exact URI in the Google Cloud console |
 | Sign-up fails in production with "Email is not configured" | `RESEND_API_KEY` or `EMAIL_FROM` missing. Deliberate: dropping confirmation links silently would lock every new user out | Set both; `EMAIL_FROM` must use a domain verified in Resend |
+| Gateway exits with "database role: conduit is a superuser" | It connects as the owner, which can switch off the audit log's triggers | Use `conduit_gateway_login` (above), or `CONDUIT_DEV=1` on a laptop |
+| `permission denied for table …` from a service | Its login is missing the group, or a new table has no grant | `go run ./cmd/migrate logins` with the `*_DB_PASSWORD` variables; a new table needs grants in its migration (header of `00100_runtime_roles.sql`) |
 | A page shows "Something went wrong", console says `ECONNREFUSED 127.0.0.1:15433` | The Postgres container stopped | `docker compose up -d --wait`. Data lives in a volume, nothing is lost |
 
 ## Checks

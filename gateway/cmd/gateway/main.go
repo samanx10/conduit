@@ -13,10 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/samanx10/conduit/gateway/internal/answer"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/config"
 	"github.com/samanx10/conduit/gateway/internal/embed"
+	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
 	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/server"
@@ -50,6 +53,9 @@ func run(log *slog.Logger) error {
 	if err := checkContract(ctx, st, cfg); err != nil {
 		return err
 	}
+	if err := checkRole(ctx, st, cfg, log); err != nil {
+		return err
+	}
 
 	keys, err := auth.NewRemoteKeySet(ctx, cfg.AuthJWKSURL)
 	if err != nil {
@@ -60,6 +66,11 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	closeUploads, err := uploadLimits(&deps, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer closeUploads()
 
 	api := server.New(st, verifier, repo, log, cfg.CORSOrigins).WithRetrieval(deps)
 	gov, closeGov, err := governance(ctx, cfg, st, repo, log)
@@ -68,6 +79,8 @@ func run(log *slog.Logger) error {
 	}
 	defer closeGov()
 	api.SetGovernance(gov)
+	// Stored objects of deleted documents whose first delete failed.
+	go api.SweepStorageDeletions(ctx, time.Minute)
 
 	// Whole-request limits so a slow client can't hold a connection forever.
 	// 2 min covers a 20 MB upload on a slow link; /oauth/token sets a tighter
@@ -155,6 +168,24 @@ func checkContract(ctx context.Context, st *store.Store, cfg config.Config) erro
 	return nil
 }
 
+// checkRole refuses to start as a superuser or the owner of the tables, which
+// can switch off the append-only audit log and the approval status machine
+// (audit finding CD-013). A deployment that forgot to switch to its runtime
+// login then fails to deploy instead of quietly losing those guarantees. With
+// CONDUIT_DEV=1 it only warns, so `go run` against the compose superuser still
+// works on a laptop.
+func checkRole(ctx context.Context, st *store.Store, cfg config.Config, log *slog.Logger) error {
+	why, err := st.Privileged(ctx)
+	if err != nil || why == "" {
+		return err
+	}
+	if cfg.Dev {
+		log.Warn("INSECURE: the gateway connects as a role that can switch off the audit log's triggers (CONDUIT_DEV=1); use conduit_gateway_login outside a laptop", "role", why)
+		return nil
+	}
+	return fmt.Errorf("database role: %s, so the audit log's append-only triggers do not bind it; connect as the runtime login (conduit_gateway_login, docs/DEPLOYMENT.md), or set CONDUIT_DEV=1 on a laptop", why)
+}
+
 // retrievalDeps wires hybrid retrieval, uploads, cited answers and BYOK keys.
 func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retrieval.Repository, server.RetrievalDeps, error) {
 	reranker, err := retrieval.NewReranker(cfg.Reranker)
@@ -199,6 +230,26 @@ func retrievalDeps(st *store.Store, cfg config.Config, log *slog.Logger) (*retri
 		Answers:        answer.NewService(repo, keys, cfg.AnswerMinScore),
 		Keys:           keys,
 	}, nil
+}
+
+// uploadLimits sets the per-tenant quota and the per-user upload rate. The
+// rate is GCRA in Redis like stage 5, on its own client so the governance
+// wiring stays separate (and works without an agent signing key). If Redis
+// is down, uploads fail closed like tool calls. Burst equals the hourly rate:
+// a person can drop a folder of files at once, then the allowance refills
+// over the hour.
+func uploadLimits(deps *server.RetrievalDeps, cfg config.Config, log *slog.Logger) (func(), error) {
+	deps.Quota = store.Quota{MaxDocuments: cfg.TenantMaxDocs, MaxBytes: cfg.TenantMaxBytes}
+	deps.UploadLimit = ratelimit.Limit{PerMinute: cfg.UploadPerHour, Burst: cfg.UploadPerHour, Period: time.Hour}
+	opts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return nil, fmt.Errorf("REDIS_URL: %w", err)
+	}
+	rdb := redis.NewClient(opts)
+	deps.UploadLimiter = ratelimit.NewRedis(rdb)
+	log.Info("uploads", "tenant_max_documents", cfg.TenantMaxDocs, "tenant_max_bytes", cfg.TenantMaxBytes,
+		"upload_rate_per_hour", cfg.UploadPerHour)
+	return func() { _ = rdb.Close() }, nil
 }
 
 // newStorage picks where uploaded bytes live: a local directory (default; the

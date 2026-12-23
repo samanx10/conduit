@@ -10,8 +10,13 @@ import (
 )
 
 type Config struct {
-	Addr        string
+	Addr string
+	// DATABASE_URL: the login a service runs as. In a deployment that is a
+	// runtime login (conduit_gateway_login), never the owner of the tables.
 	DatabaseURL string
+	// MIGRATE_DATABASE_URL: the schema owner, for cmd/migrate only. Falls back
+	// to DATABASE_URL, so one variable still works on a laptop.
+	MigrateDatabaseURL string
 
 	// Human tokens: minted by the web app (Better Auth JWT plugin) and verified
 	// against its JWKS. Agent (machine) tokens are a separate audience and are
@@ -37,6 +42,9 @@ type Config struct {
 	S3               S3      // S3_*, when STORAGE=s3
 	IngestTrigger    string  // INGEST_TRIGGER: poll (default)
 	MaxUploadBytes   int64   // UPLOAD_MAX_MB, default 20
+	TenantMaxDocs    int     // TENANT_MAX_DOCUMENTS, default 500 (0: no cap)
+	TenantMaxBytes   int64   // TENANT_MAX_BYTES, default 1 GiB (0: no cap)
+	UploadPerHour    int     // UPLOAD_RATE_PER_HOUR per user, default 30
 	AnswerMinScore   float64 // ANSWER_MIN_SCORE, evidence threshold
 	SecretsKey       string  // CONDUIT_SECRETS_KEY, base64 32 bytes; empty disables BYOK
 	Dev              bool    // CONDUIT_DEV=1: insecure dev secrets key, http base URLs
@@ -55,6 +63,10 @@ type Config struct {
 	RedisURL             string
 	RateLimitPerMinute   int
 	RateLimitBurst       int
+	// Per agent over every tool, checked before the grant stage, refused
+	// calls included (CD-014).
+	AgentRatePerMinute int // AGENT_RATE_PER_MINUTE, default 300
+	AgentRateBurst     int // AGENT_RATE_BURST, default 60
 	// /oauth/token limits, applied per client IP and per client_id.
 	OAuthRatePerMinute int  // OAUTH_RATE_PER_MINUTE, default 10
 	OAuthRateBurst     int  // OAUTH_RATE_BURST, default 5
@@ -89,6 +101,8 @@ func Load() (Config, error) {
 		EmbeddingModel:   env("EMBEDDING_MODEL", "hashing-v1"),
 		TextSearchConfig: env("TEXT_SEARCH_CONFIG", "english"),
 	}
+
+	c.MigrateDatabaseURL = env("MIGRATE_DATABASE_URL", c.DatabaseURL)
 
 	dim, err := strconv.Atoi(env("EMBEDDING_DIM", "768"))
 	if err != nil {
@@ -125,6 +139,12 @@ func Load() (Config, error) {
 	if c.RateLimitBurst, err = strconv.Atoi(env("RATE_LIMIT_BURST", "20")); err != nil || c.RateLimitBurst <= 0 {
 		return Config{}, fmt.Errorf("RATE_LIMIT_BURST must be a positive integer")
 	}
+	if c.AgentRatePerMinute, err = strconv.Atoi(env("AGENT_RATE_PER_MINUTE", "300")); err != nil || c.AgentRatePerMinute <= 0 {
+		return Config{}, fmt.Errorf("AGENT_RATE_PER_MINUTE must be a positive integer")
+	}
+	if c.AgentRateBurst, err = strconv.Atoi(env("AGENT_RATE_BURST", "60")); err != nil || c.AgentRateBurst <= 0 {
+		return Config{}, fmt.Errorf("AGENT_RATE_BURST must be a positive integer")
+	}
 	if c.ApprovalTTL, err = time.ParseDuration(env("APPROVAL_TTL", "24h")); err != nil || c.ApprovalTTL < time.Second {
 		return Config{}, fmt.Errorf("APPROVAL_TTL must be a duration of at least 1s")
 	}
@@ -159,6 +179,15 @@ func loadRetrieval(c *Config) error {
 		return fmt.Errorf("UPLOAD_MAX_MB must be a positive integer")
 	}
 	c.MaxUploadBytes = int64(mb) << 20
+	if c.TenantMaxDocs, err = strconv.Atoi(env("TENANT_MAX_DOCUMENTS", "500")); err != nil || c.TenantMaxDocs < 0 {
+		return fmt.Errorf("TENANT_MAX_DOCUMENTS must be a non-negative integer (0 means no cap)")
+	}
+	if c.TenantMaxBytes, err = strconv.ParseInt(env("TENANT_MAX_BYTES", strconv.Itoa(1<<30)), 10, 64); err != nil || c.TenantMaxBytes < 0 {
+		return fmt.Errorf("TENANT_MAX_BYTES must be a non-negative number of bytes (0 means no cap)")
+	}
+	if c.UploadPerHour, err = strconv.Atoi(env("UPLOAD_RATE_PER_HOUR", "30")); err != nil || c.UploadPerHour <= 0 {
+		return fmt.Errorf("UPLOAD_RATE_PER_HOUR must be a positive integer")
+	}
 	if c.AnswerMinScore, err = strconv.ParseFloat(env("ANSWER_MIN_SCORE", "0"), 64); err != nil {
 		return fmt.Errorf("ANSWER_MIN_SCORE: %w", err)
 	}

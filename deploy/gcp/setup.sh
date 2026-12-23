@@ -60,9 +60,15 @@ put_secret() { # name value: creates the secret or adds a new version; never pri
   echo "  secret $name set"
 }
 
-say "Database user and connection-string secrets"
-if exists gcloud secrets describe conduit-db-url; then
-  echo "  already set (delete the conduit-db-* secrets to rotate the password)"
+say "Database users and connection-string secrets"
+# Two kinds of login (migration 00100, docs/DEPLOYMENT.md "Database roles"):
+# $DB_USER owns the schema and is used only by the migrate job and auth-migrate.sh.
+# Each service gets its own runtime login, which owns nothing, so it cannot switch off
+# the audit log's triggers. Those are created in SQL by the migrate job (-logins), not
+# with `gcloud sql users create`: Cloud SQL makes every user it creates a member of
+# cloudsqlsuperuser, which is what the split exists to avoid.
+if exists gcloud secrets describe conduit-db-url-owner; then
+  echo "  already set (delete the conduit-db-* secrets to rotate the passwords)"
 else
   DB_PASSWORD=$(openssl rand -base64 30 | tr -d '/+=' | head -c 32)
   if exists gcloud sql users describe "$DB_USER" --instance "$SQL_INSTANCE"; then
@@ -71,9 +77,20 @@ else
     gcloud sql users create "$DB_USER" --instance "$SQL_INSTANCE" --password "$DB_PASSWORD"
   fi
   # Cloud Run reaches Cloud SQL over a unix socket at /cloudsql/<connection name>.
-  # pgx (gateway) and psycopg (ingest) read ?host=; node-postgres (web) needs a hostname too.
-  put_secret conduit-db-url "postgresql://$DB_USER:$DB_PASSWORD@/$DB_NAME?host=/cloudsql/$CONN"
-  put_secret conduit-db-url-web "postgres://$DB_USER:$DB_PASSWORD@localhost/$DB_NAME?host=/cloudsql/$CONN"
+  # pgx (gateway, migrate) and psycopg (ingest) read ?host=; node-postgres (web) needs a
+  # hostname too.
+  put_secret conduit-db-url-owner "postgresql://$DB_USER:$DB_PASSWORD@/$DB_NAME?host=/cloudsql/$CONN"
+  for svc in gateway ingest web; do
+    pw=$(openssl rand -base64 30 | tr -d '/+=' | head -c 32)
+    # The migrate job sets this login's password from here on every run.
+    put_secret "conduit-db-password-$svc" "$pw"
+    if [[ $svc == web ]]; then
+      put_secret conduit-db-url-web "postgres://conduit_web_login:$pw@localhost/$DB_NAME?host=/cloudsql/$CONN"
+    else
+      put_secret "conduit-db-url-$svc" "postgresql://conduit_${svc}_login:$pw@/$DB_NAME?host=/cloudsql/$CONN"
+    fi
+  done
+  unset pw
   # auth-migrate.sh reads the password from here (through gcloud), so nothing is written
   # to disk (Tracebase TB-011/TB-014). .db-password is gitignored anyway, in case.
   put_secret conduit-db-password "$DB_PASSWORD"
@@ -97,20 +114,25 @@ for pair in GOOGLE_CLIENT_ID:conduit-google-client-id GOOGLE_CLIENT_SECRET:condu
 done
 
 say "Service accounts (each service gets only what it uses)"
-for sa in "$GATEWAY_SA" "$WEB_SA" "$INGEST_SA"; do
+for sa in "$GATEWAY_SA" "$WEB_SA" "$INGEST_SA" "$MIGRATE_SA"; do
   exists gcloud iam service-accounts describe "$sa@$PROJECT_ID.iam.gserviceaccount.com" ||
     gcloud iam service-accounts create "$sa" --display-name "$sa (Cloud Run)"
 done
 GATEWAY_SA_EMAIL="$GATEWAY_SA@$PROJECT_ID.iam.gserviceaccount.com"
 WEB_SA_EMAIL="$WEB_SA@$PROJECT_ID.iam.gserviceaccount.com"
 INGEST_SA_EMAIL="$INGEST_SA@$PROJECT_ID.iam.gserviceaccount.com"
+MIGRATE_SA_EMAIL="$MIGRATE_SA@$PROJECT_ID.iam.gserviceaccount.com"
 grant_project() { gcloud projects add-iam-policy-binding "$PROJECT_ID" --member "serviceAccount:$1" --role "$2" --condition None >/dev/null; echo "  $2 -> $1"; }
-for sa in "$GATEWAY_SA_EMAIL" "$WEB_SA_EMAIL" "$INGEST_SA_EMAIL"; do
+for sa in "$GATEWAY_SA_EMAIL" "$WEB_SA_EMAIL" "$INGEST_SA_EMAIL" "$MIGRATE_SA_EMAIL"; do
   grant_project "$sa" roles/cloudsql.client
 done
 grant_secret() { exists gcloud secrets describe "$2" && gcloud secrets add-iam-policy-binding "$2" --member "serviceAccount:$1" --role roles/secretmanager.secretAccessor >/dev/null && echo "  read $2 -> $1" || true; }
-grant_secret "$GATEWAY_SA_EMAIL" conduit-db-url
-grant_secret "$INGEST_SA_EMAIL" conduit-db-url
+grant_secret "$GATEWAY_SA_EMAIL" conduit-db-url-gateway
+grant_secret "$INGEST_SA_EMAIL" conduit-db-url-ingest
+# The owner's URL and the runtime passwords: the migrate job only.
+for s in conduit-db-url-owner conduit-db-password-gateway conduit-db-password-ingest conduit-db-password-web; do
+  grant_secret "$MIGRATE_SA_EMAIL" "$s"
+done
 # The bucket's key pair: the gateway writes uploads, the worker reads them.
 for s in conduit-s3-access-key-id conduit-s3-secret-access-key; do
   grant_secret "$GATEWAY_SA_EMAIL" "$s"
@@ -120,8 +142,7 @@ for s in conduit-db-url-web conduit-better-auth-secret conduit-google-client-id 
          conduit-github-client-id conduit-github-client-secret conduit-resend-api-key; do
   grant_secret "$WEB_SA_EMAIL" "$s"
 done
-# Known gap (Tracebase TB-030/TB-043): one DB login for all three services. Split into
-# per-service roles before real tenants arrive.
+# The services' logins are created by the first deploy (the migrate job runs -logins).
 
 say "Budget alert: \$$BUDGET_USD/month"
 if gcloud billing budgets list --billing-account "${BILLING#billingAccounts/}" --format 'value(displayName)' | grep -qx "conduit-$PROJECT_ID"; then

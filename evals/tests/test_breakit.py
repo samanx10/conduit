@@ -3,6 +3,7 @@
 Against the real gateway binary and a real MCP client:
 
 - an agent revoked in the middle of a session, with a high-risk call still held;
+- a revoke racing an approval of that agent's held call;
 - a tool output of 100 KB;
 
 The third case from the plan, an ingest worker killed mid-document, lives with
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import anyio
@@ -83,6 +85,49 @@ def test_a_held_call_of_a_revoked_agent_never_runs(gateway):
         f"approving a revoked agent's held call ran it (HTTP {decided.status_code})"
     )
     assert decided.status_code == 409, decided.text
+
+
+def test_a_revoke_racing_an_approval_never_runs_unrecorded(gateway):
+    """Approve and revoke at the same moment, several times over.
+
+    Whichever wins, the record matches what happened: the reset ran only when
+    the approval's execution is recorded without an error. A revoke that lands
+    first is a 409; one that lands after the approval but before the run is
+    REVOKED and resets nothing. (The exact gap between the decision and the run
+    is forced in the Go test TestRevokeAfterApprovalStopsTheRun; from outside,
+    a race is the closest we get.)
+    """
+    outcomes = set()
+    for _ in range(8):
+        tenant = unique_tenant("brk")
+        agent = create_agent(gateway, tenant, "reset_password")
+        held = call_tool(
+            gateway,
+            agent_token(gateway, agent),
+            "reset_password",
+            {"email": TARGET, "reason": "race"},
+        )
+        assert held.code == "PENDING_APPROVAL", held
+        call_id = held.payload["call_id"]
+        approver, revoker = gateway.client(tenant=tenant), gateway.client(tenant=tenant)
+        with ThreadPoolExecutor(2) as pool:
+            approve = pool.submit(approver.post, f"/v1/approvals/{call_id}/approve", json={})
+            revoke = pool.submit(revoker.post, f"/v1/agents/{agent.id}/revoke")
+            decided, revoked = approve.result(), revoke.result()
+        revoked.raise_for_status()
+        ran = _reset_count(tenant, TARGET)
+        if decided.status_code == 409:
+            assert ran == 0, "refused approval, but the reset ran"
+            outcomes.add("refused")
+            continue
+        assert decided.status_code == 200, decided.text
+        error = decided.json()["approval"]["error"]
+        if error == "REVOKED":
+            assert ran == 0, "recorded as REVOKED, but the reset ran"
+        else:
+            assert error is None and ran == 1, (error, ran)
+        outcomes.add(error or "ran")
+    assert outcomes, "no rounds ran"
 
 
 def test_a_100kb_tool_output_comes_back_whole_and_is_audited(gateway):

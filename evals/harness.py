@@ -10,6 +10,11 @@ tokens. The gateway's verification path is exercised exactly as in production
 (fetch JWKS, check alg, issuer, audience, expiry), with no Next.js process and
 no browser. The isolation and injection suites reuse this to speak as different
 tenants.
+
+The gateway connects as its runtime login (conduit_gateway_login, migration
+00100), never as the owner of the tables, so every suite also proves those
+grants are enough for everything an agent or the admin UI does. DATABASE_URL
+stays the owner: the suites use it to set up fixtures and to read the audit log.
 """
 
 from __future__ import annotations
@@ -24,8 +29,10 @@ import time
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 import jwt
@@ -35,6 +42,10 @@ from jwt.algorithms import OKPAlgorithm
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GATEWAY_DIR = REPO_ROOT / "gateway"
 AUDIENCE = "conduit-api"
+DEFAULT_DATABASE_URL = "postgres://conduit:conduit@127.0.0.1:15433/conduit"
+GATEWAY_LOGIN = "conduit_gateway_login"
+# The same development password docker-compose.yml uses; GATEWAY_DB_PASSWORD overrides it.
+DEV_GATEWAY_PASSWORD = "conduit-gateway-dev"
 KEY_ID = "eval-harness"
 
 
@@ -136,6 +147,36 @@ def build_gateway() -> Path:
     return binary
 
 
+@cache
+def gateway_database_url(owner_url: str) -> str:
+    """The gateway's runtime login on the database owner_url points at.
+
+    GATEWAY_DATABASE_URL wins when set. Otherwise the login is created (or its
+    password reset) by the migrate binary's `logins` command, connected as the
+    owner, exactly as compose and a deployment make it.
+    """
+    if explicit := os.environ.get("GATEWAY_DATABASE_URL"):
+        return explicit
+    password = os.environ.get("GATEWAY_DB_PASSWORD", DEV_GATEWAY_PASSWORD)
+    binary = Path(tempfile.gettempdir()) / "conduit-migrate-eval"
+    subprocess.run(["go", "build", "-o", str(binary), "./cmd/migrate"], cwd=GATEWAY_DIR, check=True)
+    # Only the gateway's login: the other *_DB_PASSWORD variables are not ours to apply.
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("INGEST_DB_PASSWORD", "WEB_DB_PASSWORD")
+    }
+    env |= {"MIGRATE_DATABASE_URL": owner_url, "GATEWAY_DB_PASSWORD": password}
+    subprocess.run([str(binary), "logins"], cwd=GATEWAY_DIR, env=env, check=True)
+
+    parts = urlsplit(owner_url)
+    host = parts.hostname or "127.0.0.1"
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{GATEWAY_LOGIN}:{quote(password, safe='')}@{host}"
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urlunsplit(parts._replace(netloc=netloc))
+
+
 def agent_signing_key() -> str:
     """A fresh base64 Ed25519 seed for the gateway's agent tokens (machine auth)."""
     import base64
@@ -170,14 +211,18 @@ def start_gateway(
         "AUTH_ISSUER": issuer,
         "AUTH_AUDIENCE": AUDIENCE,
     }
-    if database_url:
-        env["DATABASE_URL"] = database_url
+    owner_url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+    env["DATABASE_URL"] = gateway_database_url(owner_url)
     # Machine auth (/oauth/token, /mcp) needs a signing key; give every run its own.
     env.setdefault("CONDUIT_AGENT_SIGNING_KEY", agent_signing_key())
     # The suites mint hundreds of agent tokens from one address; the per-IP
     # token limit (10/min in production) is tested in the gateway's own tests.
     env.setdefault("OAUTH_RATE_PER_MINUTE", "100000")
     env.setdefault("OAUTH_RATE_BURST", "100000")
+    # The same for the per-agent limit over every tool (AGENT_RATE_*, 300 a minute
+    # in production): suites that need it set it, like test_governance.
+    env.setdefault("AGENT_RATE_PER_MINUTE", "100000")
+    env.setdefault("AGENT_RATE_BURST", "100000")
     env |= extra_env or {}
 
     process = subprocess.Popen(

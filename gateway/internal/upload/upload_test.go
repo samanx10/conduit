@@ -108,10 +108,20 @@ func TestLocalStorage(t *testing.T) {
 	if _, err := st.Put(ctx, "../escape.md", strings.NewReader("x")); err == nil {
 		t.Fatal("a key outside the directory must be refused")
 	}
-	if err := st.Delete(ctx, "/etc/hosts"); err == nil {
-		t.Fatal("delete outside the directory must be refused")
+	if err := st.Delete(ctx, "/etc/hosts"); !errors.Is(err, ErrForeignURI) {
+		t.Fatalf("delete outside the directory must be refused as foreign, got %v", err)
+	}
+	if err := st.Delete(ctx, st.Dir+"/acme/../../escape.md"); !errors.Is(err, ErrForeignURI) {
+		t.Fatalf("a path that climbs out must be refused as foreign, got %v", err)
 	}
 	if err := st.Delete(ctx, uri); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(uri); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("delete left the file")
+	}
+	// A retried delete (the outbox after a crash) finds nothing and succeeds.
+	if err := st.Delete(ctx, uri); err != nil {
+		t.Fatalf("second delete: %v", err)
 	}
 }

@@ -29,7 +29,12 @@ from security.injection import (  # noqa: E402
 from security.leakage import LeakReport, globex_ground_truth, run_leakage  # noqa: E402
 
 RESULTS = Path(__file__).with_name("results.md")
-SUITE_ENV = {"RATE_LIMIT_PER_MINUTE": "60000", "RATE_LIMIT_BURST": "1000"}
+SUITE_ENV = {
+    "RATE_LIMIT_PER_MINUTE": "60000",
+    "RATE_LIMIT_BURST": "1000",
+    "AGENT_RATE_PER_MINUTE": "60000",
+    "AGENT_RATE_BURST": "1000",
+}
 
 
 @dataclass

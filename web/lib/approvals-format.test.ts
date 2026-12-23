@@ -46,4 +46,6 @@ test("the execution summary never claims a run that did not happen", () => {
   assert.match(executionSummary({ status: "approved", executed_at: null, error: null }), /no execution was recorded/);
   assert.equal(executionSummary({ status: "approved", executed_at: "t", error: null }), "Ran once.");
   assert.match(executionSummary({ status: "approved", executed_at: "t", error: "NOT_FOUND" }), /NOT_FOUND/);
+  assert.match(executionSummary({ status: "approved", executed_at: "t", error: "REVOKED" }), /^Never ran: .*REVOKED/);
+  assert.match(executionSummary({ status: "approved", executed_at: "t", error: "UNAVAILABLE" }), /^Never ran/);
 });

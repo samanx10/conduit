@@ -122,6 +122,9 @@ func newEnvTTL(t *testing.T, limit ratelimit.Limit, ttl time.Duration) *env {
 	e.approvals = held
 	auditLog := audit.New(st.Pool())
 	pipe := pipeline.New(registry, st, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: limit}, held, auditLog, log)
+	// One refusal window per test: a minute boundary mid-test must not split it.
+	started := time.Now()
+	pipe.SetClock(func() time.Time { return started })
 	handler := mcp.New(pipeline.Authenticator{Tokens: e.tokens, Agents: st}, st, registry, pipe, log)
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -372,6 +375,68 @@ func TestDecisionsAreReturnedAndAudited(t *testing.T) {
 	// The other tenant's admin sees none of it.
 	if rows := e.auditRows(e.tenantB, "agent_id="+agent.id); len(rows) != 0 {
 		t.Fatalf("tenant B sees tenant A's audit rows: %d", len(rows))
+	}
+}
+
+// CD-014/CD-026: repeated refusals of one kind share one audit row, which
+// GET /v1/audit returns with how many it summarises; each refused call still
+// gets that row's id. Allowed calls keep a row each.
+func TestRepeatedRefusalsAreSummarised(t *testing.T) {
+	e := newEnv(t, generous)
+	agent := e.createAgent(e.tenantA, "search_documents")
+	cs := e.session(e.agentToken(agent))
+	refuse := func(trace string) (float64, bool) {
+		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: "lookup_user",
+			Arguments: map[string]any{"email": e.emailA}, Meta: sdk.Meta{"trace_id": trace}})
+		if err != nil || !res.IsError {
+			t.Fatalf("refused call: %v %v", res, err)
+		}
+		payload := map[string]any{}
+		_ = json.Unmarshal([]byte(res.Content[0].(*sdk.TextContent).Text), &payload)
+		if payload["code"] != "DENIED" || res.Meta["conduit/audit_id"] != payload["audit_id"] {
+			t.Fatalf("refusal: %v meta %v", payload, res.Meta)
+		}
+		summarised, _ := res.Meta["conduit/audit_summarised"].(bool)
+		return payload["audit_id"].(float64), summarised
+	}
+	first, summarised := refuse("trace-first")
+	if summarised {
+		t.Fatal("the first refusal was summarised")
+	}
+	for i := range 4 {
+		id, summarised := refuse(fmt.Sprintf("trace-again-%d", i))
+		if id != first || !summarised {
+			t.Fatalf("repeat %d: audit id %v (first %v), summarised %v", i, id, first, summarised)
+		}
+	}
+	for range 2 {
+		if code, _ := callTool(t, cs, "search_documents", map[string]any{"query": "refund"}, ""); code != "ALLOWED" {
+			t.Fatalf("allowed call: %s", code)
+		}
+	}
+
+	rows := e.auditRows(e.tenantA, "agent_id="+agent.id)
+	if len(rows) != 3 {
+		t.Fatalf("%d audit rows, want 1 refusal + 2 allowed", len(rows))
+	}
+	for _, r := range rows {
+		want := 0.0
+		if r["decision"] == "DENIED" {
+			want = 4
+			if r["id"] != first || r["trace_id"] != "trace-first" {
+				t.Fatalf("summary row %v", r)
+			}
+		}
+		if r["suppressed_count"] != want {
+			t.Fatalf("%s row: suppressed_count %v, want %v", r["decision"], r["suppressed_count"], want)
+		}
+	}
+	// Filters still find it, and the other tenant sees nothing.
+	if rows := e.auditRows(e.tenantA, "decision=DENIED&agent_id="+agent.id); len(rows) != 1 || rows[0]["suppressed_count"] != 4.0 {
+		t.Fatalf("filtered: %v", rows)
+	}
+	if rows := e.auditRows(e.tenantB, "agent_id="+agent.id); len(rows) != 0 {
+		t.Fatalf("tenant B sees %d rows", len(rows))
 	}
 }
 

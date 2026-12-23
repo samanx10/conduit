@@ -346,9 +346,11 @@ func TestOnlyTheCallingAgentReadsItsCall(t *testing.T) {
 	if code, view := callTool(t, cs, "get_call_status", map[string]any{"call_id": id}, ""); code != "ALLOWED" || view["status"] != "pending" {
 		t.Fatalf("owner: %s %v", code, view)
 	}
-	// get_call_status is audited like any call.
-	if rows := e.auditRows(e.tenantA, "tool=get_call_status&agent_id="+owner.id); len(rows) != 3 {
-		t.Fatalf("get_call_status audit rows: %d", len(rows))
+	// get_call_status is audited like any call; the second INVALID_ARGS in the
+	// same minute is summarised into the first one's row.
+	rows := e.auditRows(e.tenantA, "tool=get_call_status&agent_id="+owner.id)
+	if len(rows) != 2 || rows[0]["decision"] != "ALLOWED" || rows[1]["decision"] != "INVALID_ARGS" || rows[1]["suppressed_count"] != 1.0 {
+		t.Fatalf("get_call_status audit rows: %v", rows)
 	}
 }
 

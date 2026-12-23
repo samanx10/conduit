@@ -1,5 +1,8 @@
-// Package audit writes and reads the append-only log of tool calls: one row
-// per call, whatever the decision, with per-stage latency.
+// Package audit writes and reads the append-only log of tool calls, with
+// per-stage latency. Allowed, held, decided and executed calls get one row
+// each. Refusals are summarised: the first refusal per tenant, agent, tool and
+// decision in a minute gets a full row, and the later ones in that minute only
+// add to that row's suppressed_count (WriteRefusal, migration 00080).
 package audit
 
 import (
@@ -34,6 +37,10 @@ type Event struct {
 	StageUS map[string]int64 `json:"stage_us"`
 	TotalUS int64            `json:"total_us"`
 	Created time.Time        `json:"created_at"`
+	// SuppressedCount is how many later refusals of the same kind (tenant,
+	// agent, tool, decision, minute) were summarised into this row instead of
+	// getting rows of their own. 0 for every row that is not such a summary.
+	SuppressedCount int64 `json:"suppressed_count"`
 }
 
 type Log struct{ pool *pgxpool.Pool }
@@ -76,6 +83,60 @@ func WriteWith(ctx context.Context, q Querier, e Event) (int64, error) {
 	return id, nil
 }
 
+// RefusalWindow is the length of one summarising window for refusals.
+const RefusalWindow = time.Minute
+
+// UnknownTool is the count key of every tool name the registry doesn't have,
+// so a caller inventing names shares one window instead of opening one each.
+const UnknownTool = "*"
+
+// WriteRefusal records a refused call (DENIED, INVALID_ARGS, RATE_LIMITED).
+// The first refusal per tenant, agent, toolKey and decision in the window that
+// contains at gets a full audit row; every later one only adds one to that
+// window's count. It returns the id of the window's audit row either way, and
+// whether this call wrote it.
+//
+// One statement, one round trip: the count row is upserted with an audit id
+// drawn from audit_events' sequence, and only when that upsert inserted (the
+// count is still 0) is the audit row written, with that id. Concurrent first
+// refusals queue on the count row's key, so exactly one writes the row. A
+// conflicting upsert still draws an id, so audit ids have gaps; nothing reads
+// meaning into them.
+func (l *Log) WriteRefusal(ctx context.Context, e Event, toolKey string, at time.Time) (int64, bool, error) {
+	stages, err := json.Marshal(e.StageUS)
+	if err != nil {
+		return 0, false, err
+	}
+	var args any
+	if len(e.Args) > 0 {
+		args = e.Args
+	}
+	var id int64
+	var first bool
+	err = l.pool.QueryRow(ctx, `
+		WITH c AS (
+			INSERT INTO audit_refusal_counts AS r (tenant_id, agent_id, tool_name, decision, window_start, first_audit_id)
+			VALUES ($1::text, $2::uuid, $14::text, $5::text, $15::timestamptz, nextval('audit_events_id_seq'))
+			ON CONFLICT (tenant_id, agent_id, tool_name, decision, window_start)
+			DO UPDATE SET suppressed_count = r.suppressed_count + 1, last_at = now()
+			RETURNING r.first_audit_id, r.suppressed_count = 0 AS first
+		), a AS (
+			INSERT INTO audit_events (id, tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id,
+				stage_us, total_us, call_id, actor)
+			SELECT c.first_audit_id, $1::text, $2::uuid, $3::text, $4::jsonb, $5::text, $6::text, $7::text, $8::text,
+				$9::text, $10::jsonb, $11::bigint, $12::uuid, $13::text
+			FROM c WHERE c.first
+		)
+		SELECT first_audit_id, first FROM c`,
+		e.TenantID, e.AgentID, e.Tool, args, e.Decision, e.Stage, e.Reason, e.Error, e.TraceID, stages, e.TotalUS,
+		e.CallID, e.Actor, toolKey, at.UTC().Truncate(RefusalWindow),
+	).Scan(&id, &first)
+	if err != nil {
+		return 0, false, fmt.Errorf("audit write refusal: %w", err)
+	}
+	return id, first, nil
+}
+
 type Filter struct {
 	AgentID  string
 	Tool     string
@@ -103,39 +164,44 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	where := []string{"tenant_id = $1"}
+	where := []string{"e.tenant_id = $1"}
 	args := []any{tenant}
 	add := func(cond string, v any) {
 		args = append(args, v)
 		where = append(where, strings.ReplaceAll(cond, "?", "$"+strconv.Itoa(len(args))))
 	}
 	if f.AgentID != "" {
-		add("agent_id = ?::uuid", f.AgentID)
+		add("e.agent_id = ?::uuid", f.AgentID)
 	}
 	if f.Tool != "" {
-		add("tool_name = ?", f.Tool)
+		add("e.tool_name = ?", f.Tool)
 	}
 	if f.Decision != "" {
-		add("decision = ?", f.Decision)
+		add("e.decision = ?", f.Decision)
 	}
 	if f.TraceID != "" {
-		add("trace_id = ?", f.TraceID)
+		add("e.trace_id = ?", f.TraceID)
 	}
 	if f.CallID != "" {
-		add("call_id = ?::uuid", f.CallID)
+		add("e.call_id = ?::uuid", f.CallID)
 	}
 	if f.Since != nil {
-		add("created_at >= ?", *f.Since)
+		add("e.created_at >= ?", *f.Since)
 	}
 	if f.Until != nil {
-		add("created_at < ?", *f.Until)
+		add("e.created_at < ?", *f.Until)
 	}
 	if f.Cursor > 0 {
-		add("id < ?", f.Cursor)
+		add("e.id < ?", f.Cursor)
 	}
 	args = append(args, limit+1)
-	query := `SELECT id, tenant_id, agent_id, tool_name, args, decision, stage, reason, error, trace_id, call_id, actor, stage_us, total_us, created_at
-		FROM audit_events WHERE ` + strings.Join(where, " AND ") + ` ORDER BY id DESC LIMIT $` + strconv.Itoa(len(args))
+	// A row that later refusals were summarised into carries their count:
+	// one unique-index lookup per row on the page, tenant-checked as well.
+	query := `SELECT e.id, e.tenant_id, e.agent_id, e.tool_name, e.args, e.decision, e.stage, e.reason, e.error,
+			e.trace_id, e.call_id, e.actor, e.stage_us, e.total_us, e.created_at, COALESCE(c.suppressed_count, 0)
+		FROM audit_events e
+		LEFT JOIN audit_refusal_counts c ON c.first_audit_id = e.id AND c.tenant_id = e.tenant_id
+		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY e.id DESC LIMIT $` + strconv.Itoa(len(args))
 
 	rows, err := l.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -145,7 +211,7 @@ func (l *Log) List(ctx context.Context, tenant string, f Filter) ([]Event, strin
 		var e Event
 		var args, stages []byte
 		err := row.Scan(&e.ID, &e.TenantID, &e.AgentID, &e.Tool, &args, &e.Decision, &e.Stage, &e.Reason, &e.Error,
-			&e.TraceID, &e.CallID, &e.Actor, &stages, &e.TotalUS, &e.Created)
+			&e.TraceID, &e.CallID, &e.Actor, &stages, &e.TotalUS, &e.Created, &e.SuppressedCount)
 		if err != nil {
 			return e, err
 		}

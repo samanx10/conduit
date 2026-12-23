@@ -130,6 +130,29 @@ def test_burst_is_rate_limited():
         assert "RATE_LIMITED" in {r["decision"] for r in audit(gw, "acme", agent_id=agent.id)}
 
 
+def test_refusals_are_metered_per_agent_and_summarised():
+    # Ungranted calls never reach the per-tool limiter; the per-agent limit
+    # runs before the grant stage, so they are metered all the same.
+    env = {"AGENT_RATE_PER_MINUTE": "60", "AGENT_RATE_BURST": "3"}
+    with start_gateway(extra_env=env) as gw:
+        agent = create_agent(gw, "acme", "search_documents")
+        calls = [("lookup_user", {"email": "dana.lee@acme.example"}, None)] * 5
+        results = call_tools(gw, agent_token(gw, agent), calls)
+        assert [r.code for r in results] == ["DENIED"] * 3 + ["RATE_LIMITED"] * 2
+
+        # One row per refusal kind and minute, counting the rest: every
+        # refused call is accounted for, in a row or in its suppressed_count.
+        rows = audit(gw, "acme", agent_id=agent.id)
+        for decision, n in [("DENIED", 3), ("RATE_LIMITED", 2)]:
+            kind = [r for r in rows if r["decision"] == decision]
+            assert 1 <= len(kind) <= 2, kind  # 2 only if a minute boundary fell mid-test
+            assert sum(1 + r["suppressed_count"] for r in kind) == n, kind
+        assert {r["stage"] for r in rows if r["decision"] == "RATE_LIMITED"} == {"agent_rate_limit"}
+        # Each refused call still names an audit row, one of its kind's.
+        ids = {r["id"] for r in rows}
+        assert all(r.audit_id in ids for r in results)
+
+
 def test_revoked_agent_is_refused_on_its_next_call(gateway):
     agent = create_agent(gateway, "acme", "search_documents")
     token = agent_token(gateway, agent)
@@ -206,6 +229,7 @@ def test_human_and_agent_tokens_never_cross(gateway):
         ("GET", "/v1/tools"),
         ("GET", "/v1/audit"),
         ("GET", "/v1/documents"),
+        ("DELETE", "/v1/documents/00000000-0000-0000-0000-000000000000"),
         ("POST", "/v1/search"),
         ("GET", "/me"),
     ]:

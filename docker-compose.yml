@@ -1,6 +1,15 @@
 # Local development and self-hosting on one machine. Credentials here are not
 # secrets: a real deployment passes its own through the environment.
 # pgvector image because Conduit's retrieval needs the vector extension.
+#
+# Database logins (migration 00100, docs/DEPLOYMENT.md): `conduit` is the
+# bootstrap superuser and owns the tables; only migrate and auth-migrate use it.
+# The gateway, the worker and the web app connect as conduit_gateway_login,
+# conduit_ingest_login and conduit_web_login, which own nothing and cannot
+# switch off the audit log's triggers. migrate creates those logins (or resets
+# their passwords) on every run, so a volume made before 00100 works too.
+# Override the dev passwords with GATEWAY_DB_PASSWORD, INGEST_DB_PASSWORD and
+# WEB_DB_PASSWORD (URL-safe characters only: they go into connection URLs).
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -96,18 +105,25 @@ services:
       context: .
       dockerfile: gateway/Dockerfile
     image: conduit-gateway
-    command: ["/usr/local/bin/migrate", "-dir", "/migrations", "up"]
+    # -logins: then create or update the three runtime logins below.
+    command: ["/usr/local/bin/migrate", "-dir", "/migrations", "-logins", "up"]
     environment:
-      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      MIGRATE_DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:-conduit-gateway-dev}
+      INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD:-conduit-ingest-dev}
+      WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:-conduit-web-dev}
     depends_on:
       db:
         condition: service_healthy
+      # After Better Auth's CLI, so the web login's grants cover its tables.
+      auth-migrate:
+        condition: service_completed_successfully
 
   gateway:
     profiles: [full]
     image: conduit-gateway
     environment:
-      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      DATABASE_URL: postgres://conduit_gateway_login:${GATEWAY_DB_PASSWORD:-conduit-gateway-dev}@db:5432/conduit
       REDIS_URL: redis://redis:6379/0
       # Keys come from the web container; tokens name the browser-facing origin.
       AUTH_JWKS_URL: http://web:3001/api/auth/jwks
@@ -157,7 +173,7 @@ services:
     command: ["python", "-m", "ingest.worker"]
     group_add: ["65532"]
     environment:
-      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      DATABASE_URL: postgres://conduit_ingest_login:${INGEST_DB_PASSWORD:-conduit-ingest-dev}@db:5432/conduit
       # Read-side settings for s3:// URIs; unused for local paths.
       S3_ENDPOINT: ${S3_ENDPOINT:-http://s3:8333}
       S3_REGION: ${S3_REGION:-us-east-1}
@@ -174,7 +190,8 @@ services:
     restart: on-failure
 
   # Better Auth's tables. The runtime image is standalone and has no CLI, so this
-  # runs from the web build stage (same Dockerfile, cached layers).
+  # runs from the web build stage (same Dockerfile, cached layers). It is DDL,
+  # so it connects as the owner; the web app itself does not.
   auth-migrate:
     profiles: [full]
     build:
@@ -195,7 +212,8 @@ services:
     build: ./web
     image: conduit-web
     environment:
-      DATABASE_URL: postgres://conduit:conduit@db:5432/conduit
+      # Better Auth's tables only (SELECT, INSERT, UPDATE, DELETE).
+      DATABASE_URL: postgres://conduit_web_login:${WEB_DB_PASSWORD:-conduit-web-dev}@db:5432/conduit
       # The origin the browser uses. Behind another port or a proxy, set WEB_URL
       # (and WEB_PORT for the published port) so cookies, redirects and the
       # token issuer match it.
@@ -220,7 +238,8 @@ services:
       retries: 40
       start_period: 5s
     depends_on:
-      auth-migrate:
+      # migrate runs after auth-migrate and creates this service's login.
+      migrate:
         condition: service_completed_successfully
 
 volumes:

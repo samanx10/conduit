@@ -166,6 +166,11 @@ const (
 //	 "call_id":"<uuid>","status":"pending","expires_at":"<RFC 3339>"}
 func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 	meta := sdk.Meta{"conduit/decision": string(out.Code), "conduit/audit_id": out.AuditID}
+	if out.Summarised {
+		// A repeated refusal has no row of its own: audit_id is the first
+		// refusal of its kind this minute, whose suppressed_count counts it.
+		meta["conduit/audit_summarised"] = true
+	}
 	if out.Code == pipeline.Allowed && out.Err == nil {
 		body, err := json.Marshal(out.Result)
 		if err != nil {

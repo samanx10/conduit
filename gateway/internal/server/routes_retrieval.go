@@ -14,7 +14,9 @@ import (
 
 	"github.com/samanx10/conduit/gateway/internal/answer"
 	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/upload"
 )
 
@@ -27,6 +29,11 @@ type RetrievalDeps struct {
 	MaxUploadBytes int64
 	Answers        *answer.Service
 	Keys           *answer.KeyStore
+	// Quota caps each tenant's documents and stored bytes (zero: no cap).
+	Quota store.Quota
+	// UploadLimiter meters uploads per user (nil: no limit, tests only).
+	UploadLimiter ratelimit.Limiter
+	UploadLimit   ratelimit.Limit
 }
 
 // WithRetrieval installs the knowledge routes' collaborators.
@@ -48,6 +55,7 @@ func (s *Server) WithRetrieval(d RetrievalDeps) *Server {
 func (s *Server) registerRetrieval(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/documents", s.requireHuman(s.documents))
 	mux.HandleFunc("POST /v1/documents", s.requireHuman(s.requireMember(s.uploadDocument)))
+	mux.HandleFunc("DELETE /v1/documents/{id}", s.requireHuman(s.requireMember(s.deleteDocument)))
 	mux.HandleFunc("POST /v1/search", s.requireHuman(s.search))
 	mux.HandleFunc("POST /v1/search/debug", s.requireHuman(s.searchDebug))
 	mux.HandleFunc("POST /v1/answer", s.requireHuman(s.answer))
@@ -87,6 +95,10 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.P
 	}
 	if s.rt.Storage == nil {
 		writeJSON(w, http.StatusServiceUnavailable, errorBody("Uploads are not configured"))
+		return
+	}
+	// Before a byte of the body is read: a refused upload costs nothing.
+	if !s.uploadRateOK(w, r, p) {
 		return
 	}
 	// The limit covers the whole body; the multipart framing is small.
@@ -140,7 +152,15 @@ func (s *Server) uploadDocument(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 
-	queued, err := s.store.EnqueueDocument(r.Context(), p.Tenant, upload.Title(part.FileName()), uri, kind.Mime)
+	queued, err := s.store.EnqueueDocument(r.Context(), p.Tenant, upload.Title(part.FileName()), uri, kind.Mime, counted.n, s.rt.Quota)
+	var over store.ErrQuota
+	if errors.As(err, &over) {
+		// 409, not 413 or 429: the file is within the per-file limit and
+		// waiting won't help; the workspace is full until something is deleted.
+		_ = s.rt.Storage.Delete(r.Context(), uri)
+		writeJSON(w, http.StatusConflict, errorBody(over.Reason))
+		return
+	}
 	if err != nil {
 		_ = s.rt.Storage.Delete(r.Context(), uri)
 		s.log.Error("enqueue upload", "error", err, "tenant", p.Tenant)

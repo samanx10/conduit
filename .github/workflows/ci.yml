@@ -44,6 +44,9 @@ jobs:
           go-version-file: gateway/go.mod
           cache-dependency-path: gateway/go.sum
       # Integration tests (governance, passages) need the schema in place.
+      # DATABASE_URL is the owner here: migrations and test fixtures need it.
+      # The runtime-role tests (internal/store/roles_test.go) make their own
+      # throwaway logins and prove what those cannot do.
       - name: migrations apply
         working-directory: gateway
         run: go run ./cmd/migrate up
@@ -119,9 +122,13 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 2s --health-timeout 3s --health-retries 20
+    # DATABASE_URL is the owner (migrations, seeding, the suites' fixtures). The
+    # worker drains as its runtime login, and the harness starts the gateway as
+    # conduit_gateway_login, so every suite runs on the minimal grants.
     env:
       DATABASE_URL: postgres://conduit:conduit@127.0.0.1:5432/conduit
       REDIS_URL: redis://127.0.0.1:6379/0
+      INGEST_DB_PASSWORD: ci-ingest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -133,9 +140,10 @@ jobs:
           enable-cache: true
       - name: migrate and seed
         run: |
-          cd gateway && go run ./cmd/migrate up
+          cd gateway && go run ./cmd/migrate -logins up
           cd ../ingest && uv run python -m ingest.seed
-          uv run python -m ingest.worker --drain
+          DATABASE_URL=postgres://conduit_ingest_login:ci-ingest@127.0.0.1:5432/conduit \
+            uv run python -m ingest.worker --drain
       - name: lint
         working-directory: evals
         run: uv run ruff check .
@@ -208,6 +216,11 @@ jobs:
       - name: build web image
         run: docker build -t conduit-web:ci web
       - name: migrate from the gateway image
-        run: docker run --rm --network host -e DATABASE_URL conduit-gateway:ci /usr/local/bin/migrate -dir /migrations up
-      - name: drain from the ingest image
-        run: docker run --rm --network host -e DATABASE_URL conduit-ingest:ci
+        run: >-
+          docker run --rm --network host -e DATABASE_URL -e INGEST_DB_PASSWORD=ci-ingest
+          conduit-gateway:ci /usr/local/bin/migrate -dir /migrations -logins up
+      - name: drain from the ingest image, as its runtime login
+        run: >-
+          docker run --rm --network host
+          -e DATABASE_URL=postgres://conduit_ingest_login:ci-ingest@127.0.0.1:5432/conduit
+          conduit-ingest:ci

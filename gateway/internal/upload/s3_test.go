@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -77,6 +78,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write(b)
 	case http.MethodDelete:
+		// A DELETE signs the empty payload, and S3 answers 204 whether or not
+		// the object existed.
+		if r.Header.Get("X-Amz-Content-Sha256") != EmptyPayloadHash || len(body) != 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		delete(f.objects, id)
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -130,11 +137,14 @@ func TestS3StoragePathStyle(t *testing.T) {
 	if objs, _ := f.snapshot(); len(objs) != 0 {
 		t.Fatal("delete left the object")
 	}
-	if err := st.Delete(ctx, "s3://other-bucket/conduit/acme/abc.md"); err == nil {
-		t.Fatal("must refuse an object outside its bucket")
+	if err := st.Delete(ctx, uri); err != nil {
+		t.Fatalf("a retried delete must succeed: %v", err)
 	}
-	if err := st.Delete(ctx, "/etc/passwd"); err == nil {
-		t.Fatal("must refuse a local path")
+	if err := st.Delete(ctx, "s3://other-bucket/conduit/acme/abc.md"); !errors.Is(err, ErrForeignURI) {
+		t.Fatalf("must refuse an object outside its bucket as foreign, got %v", err)
+	}
+	if err := st.Delete(ctx, "/etc/passwd"); !errors.Is(err, ErrForeignURI) {
+		t.Fatalf("must refuse a local path as foreign, got %v", err)
 	}
 }
 

@@ -12,6 +12,7 @@ export function formatMicros(us: number): string {
 export const STAGE_ORDER = [
   "authenticate",
   "tenant",
+  "agent_rate_limit",
   "grant",
   "validate",
   "rate_limit",
@@ -26,6 +27,15 @@ export function orderedStages(stageUs: Record<string, number>): [string, number]
     return i === -1 ? STAGE_ORDER.length : i;
   };
   return Object.entries(stageUs).sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+/**
+ * A refusal row that later identical refusals (same agent, tool and decision,
+ * same minute) were counted into instead of getting rows of their own.
+ */
+export function suppressedLabel(count: number | undefined): string | null {
+  if (!count || count <= 0) return null;
+  return `and ${count.toLocaleString("en-US")} more like this`;
 }
 
 /** Pipeline overhead: every stage except the tool itself. */

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,6 +181,91 @@ func TestRevokeDuringApprovalWins(t *testing.T) {
 	}
 	if n := f.runs.Load(); n != 0 {
 		t.Fatalf("revoked agent's call ran %d times", n)
+	}
+}
+
+// AP-1 residual: a revoke (or grant delete) that commits after the approval
+// and before the call runs stops it. The seam runs in exactly that gap.
+func TestRevokeAfterApprovalStopsTheRun(t *testing.T) {
+	cases := []struct {
+		name, stmt, reason string
+		inFlight           bool
+	}{
+		{"agent revoked", `UPDATE agents SET revoked_at = now() WHERE id = $1::uuid`, "agent revoked before execution", false},
+		{"grant deleted", `DELETE FROM grants WHERE agent_id = $1::uuid`, "grant removed before execution", false},
+		// Still uncommitted when the check runs: the check waits for it.
+		{"revoke in flight", `UPDATE agents SET revoked_at = now() WHERE id = $1::uuid`, "agent revoked before execution", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			ctx := context.Background()
+			h := f.hold(t)
+			f.svc.SetBeforeExecute(func() {
+				if !tc.inFlight {
+					if _, err := f.pool.Exec(ctx, tc.stmt, f.agent); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				tx, err := f.pool.Begin(ctx)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := tx.Exec(ctx, tc.stmt, f.agent); err != nil {
+					t.Error(err)
+				}
+				go func() {
+					// Commit once the execution check is queued behind the row lock.
+					for i := 0; i < 60; i++ {
+						var waiting int
+						_ = f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+							WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting)
+						if waiting > 0 {
+							break
+						}
+						time.Sleep(50 * time.Millisecond)
+					}
+					if err := tx.Commit(ctx); err != nil {
+						t.Error(err)
+					}
+				}()
+			})
+			c, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, "u1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := f.runs.Load(); n != 0 {
+				t.Fatalf("the tool ran %d times after the revoke", n)
+			}
+			if c.Status != approvals.StatusApproved || c.ExecutedAt == nil || c.Error == nil || *c.Error != "REVOKED" || c.Result != nil {
+				t.Fatalf("call after revoke: %s executed=%v error=%v result=%s", c.Status, c.ExecutedAt, c.Error, c.Result)
+			}
+			events, _, err := audit.New(f.pool).List(ctx, f.tenant, audit.Filter{CallID: h.CallID})
+			if err != nil || len(events) != 2 {
+				t.Fatalf("audit rows for the call: %d %v", len(events), err)
+			}
+			exec, decided := events[0], events[1]
+			if decided.Decision != "APPROVED" || exec.Decision != "DENIED" || exec.Stage != "execute" ||
+				exec.Reason == nil || !strings.HasPrefix(*exec.Reason, tc.reason) || exec.Error == nil || *exec.Error != "REVOKED" {
+				t.Fatalf("audit: %s/%s %v %v, then %s", exec.Decision, exec.Stage, exec.Reason, exec.Error, decided.Decision)
+			}
+			out, err := f.svc.StatusTool()(tools.WithCaller(ctx, f.agent), retrieval.Scope{Tenant: f.tenant},
+				json.RawMessage(`{"call_id":"`+h.CallID+`"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := out.(approvals.StatusView)
+			if !v.Executed || v.Error == nil || *v.Error != "REVOKED" || v.ErrorDetail == nil ||
+				!strings.Contains(*v.ErrorDetail, "did not run") || v.Result != nil {
+				t.Fatalf("get_call_status: %+v", v)
+			}
+			// Settled once: nothing can run it later.
+			if _, err := f.svc.Decide(ctx, f.tenant, h.CallID, true, "u2", ""); !errors.Is(err, approvals.ErrDecided) {
+				t.Fatalf("second approve: %v", err)
+			}
+		})
 	}
 }
 

@@ -41,6 +41,7 @@ func TestDemoSignInIsReadOnly(t *testing.T) {
 		{"PUT", "/v1/settings/model-key"},
 		{"DELETE", "/v1/settings/model-key"},
 		{"POST", "/v1/documents"},
+		{"DELETE", "/v1/documents/00000000-0000-0000-0000-000000000000"},
 	}
 	for _, m := range mutating {
 		status, body := e.do(m.method, m.path, demo, map[string]any{"name": "x"})

@@ -35,6 +35,8 @@ export type AuditEvent = {
   stage_us: Record<string, number>;
   total_us: number;
   created_at: string;
+  /** Later identical refusals in the same minute counted into this row (0 for most rows). */
+  suppressed_count: number;
 };
 
 export function listAgents(): Promise<ApiResult<{ agents: AgentRow[] }>> {

@@ -20,6 +20,7 @@ import {
   orderedStages,
   overheadMicros,
   parseAuditFilters,
+  suppressedLabel,
 } from "@/lib/governance-format";
 import { cn } from "@/lib/utils";
 
@@ -31,7 +32,7 @@ export function AuditPage({ user, searchParams }: { user: WorkspaceUser; searchP
       <PageHeader
         eyebrow={user.workspaceName}
         title="Audit"
-        description="One row per tool call, allowed or not: which agent, what was decided at which stage, and how long each stage took. Append-only."
+        description="Every tool call, allowed or not: which agent, what was decided at which stage, and how long each stage took. Repeated refusals of one kind within a minute share a row that counts them. Append-only."
       />
       <Suspense fallback={<Skeleton className="h-64 w-full" />}>
         <AuditLog searchParams={searchParams} />
@@ -165,6 +166,7 @@ function FilterBar({ filters, agents, tools }: { filters: AuditFilters; agents: 
 
 function AuditRow({ event, agentName }: { event: AuditEvent; agentName: string | undefined }) {
   const stages = orderedStages(event.stage_us);
+  const more = suppressedLabel(event.suppressed_count);
   const slowest = Math.max(1, ...stages.map(([, us]) => us));
   return (
     <details className="group">
@@ -185,6 +187,11 @@ function AuditRow({ event, agentName }: { event: AuditEvent; agentName: string |
             <Tag className="font-mono text-warn">
               {/not found/i.test(event.error) ? "tool: not found" : "tool error"}
             </Tag>
+          ) : null}
+          {more ? (
+            <span className="text-xs text-muted" title="Identical refusals in the same minute are counted into this row instead of getting rows of their own">
+              {more}
+            </span>
           ) : null}
         </span>
         <span className="font-mono text-xs text-muted md:text-right">{formatMicros(event.total_us)}</span>
@@ -229,6 +236,12 @@ function AuditRow({ event, agentName }: { event: AuditEvent; agentName: string |
             {JSON.stringify(event.args ?? {}, null, 2)}
           </pre>
           <p className="mt-2 font-mono text-2xs text-muted">audit #{event.id} · agent {event.agent_id}</p>
+          {more ? (
+            <p className="mt-1 text-2xs text-muted">
+              This row is the first of its kind this minute; {event.suppressed_count.toLocaleString("en-US")} later
+              identical refusals were counted here instead of logged one by one.
+            </p>
+          ) : null}
         </div>
       </div>
     </details>

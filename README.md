@@ -77,8 +77,8 @@ This is not "RAG with a login page". It handles the problems retrieval demos ski
   │                    ▼                                                                  │
   │  6 Risk gate ── low/medium ──▶ 7 Execute ──▶ 8 Audit                                  │
   │       │                          │              decision, args hash, trace_id,        │
-  │       │ high                     │              latency · written for EVERY call,     │
-  │       ▼                          │              including denied ones                 │
+  │       │ high                     │              latency · a row for every call;       │
+  │       ▼                          │              repeated refusals summarised          │
   │  PENDING_APPROVAL                │                                                    │
   │  approvals row + audit row       │                                                    │
   │  admin inbox ── approve ─────────┘                                                    │
@@ -160,7 +160,7 @@ Every tool call, read or write, passes the same stages in the same order. A call
 | # | Stage | What it checks | Fails with |
 |---|---|---|---|
 | 1 | **Authenticate** | Client-credentials JWT signature, `aud`, expiry, agent not revoked | `401` |
-| 2 | **Tenant scope** | Tenant comes from the token and is pinned to every query; arguments can't override it | `DENIED` |
+| 2 | **Tenant scope** | Tenant comes from the token and is pinned to every query; arguments can't override it. Every call, granted or not, also spends from its agent's own budget | `DENIED`, `RATE_LIMITED` |
 | 3 | **Grant check** | Is this tool granted to this agent, with what scope? | `DENIED` |
 | 4 | **Validate args** | Arguments against the tool's JSON Schema | `INVALID_ARGS` |
 | 5 | **Rate limit** | Token bucket per agent and tool | `RATE_LIMITED` |
@@ -188,7 +188,7 @@ Every tool call, read or write, passes the same stages in the same order. A call
 ### Tools, Grants and Approvals
 
 - **Tools are granted, not discovered.** An agent's `tools/list` contains only its granted tools. An ungranted tool isn't hidden behind an error: it simply doesn't exist for that agent.
-- **Each tool carries a risk level, and every granted, valid call a rate limit.** `lookup_user` runs as a SQL template on a read-only Postgres role. `reset_password` is high risk and always held.
+- **Each tool carries a risk level, and every call a rate limit:** one budget per agent for all its calls, then one per agent and tool for granted, valid calls. `lookup_user` runs as a SQL template on a read-only Postgres role. `reset_password` is high risk and always held.
 - **Approvals inbox.** Held calls show the agent, the tool, the exact arguments as sent, the stage they stopped at, and the audit and trace ids. Exactly one decision wins; an approved call runs once with the stored arguments, and reject closes it. The agent receives `PENDING_APPROVAL` with a `call_id` immediately and polls `get_call_status` for the result (ADR-006).
 
 ### Prompt Injection, Treated as Untrusted Input
@@ -203,14 +203,15 @@ Every tool call, read or write, passes the same stages in the same order. A call
 
 ### Audit Log
 
-- **A row for every call,** allowed or not: agent, tool, decision, the stage it stopped at, the arguments (secret-looking keys masked, size-capped), latency, and the caller's `trace_id`.
+- **A row for every call,** allowed or not: agent, tool, decision, the stage it stopped at, the arguments (secret-looking keys masked, size-capped), latency, and the caller's `trace_id`. Repeated refusals don't flood it: the first `DENIED`, `INVALID_ARGS` or `RATE_LIMITED` per agent, tool and minute gets a full row, and the rest of that minute are counted on it ("and N more like this").
+- **Append-only, for real.** Migrations own the tables; the gateway, worker and web app connect as runtime logins that can insert audit rows but not change, delete or truncate them, disable triggers or own anything. The gateway refuses to start as a superuser or table owner.
 - **Linked to Tracebase.** When the Tracebase agent calls Conduit, its `trace_id` arrives in MCP `_meta` and is stored on the audit row; the `audit_id` goes back into Tracebase's span. Either side links to the other.
 
 ### Accounts and Demo Safety
 
 - **Sign in with Google, GitHub, or email and password.** Email accounts need a confirmed address before the first session. Sign-up, sign-in and password reset answer identically for registered and unregistered emails, so the forms can't be used to discover accounts.
 - **Account linking without takeover.** Google or GitHub only link into a password account whose email is already confirmed.
-- **Public demo.** "Continue as demo" lands in the seeded `acme` workspace, read-only: the gateway refuses uploads, approvals, agent and grant changes and model-key changes from a demo token. Demo sign-ins are limited to 3 per IP per 10 minutes.
+- **Public demo.** "Continue as demo" lands in the seeded `acme` workspace, read-only: the gateway refuses uploads, document deletes, approvals, agent and grant changes and model-key changes from a demo token. Demo sign-ins are limited to 3 per IP per 10 minutes.
 
 ### Connect in One Block
 
@@ -290,7 +291,7 @@ The problems that were harder than expected:
 
 **Two languages means two places to get the embedding wrong.** The worker embeds chunks in Python and the gateway embeds queries in Go. If they ever use different models, or even different text-search configs, retrieval quietly returns nonsense with no error. Pinning both in a `settings` row, and having the gateway refuse to start on a mismatch, turned a silent failure into a loud one.
 
-**One decision wins, and the tool runs at most once.** Two admins clicking Approve on the same held call, or one double-click, must not reset a password twice. The approval moves the call's state with a conditional update, and only the update that wins executes the tool.
+**One decision wins, and the tool runs at most once.** Two admins clicking Approve on the same held call, or one double-click, must not reset a password twice. The approval moves the call's state with a conditional update, and only the update that wins executes the tool. A revoke can land between the approval and the run, so the grant is checked again, under a row lock, right before the tool starts.
 
 ---
 
@@ -301,9 +302,9 @@ The problems that were harder than expected:
 | `ALLOWED` | 8 | Passed every stage and executed | Tool result |
 | `DENIED` | 2–3 | Tenant mismatch, or the tool isn't granted to this agent | Error `DENIED` |
 | `INVALID_ARGS` | 4 | Arguments failed the tool's JSON Schema | Error with the failing field |
-| `RATE_LIMITED` | 5 | Token bucket empty for this agent and tool | Error with `retry_after` |
+| `RATE_LIMITED` | 2, 5 | The agent's own budget, or its bucket for this tool, is empty | Error with `retry_after` |
 | `PENDING_APPROVAL` | 6 | High-risk call held; held-call and audit rows written | `PENDING_APPROVAL` + `call_id` |
-| `APPROVED` | 6 → 7 | A person approved; the call executes once with the stored arguments | Final tool result via `get_call_status` |
+| `APPROVED` | 6 → 7 | A person approved; the call executes once with the stored arguments, unless the agent or its grant was revoked first (`REVOKED`, never ran) | Final tool result via `get_call_status` |
 | `REJECTED` | 6 | A person rejected the held call | `rejected` via `get_call_status` |
 
 ---
@@ -330,16 +331,11 @@ Google, GitHub and email delivery need credentials; everything else runs with no
 
 ## Roadmap
 
-The Phase 6 [implementation audit](docs/AUDIT.md) found 41 issues; most are fixed, and these are open ([progress](docs/AUDIT-PROGRESS.md)):
+The Phase 6 [implementation audit](docs/AUDIT.md) found 41 issues; they are fixed or decided ([progress](docs/AUDIT-PROGRESS.md)). Next:
 
-- **Separate database roles.** Migrations own the tables; the services connect as a runtime role the append-only triggers bind.
-- **Revoke wins over an approval in flight.** A revoke that commits after the approval but before execution should stop the call.
-- **Delete a document,** with its passages, embeddings and stored file.
-- **Upload quotas and a fair ingest queue** across workspaces.
-- **Bounded audit volume from refused calls,** which today write a row each.
-- **Trusted-proxy setting for sign-in rate limits.**
 - **Production hosting.** Any container host works (docs/DEPLOYMENT.md); the Google Cloud scripts have never been run.
 - **Semantic embeddings.** Every workspace uses the lexical `hashing-v1` embedder; a real embedding model is deferred.
+- **Roles inside a workspace.** Any member can approve, upload and delete; there is no admin role yet.
 
 ---
 

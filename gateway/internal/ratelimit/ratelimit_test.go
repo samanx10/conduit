@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -47,5 +48,24 @@ func TestRedisLimiterBurst(t *testing.T) {
 				t.Fatalf("allowed %d of 6 with burst 3", allowed)
 			}
 		})
+	}
+}
+
+// An hourly limit (uploads): after the burst, the wait is one emission
+// interval of the hour, not of a minute.
+func TestMemoryLimiterHourlyPeriod(t *testing.T) {
+	limiter := ratelimit.NewMemory()
+	limit := ratelimit.Limit{PerMinute: 30, Burst: 2, Period: time.Hour}
+	for i := range 2 {
+		if res, _ := limiter.Allow(context.Background(), "u", limit); !res.Allowed {
+			t.Fatalf("call %d refused inside the burst", i+1)
+		}
+	}
+	res, _ := limiter.Allow(context.Background(), "u", limit)
+	if res.Allowed {
+		t.Fatal("third call allowed past a burst of 2")
+	}
+	if res.RetryAfter < time.Minute || res.RetryAfter > 2*time.Minute {
+		t.Fatalf("retry after %s, want about 2m (an hour / 30)", res.RetryAfter)
 	}
 }

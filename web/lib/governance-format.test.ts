@@ -8,6 +8,7 @@ import {
   orderedStages,
   overheadMicros,
   parseAuditFilters,
+  suppressedLabel,
 } from "./governance-format.ts";
 
 test("formatMicros picks the unit", () => {
@@ -23,6 +24,20 @@ test("stages come back in pipeline order and overhead excludes execute", () => {
     ["authenticate", "tenant", "grant", "execute", "audit", "weird"],
   );
   assert.equal(overheadMicros(stages), 556);
+});
+
+test("the per-agent limit sorts right after tenant", () => {
+  assert.deepEqual(
+    orderedStages({ grant: 1, agent_rate_limit: 2, tenant: 3 }).map(([name]) => name),
+    ["tenant", "agent_rate_limit", "grant"],
+  );
+});
+
+test("a summarised refusal says how many more it stands for", () => {
+  assert.equal(suppressedLabel(0), null);
+  assert.equal(suppressedLabel(undefined), null);
+  assert.equal(suppressedLabel(1), "and 1 more like this");
+  assert.equal(suppressedLabel(1234), "and 1,234 more like this");
 });
 
 test("audit filters are parsed defensively and round-trip to a query", () => {

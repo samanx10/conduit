@@ -14,3 +14,19 @@ func TestAgentTokenTTLBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateDatabaseURLFallsBackToDatabaseURL(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://runtime@db/conduit")
+	t.Setenv("MIGRATE_DATABASE_URL", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MigrateDatabaseURL != c.DatabaseURL {
+		t.Fatalf("MigrateDatabaseURL = %q, want DATABASE_URL", c.MigrateDatabaseURL)
+	}
+	t.Setenv("MIGRATE_DATABASE_URL", "postgres://owner@db/conduit")
+	if c, _ = Load(); c.MigrateDatabaseURL != "postgres://owner@db/conduit" || c.DatabaseURL != "postgres://runtime@db/conduit" {
+		t.Fatalf("got migrate %q, database %q", c.MigrateDatabaseURL, c.DatabaseURL)
+	}
+}

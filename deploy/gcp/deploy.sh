@@ -26,9 +26,9 @@ WEB_URL="${WEB_URL_OVERRIDE:-https://$WEB_SERVICE-$NUM.$REGION.run.app}"
 # Uploads: STORAGE=s3 adds the bucket settings (config.sh) and its key pair (secrets) to
 # the gateway, and the read side to the ingest job. UNTESTED like the rest of this file.
 GATEWAY_ENV="AUTH_JWKS_URL=$WEB_URL/api/auth/jwks,AUTH_ISSUER=$WEB_URL,CORS_ORIGINS=$WEB_URL"
-GATEWAY_SECRETS="DATABASE_URL=conduit-db-url:latest"
+GATEWAY_SECRETS="DATABASE_URL=conduit-db-url-gateway:latest"
 INGEST_ENV=""
-INGEST_SECRETS="DATABASE_URL=conduit-db-url:latest"
+INGEST_SECRETS="DATABASE_URL=conduit-db-url-ingest:latest"
 if [[ "$STORAGE" == "s3" ]]; then
   [[ -n "$S3_BUCKET" ]] || { echo "STORAGE=s3 needs S3_BUCKET (config.sh)."; exit 1; }
   for s in conduit-s3-access-key-id conduit-s3-secret-access-key; do
@@ -63,11 +63,17 @@ gcloud builds submit ../../ingest --tag "$REG/ingest:$TAG"
 gcloud builds submit ../../web --tag "$REG/web:$TAG"
 
 say "Migrating the database (Cloud Run job, the gateway image's migrate binary)"
+# As the owner; then -logins creates or re-passwords the three runtime logins and
+# re-grants Better Auth's tables (run auth-migrate.sh before the first deploy).
+MIGRATE_SECRETS="MIGRATE_DATABASE_URL=conduit-db-url-owner:latest"
+MIGRATE_SECRETS+=",GATEWAY_DB_PASSWORD=conduit-db-password-gateway:latest"
+MIGRATE_SECRETS+=",INGEST_DB_PASSWORD=conduit-db-password-ingest:latest"
+MIGRATE_SECRETS+=",WEB_DB_PASSWORD=conduit-db-password-web:latest"
 gcloud run jobs deploy "$MIGRATE_JOB" --image "$REG/gateway:$TAG" --region "$REGION" \
-  --service-account "$GATEWAY_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+  --service-account "$MIGRATE_SA@$PROJECT_ID.iam.gserviceaccount.com" \
   --set-cloudsql-instances "$CONN" \
-  --set-secrets DATABASE_URL=conduit-db-url:latest \
-  --command /usr/local/bin/migrate --args=-dir,/migrations,up \
+  --set-secrets "$MIGRATE_SECRETS" \
+  --command /usr/local/bin/migrate --args=-dir,/migrations,-logins,up \
   --max-retries 0 --task-timeout 300
 gcloud run jobs execute "$MIGRATE_JOB" --region "$REGION" --wait
 
@@ -111,6 +117,9 @@ for pair in GOOGLE_CLIENT_ID:conduit-google-client-id GOOGLE_CLIENT_SECRET:condu
   gcloud secrets describe "${pair##*:}" >/dev/null 2>&1 && secret_flags+=",${pair%%:*}=${pair##*:}:latest"
 done
 env_flags="BETTER_AUTH_URL=$WEB_URL,API_URL=$GATEWAY_URL"
+# Cloud Run appends the client address to X-Forwarded-For. A client that sends its own
+# header makes the value a list, which Better Auth skips (a shared bucket) instead of trusting it.
+env_flags+=",AUTH_IP_HEADERS=x-forwarded-for"
 [[ -n "$EMAIL_FROM" ]] && env_flags+=",EMAIL_FROM=$EMAIL_FROM"
 gcloud run deploy "$WEB_SERVICE" --image "$REG/web:$TAG" --region "$REGION" \
   --service-account "$WEB_SA@$PROJECT_ID.iam.gserviceaccount.com" \

@@ -10,6 +10,7 @@ import {
   RESET_PASSWORD_EXPIRES_IN,
   VERIFY_EMAIL_EXPIRES_IN,
 } from "@/lib/auth-policy";
+import { clientIpOptions } from "@/lib/client-ip";
 import { db } from "@/lib/db";
 import { actionEmail, sendEmail } from "@/lib/email";
 import { product } from "@/lib/product";
@@ -215,6 +216,8 @@ export const auth = betterAuth({
     cookiePrefix: product.name.toLowerCase(),
     // Secure cookies whenever we're served over https (prod), even if NODE_ENV says otherwise.
     useSecureCookies: baseURL.startsWith("https://"),
+    // Per-IP limits trust only the header the deploy names (lib/client-ip.ts).
+    ipAddress: clientIpOptions(process.env, baseURL),
   },
 
   plugins: [

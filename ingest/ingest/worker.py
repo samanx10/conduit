@@ -15,6 +15,16 @@ work. Writing chunks and marking the job done happen in one transaction, so a
 crash can leave a job to be retried but never a half-ingested document that
 looks ready.
 
+The queue is shared by every tenant, so the claim is fair rather than FIFO: it
+takes the oldest ready job of the tenant with the fewest jobs running, and
+among those the tenant served longest ago (ingest_tenant_turns). One
+workspace's backlog of hundreds of files then delays another's single upload
+by one job, not by the whole backlog.
+
+A document deleted while its job runs takes the job row with it (ON DELETE
+CASCADE). The worker's next fenced write finds no job, raises LeaseLost, and
+the job simply ends: nothing is written for a document that no longer exists.
+
     uv run python -m ingest.worker --drain    process everything queued, then exit
     uv run python -m ingest.worker            poll forever
 """
@@ -80,7 +90,19 @@ class Job:
         return self.attempts > MAX_ATTEMPTS
 
 
+# The order is the fairness: fewest live leases first (a tenant whose jobs are
+# already being worked on waits), then the tenant claimed longest ago (or
+# never), then the oldest job. Running jobs are a handful (one per worker), so
+# `busy` is tiny; the candidates come from ingest_jobs_claimable_idx and join
+# documents on its primary key. SKIP LOCKED applies to the job row only.
 CLAIM_SQL = """
+WITH busy AS (
+    SELECT d.tenant_id, count(*) AS running
+    FROM ingest_jobs r
+    JOIN documents d ON d.id = r.document_id
+    WHERE r.status = 'running' AND r.lease_until >= now()
+    GROUP BY d.tenant_id
+)
 UPDATE ingest_jobs j
 SET status = 'running',
     attempts = j.attempts + 1,
@@ -89,15 +111,26 @@ SET status = 'running',
     lease_until = now() + make_interval(secs => %(lease)s),
     updated_at = now()
 WHERE j.id = (
-    SELECT id
-    FROM ingest_jobs
-    WHERE (status = 'queued' AND (not_before IS NULL OR not_before <= now()))
-       OR (status = 'running' AND lease_until < now())
-    ORDER BY id
-    FOR UPDATE SKIP LOCKED
+    SELECT c.id
+    FROM ingest_jobs c
+    JOIN documents d ON d.id = c.document_id
+    LEFT JOIN busy b ON b.tenant_id = d.tenant_id
+    LEFT JOIN ingest_tenant_turns t ON t.tenant_id = d.tenant_id
+    WHERE (c.status = 'queued' AND (c.not_before IS NULL OR c.not_before <= now()))
+       OR (c.status = 'running' AND c.lease_until < now())
+    ORDER BY coalesce(b.running, 0), t.last_claimed_at NULLS FIRST, c.id
+    FOR UPDATE OF c SKIP LOCKED
     LIMIT 1
 )
 RETURNING j.id, j.document_id, j.attempts, j.lease_token
+"""
+
+# Who was served last. clock_timestamp(), not now(): two claims in one
+# transaction never happen, but two workers' claims can share a now().
+TURN_SQL = """
+INSERT INTO ingest_tenant_turns (tenant_id, last_claimed_at)
+VALUES (%s, clock_timestamp())
+ON CONFLICT (tenant_id) DO UPDATE SET last_claimed_at = EXCLUDED.last_claimed_at
 """
 
 
@@ -129,6 +162,8 @@ def claim(
             (document_id,),
         )
         doc = cur.fetchone()
+        if doc is not None:
+            cur.execute(TURN_SQL, (doc[0],))
     conn.commit()
     job = Job(
         id=job_id,
@@ -399,9 +434,10 @@ def run_once(conn: psycopg.Connection, settings: Settings) -> bool:
         with Heartbeat(job) as beat:
             process(conn, job, settings, beat)
     except LeaseLost as exc:
-        # Another worker owns the job now; whatever we were writing is its job.
+        # Another worker owns the job now, or the document was deleted and the
+        # job with it; either way nothing more is ours to write.
         conn.rollback()
-        log.warning("%s", exc)
+        log.warning("%s (taken over, or the document was deleted)", exc)
     except StorageUnavailable as exc:
         # The store is down or misconfigured, not the file: wait and retry.
         conn.rollback()

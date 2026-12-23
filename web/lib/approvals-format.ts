@@ -62,6 +62,9 @@ export function executionSummary(call: {
   if (call.status === "expired") return "Never ran: nobody decided before it expired.";
   if (call.status === "pending") return "Waiting for a decision.";
   if (!call.executed_at) return "Approved, but no execution was recorded. It will not be retried automatically.";
+  if (call.error === "REVOKED")
+    return "Never ran: the agent was revoked or lost the grant after the approval (REVOKED).";
+  if (call.error === "UNAVAILABLE") return "Never ran: the tool was no longer available (UNAVAILABLE).";
   if (call.error === "NOT_FOUND") return "Ran once: nothing matched (NOT_FOUND).";
   if (call.error) return `Ran once and failed (${call.error}).`;
   return "Ran once.";

@@ -1,6 +1,7 @@
 import { FileText } from "lucide-react";
 import { Suspense } from "react";
 
+import { DeleteDocumentButton } from "@/components/app/knowledge/DeleteDocumentButton";
 import { RefreshWhilePending } from "@/components/app/knowledge/RefreshWhilePending";
 import { UploadDocument } from "@/components/app/knowledge/UploadDocument";
 import { EmptyState, PageHeader } from "@/components/app/PageParts";
@@ -15,6 +16,8 @@ import { product } from "@/lib/product";
  * What the gateway holds for this tenant: every document, its ingest job and the
  * quality report the worker wrote. Uploading queues a job; the page re-renders
  * while any job is open, so queued, running, done and failed show as they happen.
+ * Members can delete a document; the shared demo workspace is read-only, so demo
+ * sign-ins get no delete column at all.
  */
 export function DocumentsPage({ user }: { user: WorkspaceUser }) {
   return (
@@ -26,13 +29,13 @@ export function DocumentsPage({ user }: { user: WorkspaceUser }) {
         actions={<UploadDocument />}
       />
       <Suspense fallback={<Skeleton className="h-48 w-full" />}>
-        <Documents />
+        <Documents canDelete={!user.isDemo} />
       </Suspense>
     </>
   );
 }
 
-async function Documents() {
+async function Documents({ canDelete }: { canDelete: boolean }) {
   const result = await listDocuments();
   if (!result.ok) return <GatewayUnreachable error={result.error} status={result.status} />;
   const documents = result.data.documents;
@@ -41,12 +44,12 @@ async function Documents() {
   return (
     <>
       <RefreshWhilePending active={open} />
-      <DocumentsTable documents={documents} />
+      <DocumentsTable documents={documents} canDelete={canDelete} />
     </>
   );
 }
 
-export function DocumentsTable({ documents }: { documents: DocumentRow[] }) {
+export function DocumentsTable({ documents, canDelete = false }: { documents: DocumentRow[]; canDelete?: boolean }) {
   return (
     <Table>
       <TableHeader>
@@ -57,6 +60,11 @@ export function DocumentsTable({ documents }: { documents: DocumentRow[] }) {
           <TableHead className="text-right">Pages</TableHead>
           <TableHead className="text-right">Chunks</TableHead>
           <TableHead>Quality</TableHead>
+          {canDelete ? (
+            <TableHead>
+              <span className="sr-only">Actions</span>
+            </TableHead>
+          ) : null}
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -72,6 +80,11 @@ export function DocumentsTable({ documents }: { documents: DocumentRow[] }) {
             <TableCell className="text-xs whitespace-normal text-muted">
               {doc.error ?? doc.job_error ?? (doc.quality?.warnings?.length ? doc.quality.warnings.join("; ") : doc.status === "ready" ? "clean" : "—")}
             </TableCell>
+            {canDelete ? (
+              <TableCell className="text-right">
+                <DeleteDocumentButton documentId={doc.id} title={doc.title} />
+              </TableCell>
+            ) : null}
           </TableRow>
         ))}
       </TableBody>

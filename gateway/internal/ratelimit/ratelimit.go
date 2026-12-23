@@ -14,10 +14,19 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Limit is a sustained rate per minute plus a burst allowance.
+// Limit is a sustained rate plus a burst allowance: PerMinute events per
+// Period, which is one minute when zero (uploads use an hour).
 type Limit struct {
 	PerMinute int
 	Burst     int
+	Period    time.Duration
+}
+
+func (l Limit) period() time.Duration {
+	if l.Period <= 0 {
+		return time.Minute
+	}
+	return l.Period
 }
 
 type Result struct {
@@ -34,7 +43,7 @@ type Redis struct{ limiter *redis_rate.Limiter }
 func NewRedis(client *redis.Client) *Redis { return &Redis{limiter: redis_rate.NewLimiter(client)} }
 
 func (r *Redis) Allow(ctx context.Context, key string, limit Limit) (Result, error) {
-	res, err := r.limiter.Allow(ctx, "conduit:rl:"+key, redis_rate.Limit{Rate: limit.PerMinute, Burst: limit.Burst, Period: time.Minute})
+	res, err := r.limiter.Allow(ctx, "conduit:rl:"+key, redis_rate.Limit{Rate: limit.PerMinute, Burst: limit.Burst, Period: limit.period()})
 	if err != nil {
 		return Result{}, err
 	}
@@ -55,7 +64,7 @@ func (m *Memory) Allow(_ context.Context, key string, limit Limit) (Result, erro
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	interval := time.Minute / time.Duration(max(limit.PerMinute, 1))
+	interval := limit.period() / time.Duration(max(limit.PerMinute, 1))
 	tolerance := interval * time.Duration(max(limit.Burst, 1))
 	tat := m.tat[key]
 	if tat.Before(now) {

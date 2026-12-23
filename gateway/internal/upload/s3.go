@@ -126,7 +126,7 @@ func (s *S3Storage) keyOf(uri string) (string, error) {
 	prefix := "s3://" + s.cfg.Bucket + "/"
 	key, ok := strings.CutPrefix(uri, prefix)
 	if !ok || key == "" {
-		return "", errors.New("not an object in the upload bucket")
+		return "", fmt.Errorf("%w: not an object in the upload bucket", ErrForeignURI)
 	}
 	return key, nil
 }

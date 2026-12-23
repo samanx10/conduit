@@ -67,8 +67,9 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 
 	tokens := auth.NewAgentTokens(key, cfg.AgentIssuer, cfg.AgentAudience, cfg.AgentTokenTTL)
 	limiter := pipeline.Limiter{
-		Store: ratelimit.NewRedis(rdb),
-		Limit: ratelimit.Limit{PerMinute: cfg.RateLimitPerMinute, Burst: cfg.RateLimitBurst},
+		Store:    ratelimit.NewRedis(rdb),
+		Limit:    ratelimit.Limit{PerMinute: cfg.RateLimitPerMinute, Burst: cfg.RateLimitBurst},
+		PerAgent: ratelimit.Limit{PerMinute: cfg.AgentRatePerMinute, Burst: cfg.AgentRateBurst},
 	}
 	pipe := pipeline.New(registry, st, limiter, held, gov.Audit, log)
 	authn := pipeline.Authenticator{Tokens: tokens, Agents: st}
@@ -79,6 +80,7 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	gov.TrustProxy = cfg.TrustProxy
 	gov.MCP = http.Handler(mcp.New(authn, st, registry, pipe, log))
 	log.Info("governed tool path ready", "tools", registry.Names(), "agent_kid", key.KeyID(),
-		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst, "approval_ttl", cfg.ApprovalTTL)
+		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst,
+		"agent_rate_per_minute", cfg.AgentRatePerMinute, "agent_burst", cfg.AgentRateBurst, "approval_ttl", cfg.ApprovalTTL)
 	return gov, func() { _ = rdb.Close() }, nil
 }

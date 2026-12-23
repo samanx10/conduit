@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,8 +106,15 @@ func Title(filename string) string {
 type Storage interface {
 	// Put stores r under key and returns the URI the worker reads from.
 	Put(ctx context.Context, key string, r io.Reader) (string, error)
+	// Delete removes what Put stored. An object that is already gone is not
+	// an error, so a retried delete succeeds. A URI this storage did not write
+	// (a seeded corpus file, another bucket) is ErrForeignURI and is left alone.
 	Delete(ctx context.Context, uri string) error
 }
+
+// ErrForeignURI: the URI is not one this storage wrote, so there is nothing of
+// ours to delete. Seeded documents point into the repository's corpus.
+var ErrForeignURI = errors.New("not an object this storage wrote")
 
 // LocalStorage writes under a directory on this machine. The worker must see
 // the same directory (same host, or a shared volume in compose).
@@ -150,8 +158,11 @@ func (l *LocalStorage) Put(_ context.Context, key string, r io.Reader) (string, 
 }
 
 func (l *LocalStorage) Delete(_ context.Context, uri string) error {
-	if !strings.HasPrefix(uri, l.Dir+string(filepath.Separator)) {
-		return errors.New("not a file in the upload directory")
+	if !strings.HasPrefix(uri, l.Dir+string(filepath.Separator)) || filepath.Clean(uri) != uri {
+		return fmt.Errorf("%w: not a file in the upload directory", ErrForeignURI)
 	}
-	return os.Remove(uri)
+	if err := os.Remove(uri); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }

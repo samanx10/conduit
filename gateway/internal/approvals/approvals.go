@@ -10,7 +10,9 @@
 //     decision and its audit row commit together.
 //   - On approve the winner runs the tool with the stored arguments (never
 //     anything the approver sends) and records the result once, again with
-//     its audit row in the same transaction.
+//     its audit row in the same transaction. Right before it runs, the grant,
+//     tool and agent are checked again under lock: a revoke that committed
+//     after the decision stops the call (error REVOKED, audit DENIED).
 //   - Expiry is lazy: a pending row past expires_at is marked expired whenever
 //     the tenant's calls are read or decided, and the decide UPDATE itself
 //     refuses it.
@@ -59,7 +61,19 @@ const (
 	codeNotFound    = "NOT_FOUND"
 	codeInternal    = "INTERNAL"
 	codeUnavailable = "UNAVAILABLE"
+	// codeRevoked: approved, but before it ran the agent was revoked, lost
+	// the grant, or the tool was disabled. The tool did not run.
+	codeRevoked = "REVOKED"
 )
+
+// errorDetails explain the stored error codes to the agent (get_call_status).
+var errorDetails = map[string]string{
+	codeNotFound:    "the tool ran and found nothing",
+	codeInternal:    "the tool ran and failed",
+	codeUnavailable: "the tool was no longer available when the approved call was due to run; it did not run",
+	codeRevoked: "the agent was revoked, or lost the grant for this tool, after the approval and before the call ran; " +
+		"it did not run",
+}
 
 var (
 	ErrNotFound = errors.New("no such held call")
@@ -98,6 +112,9 @@ type Service struct {
 	grants   pipeline.GrantChecker
 	ttl      time.Duration
 	log      *slog.Logger
+	// beforeExecute runs between the decision's commit and the execution's
+	// check (tests use it to commit a revoke in exactly that gap).
+	beforeExecute func()
 }
 
 func New(pool *pgxpool.Pool, registry *tools.Registry, grants pipeline.GrantChecker, ttl time.Duration, log *slog.Logger) *Service {
@@ -439,6 +456,9 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 	}
 
 	if approve {
+		if s.beforeExecute != nil {
+			s.beforeExecute()
+		}
 		if err := s.execute(ctx, current, by); err != nil {
 			s.log.Error("approved call executed but its result was not recorded", "error", err, "call_id", id)
 			c, _ := s.get(ctx, tenant, id)
@@ -454,6 +474,11 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 // it is never run again automatically (at most once, ADR-006).
 func (s *Service) execute(ctx context.Context, c Call, by string) error {
 	start := time.Now()
+	if why, err := s.stillAllowed(ctx, c); err != nil {
+		return err
+	} else if why != "" {
+		return s.recordRevoked(ctx, c, by, why, time.Since(start).Microseconds())
+	}
 	var (
 		result  json.RawMessage
 		errCode *string
@@ -510,6 +535,101 @@ func (s *Service) execute(ctx context.Context, c Call, by string) error {
 	return tx.Commit(ctx)
 }
 
+// stillAllowed checks, right before the approved call runs, that the agent is
+// still active and still holds an enabled grant for the tool. It returns why
+// not ("" when it may run).
+//
+// The check reads the grant, tool and agent rows FOR SHARE, like the one in
+// Decide. Revoking an agent and disabling a tool UPDATE those rows and
+// deleting a grant DELETEs one, and each of those takes a row lock that
+// conflicts with FOR SHARE: a revoke still in flight is waited for and then
+// seen, and a revoke that committed after the decision (and before this
+// check) leaves no row, so the call does not run.
+//
+// What remains: the locks are released when this check commits, before the
+// tool starts. They are not held while the tool runs, because that would keep
+// a pooled connection and the revoke waiting for up to executeTimeout. So a
+// revoke that commits after this check, while the tool runs, does not stop
+// that one run: a started tool can't be cancelled. The window is from this
+// commit to the end of the run (milliseconds for the built-in tools, at most
+// executeTimeout).
+func (s *Service) stillAllowed(ctx context.Context, c Call) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var one int
+	err = tx.QueryRow(ctx, `
+		SELECT 1 FROM grants g
+			JOIN tools t ON t.name = g.tool_name
+			JOIN agents a ON a.id = g.agent_id
+		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND g.tool_name = $3
+			AND t.enabled AND a.revoked_at IS NULL
+		FOR SHARE OF g, t, a`, c.tenant, c.AgentID, c.Tool).Scan(&one)
+	if err == nil {
+		return "", tx.Commit(ctx)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("execution grant check: %w", err)
+	}
+	// Which one went, for the audit reason. Read without locks: the answer
+	// is already "do not run".
+	var revoked, granted, enabled bool
+	err = tx.QueryRow(ctx, `
+		SELECT
+			NOT EXISTS (SELECT 1 FROM agents WHERE id = $2::uuid AND tenant_id = $1 AND revoked_at IS NULL),
+			EXISTS (SELECT 1 FROM grants WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3),
+			EXISTS (SELECT 1 FROM tools WHERE name = $3 AND enabled)`,
+		c.tenant, c.AgentID, c.Tool).Scan(&revoked, &granted, &enabled)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("execution grant check: %w", err)
+	case revoked:
+		return "agent revoked before execution", nil
+	case !granted:
+		return "grant removed before execution", nil
+	case !enabled:
+		return "tool disabled before execution", nil
+	default:
+		// Back between the two reads (a re-grant): still refuse. The person
+		// approved under the old grant, and the call was stopped once.
+		return "grant changed before execution", nil
+	}
+}
+
+// recordRevoked settles an approved call that may no longer run: executed_at
+// is set (the execution step is over, so pollers stop) with error REVOKED and
+// no result, and the execution audit row is DENIED at stage execute, the same
+// code stage 3 gives a call without a grant. The person's APPROVED row stays
+// as it is; this row says why nothing ran.
+func (s *Service) recordRevoked(ctx context.Context, c Call, by, why string, us int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	code := codeRevoked
+	tag, err := tx.Exec(ctx, `
+		UPDATE tool_calls SET executed_at = now(), error = $3
+		WHERE id = $1::uuid AND tenant_id = $2 AND status = 'approved' AND executed_at IS NULL`,
+		c.ID, c.tenant, code)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("execution already recorded")
+	}
+	ev := s.event(c, string(pipeline.Denied), "execute", why+" (approved by "+by+"; did not run)", by)
+	ev.Error = &code
+	ev.StageUS = map[string]int64{"execute": us}
+	ev.TotalUS = us
+	if _, err := audit.WriteWith(ctx, tx, ev); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *Service) event(c Call, decision, stage, reason, actor string) audit.Event {
 	callID := c.ID
 	e := audit.Event{
@@ -541,17 +661,19 @@ func capResult(v any) json.RawMessage {
 // StatusView is what get_call_status returns to the agent that made the call.
 // No decided_by: who approved is the workspace's business, not the agent's.
 type StatusView struct {
-	CallID      string          `json:"call_id"`
-	Tool        string          `json:"tool"`
-	Status      string          `json:"status"`
-	Executed    bool            `json:"executed"`
-	Result      json.RawMessage `json:"result"`
-	Error       *string         `json:"error"`
-	Reason      *string         `json:"reason"`
-	RequestedAt time.Time       `json:"requested_at"`
-	ExpiresAt   time.Time       `json:"expires_at"`
-	DecidedAt   *time.Time      `json:"decided_at"`
-	ExecutedAt  *time.Time      `json:"executed_at"`
+	CallID   string          `json:"call_id"`
+	Tool     string          `json:"tool"`
+	Status   string          `json:"status"`
+	Executed bool            `json:"executed"`
+	Result   json.RawMessage `json:"result"`
+	Error    *string         `json:"error"`
+	// ErrorDetail says what Error means, e.g. that a REVOKED call never ran.
+	ErrorDetail *string    `json:"error_detail"`
+	Reason      *string    `json:"reason"`
+	RequestedAt time.Time  `json:"requested_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	DecidedAt   *time.Time `json:"decided_at"`
+	ExecutedAt  *time.Time `json:"executed_at"`
 }
 
 // StatusTool is get_call_status, a system tool every agent has. It reads only
@@ -592,6 +714,11 @@ func (s *Service) StatusTool() tools.Func {
 		if len(result) > 0 {
 			v.Result = result
 		}
+		if v.Error != nil {
+			if d, ok := errorDetails[*v.Error]; ok {
+				v.ErrorDetail = &d
+			}
+		}
 		return v, nil
 	}
 }
@@ -601,7 +728,8 @@ var StatusToolDef = store.Tool{
 	Name: "get_call_status",
 	Description: "Status of a call this agent made that was held for human approval (PENDING_APPROVAL). " +
 		"Returns pending, approved, rejected or expired; once an approved call has run, its stored result " +
-		"or error. Only the agent that made the call can read it.",
+		"or error (REVOKED: the agent lost access after the approval and the call did not run). " +
+		"Only the agent that made the call can read it.",
 	InputSchema: json.RawMessage(`{"type":"object","properties":{"call_id":{"type":"string","minLength":36,"maxLength":36}},` +
 		`"required":["call_id"],"additionalProperties":false}`),
 	Risk: "low",

@@ -63,14 +63,21 @@ def seed_tenant(conn: psycopg.Connection, tenant: str) -> int:
             # is simply queued for ingestion again.
             cur.execute(
                 """
-                INSERT INTO documents (tenant_id, title, source_uri, mime, acl, status)
-                VALUES (%s, %s, %s, %s, %s, 'pending')
+                INSERT INTO documents (tenant_id, title, source_uri, mime, acl, status, size_bytes)
+                VALUES (%s, %s, %s, %s, %s, 'pending', %s)
                 ON CONFLICT (tenant_id, source_uri)
                 DO UPDATE SET status = 'pending', error = NULL, acl = EXCLUDED.acl,
-                              updated_at = now()
+                              size_bytes = EXCLUDED.size_bytes, updated_at = now()
                 RETURNING id
                 """,
-                (tenant, title_for(path), source_uri, mime_for(path), acls.get(path.name, [])),
+                (
+                    tenant,
+                    title_for(path),
+                    source_uri,
+                    mime_for(path),
+                    acls.get(path.name, []),
+                    path.stat().st_size,
+                ),
             )
             row = cur.fetchone()
             assert row is not None

@@ -14,6 +14,9 @@ AR_REPO="conduit"                   # Artifact Registry repository for the image
 SQL_INSTANCE="conduit-db"           # Cloud SQL instance (Postgres 17 + pgvector)
 SQL_TIER="db-f1-micro"              # smallest shared-core tier (~$9-10/month, always on)
 DB_NAME="conduit"
+# The schema owner: migrations (the migrate job) and Better Auth's CLI only. The
+# services connect as conduit_gateway_login, conduit_ingest_login and
+# conduit_web_login, which the migrate job creates (migration 00100).
 DB_USER="conduit"
 GATEWAY_SERVICE="conduit-gateway"   # Go: admin API, /mcp, the eight-stage pipeline
 WEB_SERVICE="conduit-web"           # Next.js, port 3001
@@ -23,6 +26,7 @@ INGEST_SCHEDULE="conduit-ingest-every-5m"
 GATEWAY_SA="conduit-gateway"        # service account names (…@PROJECT.iam.gserviceaccount.com)
 WEB_SA="conduit-web"
 INGEST_SA="conduit-ingest"
+MIGRATE_SA="conduit-migrate"        # the only one that can read the owner's connection string
 
 # Monthly budget alert, in USD. Alerts by email at 50/90/100%. It does NOT stop spending.
 BUDGET_USD="${BUDGET_USD:-15}"

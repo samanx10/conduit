@@ -13,11 +13,22 @@ import (
 // edge). Arguments are redacted and capped before they are stored. A held
 // call's row carries its call_id, so the request, the decision and the
 // execution can be read together.
+//
+// Allowed, held and failed calls get a row each. A refusal (Code.Refusal) is
+// summarised: the first one per tenant, agent, tool and decision in a minute
+// gets a full row and the rest of that minute only count into it, so a
+// looping agent can't fill the log (CD-014). The call still reports an audit
+// id: that row's.
 type Auditor interface {
 	Write(ctx context.Context, e audit.Event) (int64, error)
+	// WriteRefusal returns the window's audit row id and whether this call
+	// wrote it (audit.Log.WriteRefusal).
+	WriteRefusal(ctx context.Context, e audit.Event, toolKey string, at time.Time) (int64, bool, error)
 }
 
-func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, error) {
+// record returns the audit row's id and whether this call wrote that row
+// (false only for a summarised refusal).
+func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, bool, error) {
 	e := audit.Event{
 		Tool:     call.Tool,
 		Args:     audit.Redact(call.Args),
@@ -51,7 +62,15 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 	// The audit write must not be lost because the caller hung up mid-call.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return p.audit.Write(ctx, e)
+	if out.Code.Refusal() && out.Err == nil && e.TenantID != "" {
+		key := call.Tool
+		if p.known != nil && !p.known(key) {
+			key = audit.UnknownTool
+		}
+		return p.audit.WriteRefusal(ctx, e, key, p.now())
+	}
+	id, err := p.audit.Write(ctx, e)
+	return id, true, err
 }
 
 // schemaKeys is the set of top-level properties a tool's input schema names.

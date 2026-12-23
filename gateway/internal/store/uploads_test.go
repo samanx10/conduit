@@ -14,7 +14,7 @@ func TestEnqueueDocument(t *testing.T) {
 	tenant := testdb.Tenant(t, pool, "upload_test")
 	other := testdb.Tenant(t, pool, "upload_other")
 
-	q, err := st.EnqueueDocument(ctx, tenant, "Expense policy", "/tmp/x/"+tenant+".md", "text/markdown")
+	q, err := st.EnqueueDocument(ctx, tenant, "Expense policy", "/tmp/x/"+tenant+".md", "text/markdown", 10, Quota{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,10 +45,10 @@ func TestEnqueueDocument(t *testing.T) {
 	// First upload for a tenant that has no row yet creates it.
 	fresh := tenant + "_new"
 	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, fresh) })
-	if _, err := st.EnqueueDocument(ctx, fresh, "Doc", "/tmp/x/"+fresh+".md", "text/markdown"); err != nil {
+	if _, err := st.EnqueueDocument(ctx, fresh, "Doc", "/tmp/x/"+fresh+".md", "text/markdown", 10, Quota{}); err != nil {
 		t.Fatalf("new tenant: %v", err)
 	}
-	if _, err := st.EnqueueDocument(ctx, "", "Doc", "/tmp/y.md", "text/markdown"); err == nil {
+	if _, err := st.EnqueueDocument(ctx, "", "Doc", "/tmp/y.md", "text/markdown", 10, Quota{}); err == nil {
 		t.Fatal("no tenant must fail")
 	}
 

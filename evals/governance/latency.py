@@ -12,9 +12,9 @@ client. Reports:
   of execute (it cannot include the audit insert that stores it);
 * pipeline overhead: the sum of every stage except execute, from the audit
   row's per-stage timings (authenticate incl. token verify and the revocation
-  lookup, tenant, grant, validate, rate limit in Redis, risk). The audit
-  write is not in it; it is the bulk of the gap between gateway total and
-  end to end, together with HTTP and MCP framing;
+  lookup, tenant, the per-agent and per-tool rate limits in Redis, grant,
+  validate, risk). The audit write is not in it; it is the bulk of the gap
+  between gateway total and end to end, together with HTTP and MCP framing;
 * execute: the tool alone (query embedding + one pgvector query).
 
 Local numbers on one machine, single process, hashing-v1. Not a load test.
@@ -69,7 +69,12 @@ def main() -> None:
     parser.add_argument("--max-overhead-p95-ms", type=float, default=10.0)
     args = parser.parse_args()
 
-    env = {"RATE_LIMIT_PER_MINUTE": "1000000", "RATE_LIMIT_BURST": "100000"}
+    env = {
+        "RATE_LIMIT_PER_MINUTE": "1000000",
+        "RATE_LIMIT_BURST": "100000",
+        "AGENT_RATE_PER_MINUTE": "1000000",
+        "AGENT_RATE_BURST": "100000",
+    }
     with start_gateway(extra_env=env) as gw:
         agent = create_agent(gw, "acme", "search_documents", name="latency-probe")
         token = agent_token(gw, agent)

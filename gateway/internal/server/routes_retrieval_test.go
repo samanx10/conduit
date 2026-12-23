@@ -36,11 +36,14 @@ import (
 
 type harness struct {
 	srv  http.Handler
+	s    *Server
 	priv ed25519.PrivateKey
 	dir  string
 }
 
-func newHarness(t *testing.T, maxUpload int64) harness {
+// newHarness builds the server; opts adjust its retrieval deps (quota,
+// upload limiter, a storage that fails).
+func newHarness(t *testing.T, maxUpload int64, opts ...func(*RetrievalDeps)) harness {
 	t.Helper()
 	pool := testdb.Open(t)
 	st, err := store.New(context.Background(), os.Getenv("DATABASE_URL"))
@@ -68,17 +71,26 @@ func newHarness(t *testing.T, maxUpload int64) harness {
 	keys := answer.NewKeyStore(pool, box)
 	repo := retrieval.NewRepository(pool, embed.NewHashing(768))
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := New(st, verifier, repo, log, nil).WithRetrieval(RetrievalDeps{
+	deps := RetrievalDeps{
 		Storage: storage, MaxUploadBytes: maxUpload, Keys: keys,
 		Answers: answer.NewService(repo, keys, 0),
-	})
-	return harness{srv: s.Handler(), priv: priv, dir: dir}
+	}
+	for _, o := range opts {
+		o(&deps)
+	}
+	s := New(st, verifier, repo, log, nil).WithRetrieval(deps)
+	return harness{srv: s.Handler(), s: s, priv: priv, dir: dir}
 }
 
 func (h harness) token(t *testing.T, tenant string) string {
 	t.Helper()
-	b := jwt.NewBuilder().Subject("user_1").Issuer("iss").Audience([]string{"conduit-api"}).
-		IssuedAt(time.Now()).Expiration(time.Now().Add(time.Minute)).Claim("role", "user")
+	return h.tokenAs(t, tenant, "user_1", "user")
+}
+
+func (h harness) tokenAs(t *testing.T, tenant, subject, role string) string {
+	t.Helper()
+	b := jwt.NewBuilder().Subject(subject).Issuer("iss").Audience([]string{"conduit-api"}).
+		IssuedAt(time.Now()).Expiration(time.Now().Add(time.Minute)).Claim("role", role)
 	if tenant != "" {
 		b = b.Claim("tenant", tenant)
 	}
@@ -94,8 +106,13 @@ func (h harness) token(t *testing.T, tenant string) string {
 
 func (h harness) do(t *testing.T, tenant, method, path string, body io.Reader, contentType string) *httptest.ResponseRecorder {
 	t.Helper()
+	return h.doAs(t, h.token(t, tenant), method, path, body, contentType)
+}
+
+func (h harness) doAs(t *testing.T, token, method, path string, body io.Reader, contentType string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(method, path, body)
-	req.Header.Set("Authorization", "Bearer "+h.token(t, tenant))
+	req.Header.Set("Authorization", "Bearer "+token)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}

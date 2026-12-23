@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -63,4 +64,33 @@ func (s *Store) EmbeddingColumnDim(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("read embedding column: %w", err)
 	}
 	return typmod, nil
+}
+
+// Privileged says why the connected role could switch off the database's own
+// guards (the append-only audit_events triggers, the tool_calls status
+// machine): it is a superuser, or it owns, or can become the owner of, tables
+// in public. Either can DISABLE TRIGGER, SET session_replication_role or
+// TRUNCATE. Empty means a runtime role (migration 00100).
+func (s *Store) Privileged(ctx context.Context) (string, error) {
+	var role string
+	var super bool
+	var owned []string
+	err := s.pool.QueryRow(ctx, `
+		SELECT r.rolname, r.rolsuper,
+			COALESCE((SELECT array_agg(c.relname::text ORDER BY c.relname)
+				FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+					AND pg_has_role(r.oid, c.relowner, 'MEMBER')), '{}')
+		FROM pg_roles r WHERE r.rolname = current_user`,
+	).Scan(&role, &super, &owned)
+	if err != nil {
+		return "", fmt.Errorf("read database role: %w", err)
+	}
+	switch {
+	case super:
+		return fmt.Sprintf("%s is a superuser", role), nil
+	case len(owned) > 0:
+		return fmt.Sprintf("%s owns %s", role, strings.Join(owned, ", ")), nil
+	}
+	return "", nil
 }

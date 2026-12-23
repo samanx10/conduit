@@ -41,10 +41,15 @@ app's public keys (`/api/auth/jwks`). Agents call the gateway's `/mcp` directly.
 
 | Variable (gateway unless noted) | Default | What it does |
 | --- | --- | --- |
-| `DATABASE_URL` (all three) | local dev DB | Postgres 17 + pgvector |
+| `DATABASE_URL` (all three) | local dev DB (the owner) | Postgres 17 + pgvector. Each service's own runtime login in a deployment ([Database roles](#database-roles)) |
+| `MIGRATE_DATABASE_URL` (migrate) | `DATABASE_URL` | The schema owner. Only `migrate` uses it |
+| `GATEWAY_DB_PASSWORD`, `INGEST_DB_PASSWORD`, `WEB_DB_PASSWORD` (migrate) | none; compose: `conduit-*-dev` | `migrate logins` / `-logins` creates or updates `conduit_gateway_login`, `conduit_ingest_login`, `conduit_web_login` with these |
+| `CONDUIT_DEV` | off | `1`: laptop mode. Among other things the gateway starts as a superuser or table owner with a warning instead of refusing |
 | `REDIS_URL` | `redis://127.0.0.1:16379/0` | Rate limits. Down: calls fail closed |
 | `STORAGE` | `local` | `local`: uploads go to `UPLOAD_DIR`, which the worker must also see (same host, or a shared volume). `s3`: uploads go to a bucket and the worker reads `s3://bucket/key` |
 | `UPLOAD_DIR` | `../.data/uploads` | Local storage directory |
+| `TENANT_MAX_DOCUMENTS`, `TENANT_MAX_BYTES` | `500`, `1073741824` (1 GiB) | Per-workspace caps on documents and stored bytes, checked in the upload's own transaction under a lock on the workspace's row. Over: 409 with the reason. Deleting a document frees its share at once. `0` turns a cap off |
+| `UPLOAD_RATE_PER_HOUR` | `30` | Uploads per person per hour (Redis GCRA, burst equal to the rate). Over: 429 with `Retry-After`. Redis down: uploads answer 503 |
 | `S3_ENDPOINT` (gateway + worker) | AWS S3 in `S3_REGION` | e.g. `https://<account>.r2.cloudflarestorage.com`, `https://storage.googleapis.com`, `http://s3:8333` (the compose `s3` service) |
 | `S3_REGION` (gateway + worker) | `us-east-1` | `auto` for R2 |
 | `S3_BUCKET`, `S3_PREFIX` | none | Bucket (required for `s3`) and an optional key prefix |
@@ -55,11 +60,67 @@ app's public keys (`/api/auth/jwks`). Agents call the gateway's `/mcp` directly.
 | `CONDUIT_AGENT_SIGNING_KEY` | none | Ed25519 key for agent tokens. Unset: `/oauth/token` and `/mcp` answer 503 |
 | `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `*_MODEL` | provider defaults | Where the BYOK providers are called and their default models |
 | `OAUTH_RATE_PER_MINUTE`, `OAUTH_RATE_BURST` | `10`, `5` | Limits on `/oauth/token`, per client IP and then per `client_id` (Redis GCRA). Over: 429 with `Retry-After`. At most 2 × GOMAXPROCS secret hashes run at once (503 with `Retry-After: 1` beyond that) |
+| `AGENT_RATE_PER_MINUTE`, `AGENT_RATE_BURST` | `300`, `60` | Per-agent limit on `/mcp` tool calls, over every tool and whatever the outcome, checked before the grant stage (Redis GCRA). Over: `RATE_LIMITED` at stage `agent_rate_limit`. The per-tool limit (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST`, `120`, `20`) still applies after validation. Repeated refusals of one kind (agent, tool, decision) within a minute share one audit row with a `suppressed_count` |
 | `TRUST_PROXY` | off | `1`: take the client IP for those limits from the last `X-Forwarded-For` entry. Set it only behind a proxy that sets that header; without one, clients choose their own IP |
 | `AGENT_TOKEN_TTL` | `10m` | Agent token lifetime. Startup refuses anything outside 1m..24h |
 | `INGEST_MAX_CHARS`, `INGEST_MAX_PAGES`, `INGEST_MAX_CHUNKS` (worker) | `5000000`, `2000`, `20000` | Per-document caps; over any of them the document fails with "document too large". A plain-text file over about 5 MB is refused by the character cap although uploads allow 20 MB (`UPLOAD_MAX_MB`) |
 | `RESEND_API_KEY`, `EMAIL_FROM` (web) | none | Email delivery. Compose passes both through |
+| `AUTH_IP_HEADERS` (web) | `x-forwarded-for` (local and Vercel only) | Comma-separated headers Better Auth reads the client IP from, for its per-IP limits. Only list headers your one proxy sets, replacing any client value. Required on a public https origin off Vercel |
+| `AUTH_TRUSTED_PROXIES` (web) | none | Comma-separated proxy IPs or CIDRs. With them, a forwarded chain is walked right to left past these hops |
 | `EMAIL_LOG_ONLY` (web) | `1` in compose | Print verification and reset links to the log instead of sending them. Refused when `BETTER_AUTH_URL` is a public https origin, as is the placeholder `BETTER_AUTH_SECRET` |
+
+## Database roles
+
+The tables have one owner, and nothing that serves traffic logs in as it. A superuser
+or the owner of a table can `ALTER TABLE … DISABLE TRIGGER`, `SET
+session_replication_role = replica`, `TRUNCATE` or `DROP` it, so the append-only
+triggers on `audit_events` and the status machine on `tool_calls` bind only roles that
+don't own them (audit finding CD-013). Migration `00100_runtime_roles.sql` creates three
+group roles that own nothing, and grants each only what its service's SQL does:
+
+| Group role | Login (`migrate logins`) | Used by | Can |
+| --- | --- | --- | --- |
+| `conduit_gateway` | `conduit_gateway_login` | gateway | `audit_events`: SELECT, INSERT. `tool_calls`: SELECT, INSERT, UPDATE of the decision and result columns (no DELETE, no TRUNCATE). Agents, grants, keys, uploads as its code needs. The directory only through `SET LOCAL ROLE conduit_directory_reader` |
+| `conduit_ingest` | `conduit_ingest_login` | worker | Read `settings`, `documents`, `ingest_jobs`; update the job's lease and status columns and the document's status; write `chunks` |
+| `conduit_web` | `conduit_web_login` | web app | Better Auth's tables only (SELECT, INSERT, UPDATE, DELETE) |
+
+Who runs as what:
+
+- **Migrations** run as the owner: `migrate` connects with `MIGRATE_DATABASE_URL`,
+  falling back to `DATABASE_URL`. So does `pnpm auth:migrate` (Better Auth's CLI is DDL).
+- **Services** connect as their login through `DATABASE_URL`. The gateway refuses to
+  start if it is a superuser or can act as the owner of a table, unless `CONDUIT_DEV=1`
+  (then it logs an `INSECURE` warning), so a deploy that forgot to switch logins fails
+  instead of silently losing the guarantee.
+- **Logins** are made by the migrate binary, connected as the owner (it needs
+  CREATEROLE): `migrate logins`, or `migrate -logins up` after the migrations, creates
+  `conduit_gateway_login`, `conduit_ingest_login` and `conduit_web_login` from
+  `GATEWAY_DB_PASSWORD`, `INGEST_DB_PASSWORD` and `WEB_DB_PASSWORD` (a login whose
+  variable is unset is left alone), sets the password again if the login exists, grants
+  the group, refuses a login that is a superuser or owns tables, and re-grants Better
+  Auth's tables (`grant_auth_tables()`), which its CLI may have created after 00100 ran.
+  Passwords go into connection URLs, so keep them URL-safe (or percent-encode them).
+
+By hand, for a platform where the migrate job can't create roles, the same thing is:
+
+```sql
+-- as the owner, after `migrate up` (and after `pnpm auth:migrate`)
+CREATE ROLE conduit_gateway_login LOGIN PASSWORD '...';  -- not a superuser, owns nothing
+GRANT conduit_gateway TO conduit_gateway_login;
+CREATE ROLE conduit_ingest_login LOGIN PASSWORD '...';
+GRANT conduit_ingest TO conduit_ingest_login;
+CREATE ROLE conduit_web_login LOGIN PASSWORD '...';
+GRANT conduit_web TO conduit_web_login;
+SELECT grant_auth_tables();
+```
+
+On Cloud SQL, create these logins in SQL (as above, or with the migrate job), not with
+`gcloud sql users create`: that makes the user a member of `cloudsqlsuperuser`.
+
+Roles are cluster-wide and grants are per database, so several databases on one server
+share the roles and logins. `migrate down` past 00100 revokes this database's grants and
+drops a group role only when no other database still grants it anything; its logins then
+lose the membership until the next `migrate logins`.
 
 ## Run it with Docker Compose (any machine)
 
@@ -81,6 +142,13 @@ docker compose up -d --wait db
 # 3. Everything else:
 docker compose --env-file ~/conduit.env --profile full up -d --build --wait
 ```
+
+Only `auth-migrate` and `migrate` use the owner (`conduit`). `migrate` runs after
+`auth-migrate` with `-logins`, so the gateway, the worker and the web app connect as
+`conduit_gateway_login`, `conduit_ingest_login` and `conduit_web_login` (dev passwords
+`conduit-gateway-dev` and so on; set `GATEWAY_DB_PASSWORD`, `INGEST_DB_PASSWORD`,
+`WEB_DB_PASSWORD` in the env file to change them). This works on a volume made before
+migration 00100 too: the roles and logins are created on the next `up`.
 
 The web container is healthy once its JWKS answers, and the gateway waits for that (it
 fetches the keys once at startup and backs off for minutes after a failure). Without the
@@ -132,18 +200,26 @@ or `S3_ENDPOINT` (stack) at it.
 ## Anywhere else
 
 1. Provision Postgres 17 with pgvector and a Redis.
-2. Run the gateway image's `migrate` once per release, before the new gateway starts.
+2. Run the gateway image's `migrate` once per release, before the new gateway starts,
+   as the owner: `MIGRATE_DATABASE_URL=<owner> GATEWAY_DB_PASSWORD=… INGEST_DB_PASSWORD=…
+   WEB_DB_PASSWORD=… /usr/local/bin/migrate -dir /migrations -logins up`. Give each
+   service its own login's `DATABASE_URL` ([Database roles](#database-roles)).
    Write migrations the previous release can live with (add columns; don't rename).
 3. Run the gateway and web containers behind HTTPS, and one or more worker containers
    (`python -m ingest.worker`). Workers can scale freely: jobs are claimed with
    `FOR UPDATE SKIP LOCKED` under a lease.
 4. If gateway and workers don't share a disk (most platforms), set `STORAGE=s3`.
-5. Run `pnpm auth:migrate` from `web/` against the database once.
+5. Run `pnpm auth:migrate` from `web/` against the database once, as the owner, before
+   `migrate -logins` (or run `migrate logins` again afterwards) so the web login is
+   granted Better Auth's tables.
 6. Pass secrets through the platform's secret store as environment variables.
-7. Put the web app behind exactly one reverse proxy that sets `X-Forwarded-For`. Better
-   Auth keys its sign-in, reset-email and demo rate limits on that header: with no proxy
-   a client can spoof it, and behind two appending hops every client shares one limit.
-   On the gateway, set `TRUST_PROXY=1` only behind such a proxy.
+7. Put the web app behind exactly one reverse proxy that sets the client IP, and name its
+   header in `AUTH_IP_HEADERS` (for example `cf-connecting-ip`, `x-real-ip`). Better Auth
+   keys its sign-in, reset-email and demo rate limits on it; a header holding a list of
+   addresses is skipped unless `AUTH_TRUSTED_PROXIES` names the hops that appended them.
+   The web app refuses to start on a public https origin without `AUTH_IP_HEADERS`, except
+   on Vercel, which replaces `X-Forwarded-For` with the client address. On the gateway, set
+   `TRUST_PROXY=1` only behind such a proxy.
 8. On SIGTERM the gateway drains for up to 40 s (an approved call can execute for 30 s).
    Set the platform's stop grace period to at least 45 s (`stop_grace_period` in compose,
    `terminationGracePeriodSeconds` on Kubernetes).
@@ -218,14 +294,19 @@ Safe to re-run. In order:
 4. Creates the Cloud SQL instance (`db-f1-micro`, Postgres 17, daily backups,
    **point-in-time recovery and deletion protection**, which Tracebase lacked: TB-042)
    and the `conduit` database. About 10 minutes.
-5. Creates the database user with a random password and stores `conduit-db-url`
-   (gateway and ingest: pgx and psycopg both read `?host=/cloudsql/...`),
-   `conduit-db-url-web` (node-postgres) and `conduit-db-password`. **No password file is
+5. Creates the owner database user with a random password and stores
+   `conduit-db-url-owner` (the migrate job only) and `conduit-db-password` (for
+   `auth-migrate.sh`). For each service it generates a runtime password
+   (`conduit-db-password-gateway`, `-ingest`, `-web`, read only by the migrate job) and
+   that login's URL: `conduit-db-url-gateway`, `conduit-db-url-ingest` (pgx and psycopg
+   both read `?host=/cloudsql/...`) and `conduit-db-url-web` (node-postgres). The logins
+   themselves are created by the first deploy's migrate job. **No password file is
    written to disk** (Tracebase TB-011/TB-014); `.db-password` is gitignored anyway.
 6. Creates the Better Auth signing secret.
 7. Asks for the optional OAuth and Resend secrets (hidden input, Enter skips).
-8. Creates three service accounts (`conduit-gateway`, `conduit-web`, `conduit-ingest`),
-   each with Cloud SQL access and only its own secrets.
+8. Creates four service accounts (`conduit-gateway`, `conduit-web`, `conduit-ingest`,
+   `conduit-migrate`), each with Cloud SQL access and only its own secrets. Only
+   `conduit-migrate` can read the owner's URL.
 9. Creates a budget alert. A budget alerts; it doesn't stop spending.
 
 ### Step 4. Auth tables: `bash deploy/gcp/auth-migrate.sh`
@@ -240,8 +321,10 @@ Run from a clean commit; the image tag is the commit hash.
 1. Works out both URLs from the project number (Cloud Run URLs are deterministic).
 2. Builds three images on Cloud Build. The gateway image builds from the repo root,
    because it bundles `db/migrations` next to the `gateway` and `migrate` binaries.
-3. Runs `conduit-migrate` (`/usr/local/bin/migrate -dir /migrations up`) and waits. If it
-   fails, the script stops and the old revision keeps serving. Write migrations the
+3. Runs `conduit-migrate` (`/usr/local/bin/migrate -dir /migrations -logins up`, as the
+   owner, under the `conduit-migrate` service account) and waits. It also creates or
+   re-passwords the three runtime logins. If it fails, the script stops and the old
+   revision keeps serving. Write migrations the
    previous revision can live with (add columns; don't rename in place).
 4. Deploys the gateway with the web URL for JWKS, issuer and CORS.
 5. Deploys the ingest job and a Cloud Scheduler trigger that executes it every 5
@@ -266,8 +349,9 @@ Run from a clean commit; the image tag is the commit hash.
 - **The ingest job runs on a schedule.** `INGEST_TRIGGER=cloudrun-job` (execute the
   job on each upload) is reserved but not built; use a polling worker (min instances 1)
   or the 5-minute schedule.
-- **One database login for all three services** (Tracebase TB-030/TB-043). Split into
-  per-service roles before real tenants.
+- **Runtime logins are password logins.** Each service has its own login that owns
+  nothing ([Database roles](#database-roles)), but with passwords from Secret Manager,
+  not Cloud SQL IAM database authentication.
 - **The gateway is public.** `/mcp` must be reachable by agents, but the admin API could
   move behind IAM later (TB-066's pattern).
 - **Connection budget** (TB-037): keep `gateway max instances × pool size + web max

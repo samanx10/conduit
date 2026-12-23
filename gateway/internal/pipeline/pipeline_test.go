@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
 	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/testdb"
 	"github.com/samanx10/conduit/gateway/internal/tools"
 )
 
@@ -432,6 +434,26 @@ func TestAuthenticator(t *testing.T) {
 type memAudit struct {
 	events []audit.Event
 	fail   bool
+	// Refusal windows, like audit.Log.WriteRefusal: key -> the window's row.
+	windows    map[string]int64
+	suppressed map[int64]int
+}
+
+func (m *memAudit) WriteRefusal(ctx context.Context, e audit.Event, toolKey string, at time.Time) (int64, bool, error) {
+	if m.fail {
+		return 0, false, errors.New("audit down")
+	}
+	if m.windows == nil {
+		m.windows, m.suppressed = map[string]int64{}, map[int64]int{}
+	}
+	k := strings.Join([]string{e.TenantID, e.AgentID, toolKey, e.Decision, at.UTC().Truncate(audit.RefusalWindow).String()}, "|")
+	if id, ok := m.windows[k]; ok {
+		m.suppressed[id]++
+		return id, false, nil
+	}
+	id, err := m.Write(ctx, e)
+	m.windows[k] = id
+	return id, true, err
 }
 
 func (m *memAudit) Write(_ context.Context, e audit.Event) (int64, error) {
@@ -559,5 +581,165 @@ func TestRedactArgs(t *testing.T) {
 	big := `{"q":"` + strings.Repeat("x", 5000) + `"}`
 	if len(audit.Redact(json.RawMessage(big))) > 2048 {
 		t.Fatal("args not capped")
+	}
+}
+
+// CD-014: the per-agent limit runs before the grant stage, over every tool,
+// so refused calls are metered too.
+func TestAgentLimitRunsBeforeGrant(t *testing.T) {
+	reg := registry(t, nil)
+	grants := fakeGrants{"acme/a1/echo": true}
+	limiter := pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 600, Burst: 100},
+		PerAgent: ratelimit.Limit{PerMinute: 60, Burst: 2}}
+	sink := &memAudit{}
+	p := pipeline.New(reg, grants, limiter, nil, sink, quiet)
+	var got []string
+	for _, tool := range []string{"nope", "nope", "nope", "echo"} {
+		out := p.Run(context.Background(), call(tool, `{"q":"x"}`))
+		got = append(got, string(out.Code)+"@"+out.Stage)
+	}
+	want := []string{"DENIED@grant", "DENIED@grant", "RATE_LIMITED@agent_rate_limit", "RATE_LIMITED@agent_rate_limit"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	// Another agent has its own bucket.
+	other := call("echo", `{"q":"x"}`)
+	other.Agent = &pipeline.Agent{ID: "a2", Tenant: "acme"}
+	if out := p.Run(context.Background(), other); out.Code != pipeline.Denied || out.Stage != "grant" {
+		t.Fatalf("a2: %s at %s", out.Code, out.Stage)
+	}
+
+	t.Run("store down fails closed", func(t *testing.T) {
+		broken := pipeline.Limiter{Store: brokenLimiter{}, Limit: ratelimit.Limit{PerMinute: 60, Burst: 5},
+			PerAgent: ratelimit.Limit{PerMinute: 60, Burst: 5}}
+		out := pipeline.New(reg, grants, broken, nil, &memAudit{}, quiet).Run(context.Background(), call("nope", `{}`))
+		if out.Code != pipeline.Error || out.Stage != "agent_rate_limit" {
+			t.Fatalf("got %s at %s", out.Code, out.Stage)
+		}
+	})
+}
+
+// CD-014/CD-026: refusals are summarised per tenant, agent, tool, decision and
+// minute; every other outcome keeps a row each.
+func TestRefusalsAreSummarised(t *testing.T) {
+	reg := registry(t, nil)
+	grants := fakeGrants{"acme/a1/echo": true}
+	sink := &memAudit{}
+	p := pipeline.New(reg, grants, pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 6000, Burst: 1000}},
+		nil, sink, quiet)
+	now := time.Date(2026, 12, 23, 10, 0, 5, 0, time.UTC)
+	p.SetClock(func() time.Time { return now })
+	run := func(tool, args string) pipeline.Outcome { return p.Run(context.Background(), call(tool, args)) }
+
+	first := run("nope", `{}`)
+	if first.Code != pipeline.Denied || first.Summarised || first.AuditID == 0 {
+		t.Fatalf("first refusal: %+v", first)
+	}
+	for range 3 {
+		again := run("nope", `{}`)
+		if !again.Summarised || again.AuditID != first.AuditID {
+			t.Fatalf("repeat refusal: summarised=%v id=%d want %d", again.Summarised, again.AuditID, first.AuditID)
+		}
+	}
+	// Any unknown name counts in the same window: inventing names opens none.
+	if out := run("nope_2", `{}`); !out.Summarised || out.AuditID != first.AuditID {
+		t.Fatalf("other unknown name: %+v", out)
+	}
+	if n := sink.suppressed[first.AuditID]; n != 4 {
+		t.Fatalf("suppressed %d, want 4", n)
+	}
+	// Another decision is its own window.
+	invalid := run("echo", `{"q":""}`)
+	if invalid.Code != pipeline.InvalidArgs || invalid.Summarised || invalid.AuditID == first.AuditID {
+		t.Fatalf("first INVALID_ARGS: %+v", invalid)
+	}
+	// Allowed calls are never summarised.
+	for range 3 {
+		if out := run("echo", `{"q":"hi"}`); out.Code != pipeline.Allowed || out.Summarised {
+			t.Fatalf("allowed call: %+v", out)
+		}
+	}
+	// The next minute is a new window with a row of its own.
+	now = now.Add(time.Minute)
+	next := run("nope", `{}`)
+	if next.Summarised || next.AuditID == first.AuditID {
+		t.Fatalf("new window: %+v", next)
+	}
+	// Rows: DENIED, INVALID_ARGS, 3 ALLOWED, DENIED (new window).
+	if len(sink.events) != 6 {
+		t.Fatalf("%d audit rows, want 6", len(sink.events))
+	}
+}
+
+// The real SQL: one statement upserts the window and writes its first row;
+// concurrent first refusals write exactly one row between them.
+func TestRefusalWindowsInPostgres(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	log := audit.New(pool)
+	tenant := "pl_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	agent := "00000000-0000-4000-8000-" + fmt.Sprintf("%012x", time.Now().UnixNano()&0xffffffffffff)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM audit_refusal_counts WHERE tenant_id = $1`, tenant)
+	})
+	at := time.Date(2026, 12, 23, 10, 0, 30, 0, time.UTC)
+	ev := audit.Event{TenantID: tenant, AgentID: agent, Tool: "lookup_user", Decision: "DENIED", Stage: "grant",
+		StageUS: map[string]int64{"grant": 10}, TotalUS: 10}
+
+	const n = 20
+	type res struct {
+		id    int64
+		first bool
+		err   error
+	}
+	results := make(chan res, n)
+	for range n {
+		go func() {
+			id, first, err := log.WriteRefusal(ctx, ev, "lookup_user", at)
+			results <- res{id, first, err}
+		}()
+	}
+	firsts, ids := 0, map[int64]bool{}
+	for range n {
+		r := <-results
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.first {
+			firsts++
+		}
+		ids[r.id] = true
+	}
+	if firsts != 1 || len(ids) != 1 {
+		t.Fatalf("%d firsts, %d distinct ids", firsts, len(ids))
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE tenant_id = $1`, tenant).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("%d audit rows, want 1", rows)
+	}
+	events, _, err := log.List(ctx, tenant, audit.Filter{})
+	if err != nil || len(events) != 1 || events[0].SuppressedCount != n-1 {
+		t.Fatalf("list: %v %+v", err, events)
+	}
+
+	// The next window gets a new row; the old window's count is untouched.
+	id2, first, err := log.WriteRefusal(ctx, ev, "lookup_user", at.Add(time.Minute))
+	if err != nil || !first {
+		t.Fatalf("new window: first=%v %v", first, err)
+	}
+	events, _, _ = log.List(ctx, tenant, audit.Filter{})
+	if len(events) != 2 || events[0].ID != id2 || events[0].SuppressedCount != 0 || events[1].SuppressedCount != n-1 {
+		t.Fatalf("after new window: %+v", events)
+	}
+
+	// The count table is the only mutable side, and only its count moves.
+	if _, err := pool.Exec(ctx, `UPDATE audit_refusal_counts SET first_audit_id = 1 WHERE tenant_id = $1`, tenant); err == nil {
+		t.Fatal("a window's audit row was re-pointed")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE audit_refusal_counts SET suppressed_count = 0 WHERE tenant_id = $1`, tenant); err == nil {
+		t.Fatal("a count went down")
 	}
 }

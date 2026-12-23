@@ -97,7 +97,9 @@ export default function PrivacyPage() {
       <h2>Data retention and deletion</h2>
       <p>
         We keep account and workspace data while your account is active. Deleting a document deletes its text,
-        passages and embeddings. Audit records are kept for as long as the workspace exists, so the log stays
+        passages and embeddings at once, and the uploaded file right after (if file storage is unreachable, as soon
+        as it is back). A record of who deleted which document and when, with its title but none of its text, is kept
+        with the audit records. Audit records are kept for as long as the workspace exists, so the log stays
         complete. Sessions expire after 7 days without use. Demo accounts and the demo workspace are reset every
         night. To delete your account and workspaces, email <a href={`mailto:${email}`}>{email}</a> from the address
         on your account.
