@@ -16,6 +16,9 @@ export const VERIFY_EMAIL_EXPIRES_IN = 60 * 60 * 24;
 /** Reset links are short-lived: they grant account access without the old password. */
 export const RESET_PASSWORD_EXPIRES_IN = 60 * 30;
 
+/** Set to "failed" on an auth response whose email couldn't be sent (lib/auth-email.ts). */
+export const AUTH_EMAIL_HEADER = "x-auth-email";
+
 /** Where the confirmation link lands. Better Auth appends `?error=` when the link is bad. */
 export const VERIFY_EMAIL_CALLBACK = "/auth/verified";
 /** Where the reset link lands, with `?token=` or `?error=INVALID_TOKEN`. */

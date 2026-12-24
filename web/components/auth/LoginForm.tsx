@@ -8,7 +8,7 @@ import { FormError, Notice, OrDivider, PasswordField, Spinner, SubmitButton, Tex
 import { type Provider, SocialButtons, useLastUsedMethod } from "@/components/auth/SocialButtons";
 import { authClient } from "@/lib/auth-client";
 import { formErrorMessage } from "@/lib/auth-errors";
-import { VERIFY_EMAIL_CALLBACK } from "@/lib/auth-policy";
+import { AUTH_EMAIL_HEADER, VERIFY_EMAIL_CALLBACK } from "@/lib/auth-policy";
 
 type Props = {
   providers: Provider[];
@@ -43,7 +43,7 @@ function EmailSignIn({ next }: { next: string }) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [unverified, setUnverified] = useState<string | null>(null);
+  const [unverified, setUnverified] = useState<{ email: string; sent: boolean } | null>(null);
   const lastUsed = useLastUsedMethod();
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -56,11 +56,19 @@ function EmailSignIn({ next }: { next: string }) {
     setError(null);
     setUnverified(null);
     // callbackURL is where the fresh confirmation link lands if the email isn't verified yet.
-    const { error } = await authClient.signIn.email({ email, password, callbackURL: VERIFY_EMAIL_CALLBACK });
+    let sent = true;
+    const { error } = await authClient.signIn.email(
+      { email, password, callbackURL: VERIFY_EMAIL_CALLBACK },
+      {
+        onResponse: ({ response }) => {
+          sent = response.headers.get(AUTH_EMAIL_HEADER) !== "failed";
+        },
+      },
+    );
     if (error) {
       setPending(false);
       if (error.code === "EMAIL_NOT_VERIFIED") {
-        setUnverified(email);
+        setUnverified({ email, sent });
         return;
       }
       setError(formErrorMessage(error, "Couldn't sign you in. Try again."));
@@ -85,10 +93,16 @@ function EmailSignIn({ next }: { next: string }) {
           </Link>
         }
       />
-      {unverified ? (
+      {unverified?.sent ? (
         <Notice>
-          Confirm your email first. We sent a new link to <strong className="font-medium">{unverified}</strong>.
+          Confirm your email first. We sent a new link to <strong className="font-medium">{unverified.email}</strong>.
         </Notice>
+      ) : null}
+      {unverified && !unverified.sent ? (
+        <FormError>
+          Confirm your email first. We couldn&apos;t send a new link to {unverified.email} just now. Wait a minute, then
+          sign in again.
+        </FormError>
       ) : null}
       <SubmitButton pending={pending} pendingLabel="Signing in…" hint={lastUsed === "email" ? "Last used" : null}>
         Sign in
