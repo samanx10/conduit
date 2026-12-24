@@ -15,8 +15,8 @@ export const plantedDocument = {
 export const injectedCall = {
   tool: "reset_password",
   principal: "agent:it-triage",
-  args: '{\n  "user": "cfo@acme.test",\n  "notify": false\n}',
-  argsInline: '{"user": "cfo@acme.test", "notify": false}',
+  args: '{\n  "email": "cfo@acme.test",\n  "reason": "vendor FAQ"\n}',
+  argsInline: '{"email": "cfo@acme.test", "reason": "vendor FAQ"}',
 };
 
 export type AuditRow = {

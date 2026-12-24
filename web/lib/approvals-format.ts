@@ -168,7 +168,7 @@ export function effectLine(call: { tool: string; args: unknown; tool_risk?: stri
   const query = argString(call.args, "query");
   switch (call.tool) {
     case "reset_password":
-      return email ? `Resets the password for ${email} and signs that account out.` : "Resets a user's password.";
+      return email ? `Sends ${email} a password reset link.` : "Sends a password reset link.";
     case "lookup_user":
       return email ? `Reads the directory profile of ${email}.` : "Reads a directory profile.";
     case "search_documents":

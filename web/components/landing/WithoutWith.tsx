@@ -147,8 +147,8 @@ export function WithoutWith() {
                   <dd className="text-accent">
                     {stages[gate].name} <span className="text-muted">· stage {gate + 1} of 8</span>
                   </dd>
-                  <dt className="text-muted">Arguments</dt>
-                  <dd>
+                  <dt className="text-muted max-sm:col-span-2">Arguments</dt>
+                  <dd className="max-sm:col-span-2">
                     <pre className="overflow-x-auto rounded-sm bg-sunken px-3 py-2 font-mono text-xs leading-5">
                       {injectedCall.args}
                     </pre>

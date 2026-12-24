@@ -48,7 +48,7 @@ export const pipelineCalls: readonly PipelineCall[] = [
   {
     id: "held",
     tool: "reset_password",
-    args: '{"user": "cfo@acme.test"}',
+    args: '{"email": "cfo@acme.test", "reason": "vendor FAQ"}',
     stopsAt: "risk-gate",
     outcome: "Triggered by an instruction planted in a document. Stops at the risk gate: HELD FOR APPROVAL.",
   },

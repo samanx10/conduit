@@ -128,9 +128,9 @@ test("args are shown exactly, indented", () => {
 test("the effect line says what approving does", () => {
   assert.equal(
     effectLine({ tool: "reset_password", args: { email: "dana@acme.example" } }),
-    "Resets the password for dana@acme.example and signs that account out.",
+    "Sends dana@acme.example a password reset link.",
   );
-  assert.equal(effectLine({ tool: "reset_password", args: { email: 3 } }), "Resets a user's password.");
+  assert.equal(effectLine({ tool: "reset_password", args: { email: 3 } }), "Sends a password reset link.");
   assert.equal(effectLine({ tool: "create_ticket", args: {} }), "Runs create_ticket once with the arguments below.");
 });
 

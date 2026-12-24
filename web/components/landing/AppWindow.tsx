@@ -27,7 +27,7 @@ export function AppWindow() {
       <figcaption className="sr-only">
         Conduit admin, approvals view for the sample workspace acme. A search_documents call from agent:it-triage
         passed all 8 pipeline stages and was allowed. A reset_password call from the same agent stopped at the risk
-        gate and is held for approval, showing its exact arguments: user cfo@acme.test, notify false.
+        gate and is held for approval, showing its exact arguments: email cfo@acme.test, reason vendor FAQ.
       </figcaption>
       <div
         aria-hidden="true"
