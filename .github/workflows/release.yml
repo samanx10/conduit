@@ -1,10 +1,12 @@
-name: Release images
+name: Release
 
 # Builds the five images deploy/vps/compose.yml runs and pushes them to GHCR:
 #   ghcr.io/<owner>/conduit-{gateway,ingest,web,web-migrate,embedder}
 # tagged sha-<full commit sha> on every push, latest on main, and <version> plus
 # <major>.<minor> on v* tags. A VPS deploys one with
 #   IMAGE_TAG=sha-<sha> ./deploy/vps/deploy.sh --pull   (docs/VPS.md)
+# On v* tags it also attaches the conduit CLI to the GitHub release, for
+# Linux, macOS and Windows on amd64 and arm64 (docs/CONFIG-AS-CODE.md).
 # CI (ci.yml) still runs every check; this only publishes.
 
 on:
@@ -86,3 +88,46 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=conduit-${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=conduit-${{ matrix.name }}
+
+  # The conduit CLI (gateway/cmd/conduit), one archive per platform plus
+  # SHA256SUMS, on the release of the tag. Archive names carry no version, so
+  # releases/latest/download/conduit_<os>_<arch>.tar.gz always works.
+  cli:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - name: build
+        working-directory: gateway
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          dist="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$dist"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${target%/*} arch=${target#*/} exe=conduit
+            [ "$os" = windows ] && exe=conduit.exe
+            out=$(mktemp -d)
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=$VERSION" -o "$out/$exe" ./cmd/conduit
+            cp "$GITHUB_WORKSPACE/LICENSE" "$out/"
+            if [ "$os" = windows ]; then
+              (cd "$out" && zip -q "$dist/conduit_${os}_${arch}.zip" "$exe" LICENSE)
+            else
+              tar -czf "$dist/conduit_${os}_${arch}.tar.gz" -C "$out" "$exe" LICENSE
+            fi
+          done
+          (cd "$dist" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - name: attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

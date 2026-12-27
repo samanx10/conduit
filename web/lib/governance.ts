@@ -3,6 +3,7 @@ import "server-only";
 import { cache } from "react";
 
 import { type ApiResult, apiGet } from "@/lib/api";
+import type { ConfigManifest, Managed } from "@/lib/config-as-code";
 import { type ConnectUrls, connectUrls, type Snippets } from "@/lib/connect";
 import { type AuditFilters, auditQuery } from "@/lib/governance-format";
 
@@ -23,6 +24,8 @@ export type AgentRow = {
   old_secret_valid_until: string | null;
   calls_24h?: { allowed: number; denied: number; held: number };
   active_mcp_keys: number;
+  /** Set when a file manages the agent (config as code), with what drifted since its last apply. */
+  managed: Managed | null;
 };
 
 export type ToolRow = {
@@ -83,6 +86,11 @@ export type AuditEvent = {
 
 export function listAgents(): Promise<ApiResult<{ agents: AgentRow[] }>> {
   return apiGet("/v1/agents");
+}
+
+/** The workspace as a config manifest, to start a conduit.yaml from (`GET /v1/config/export`). */
+export function exportConfig(): Promise<ApiResult<ConfigManifest>> {
+  return apiGet("/v1/config/export");
 }
 
 export function listTools(): Promise<ApiResult<{ tools: ToolRow[] }>> {

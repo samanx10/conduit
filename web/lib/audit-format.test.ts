@@ -124,6 +124,8 @@ test("labels are plain", () => {
   assert.equal(repeatLabel(1, "withdraw_call"), "and 1 more identical request");
   assert.equal(repeatLabel(3, "withdraw_call"), "and 3 more identical requests");
   assert.equal(actionLabel("grant.add"), "Granted a tool");
+  assert.equal(actionLabel("config.apply"), "Applied a config file");
+  assert.equal(actionLabel("agent.unmanage"), "Stopped managing an agent in code");
   assert.equal(actionLabel("something.new"), "something.new");
   assert.equal(retentionLabel(null), "Forever");
   assert.equal(retentionLabel(90), "90 days");

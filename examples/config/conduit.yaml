@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/samanx10/conduit/main/schemas/conduit.schema.json
+#
+# A workspace's agents and approval policies, kept next to the code that uses
+# them. conduit validate checks this file, conduit plan shows what applying it
+# would change, conduit apply makes the change. Guide: docs/CONFIG-AS-CODE.md.
+version: 1
+
+agents:
+  # Answers questions from the workspace's documents, with citations. It can't
+  # change anything. Its MCP key is for Claude Code or Cursor.
+  docs-reader:
+    name: Docs reader
+    description: Answers questions from the handbook and quotes the passages it used.
+    preset: knowledge-reader
+    mcp_key: {days: 90, name: Claude Code}
+
+  # Routes IT tickets: reads documents and looks people up in the directory.
+  triage-bot:
+    name: Triage bot
+    description_file: ./descriptions/triage-bot.md
+    grants: [search_documents, get_passage, lookup_user]
+    groups: [it]
+    sample_people: true
+
+  # Everything triage does, plus password resets. Each reset waits for a person.
+  helpdesk:
+    name: Helpdesk
+    preset: helpdesk-with-approval
+    groups: [it]
+
+policies:
+  # A password reset waits up to 15 minutes in Approvals, and whoever created
+  # the agent can't approve it.
+  - tool: reset_password
+    mode: hold
+    ttl_seconds: 900
+    require_distinct_from_creator: true
+
+  # Triage looks people up without asking.
+  - tool: lookup_user
+    agent: triage-bot
+    mode: allow

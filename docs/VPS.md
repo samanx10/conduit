@@ -357,8 +357,10 @@ docker stats --no-stream                            # memory against the caps
 ```
 
 Logs are JSON (gateway, worker) and rotated by docker (10 MB, 5 files per container).
-`/readyz` checks the database, signing keys, Redis and the embedder (an embedder that is
-down reports `degraded`: search runs keyword-only, the gateway stays ready).
+`/readyz` checks the database, Redis, the embedder and the web app's signing keys. The
+last two report `degraded` without taking the gateway out of service: without the
+embedder search runs keyword-only; without the keys (web down or still starting) agents
+and API keys keep working and people's requests answer 503 until the keys load.
 `/metrics` (Prometheus) answers 404 on the public host; scrape it from a container on the
 `edge` network: `http://conduit-gateway:8001/metrics` with `Authorization: Bearer
 $METRICS_TOKEN`.
@@ -386,7 +388,8 @@ gateway on the VPS and point the Vercel app's `API_URL` at its public URL).
 | web unhealthy, "AUTH_IP_HEADERS is not set" | compose sets it to `x-real-ip`; a custom setup must name the header its proxy sets |
 | gateway exits with `missing required settings: ...` | Strict config: the named variables are empty in `.env` |
 | gateway unhealthy, `/readyz` 503 with `redis` | Redis is down or `REDIS_PASSWORD` changed without recreating both: `docker compose up -d redis gateway` |
-| gateway unhealthy after a reboot, JWKS errors in its log | It started before web was healthy and is backing off: `docker compose restart gateway` |
+| Signing in fails with 503 "can't check sign-ins yet", `/readyz` shows `signing_keys: degraded` | The gateway hasn't loaded the web app's keys: web is down or unhealthy (`docker compose ps web`, `docker compose logs web`). The gateway retries every 30 s at most and needs no restart |
+| `signing_keys` stays `degraded` while web is healthy; the gateway logs "web app signing keys still unavailable" (an error, after 5 minutes) | `AUTH_JWKS_URL` is wrong: the log line names the URL it fetches and why it failed. `compose.yml` sets it to `http://web:3001/api/auth/jwks`; put that back if it was changed, and `./deploy.sh` |
 | `migrate` fails | Read its output (`docker compose run --rm migrate`); nothing else was changed. Fix and re-run `./deploy.sh` |
 | `password authentication failed for user "conduit_*_login"` | A login's password in `.env` changed: `docker compose run --rm migrate` resets them, then restart the service |
 | Search says "keyword only" / degraded | The embedder is down or loading: `docker compose logs embedder` |

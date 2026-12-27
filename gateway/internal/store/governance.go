@@ -54,6 +54,11 @@ type Agent struct {
 	OldSecretValidTo  *time.Time `json:"old_secret_valid_until"`
 	Calls24h          *CallCount `json:"calls_24h,omitempty"`
 	ActiveMCPKeyCount int        `json:"active_mcp_keys"`
+	// ConfigKey and Marker are set when a file manages the agent (ADR-011);
+	// Managed is what the API shows of them, drift included, null otherwise.
+	ConfigKey string   `json:"-"`
+	Marker    *Marker  `json:"-"`
+	Managed   *Managed `json:"managed"`
 }
 
 // CallCount is an agent's tool calls in the last 24 hours, by outcome.
@@ -69,16 +74,23 @@ const agentColumns = `a.id, a.tenant_id, a.name, a.description, a.client_id, a.c
 	COALESCE((SELECT array_agg(g.tool_name ORDER BY g.tool_name) FROM grants g WHERE g.agent_id = a.id), '{}'),
 	a.groups, a.last_token_at, a.last_call_at, a.secret_rotated_at,
 	CASE WHEN a.prev_secret_expires_at > now() THEN a.prev_secret_expires_at END,
-	(SELECT count(*) FROM agent_mcp_keys k WHERE k.agent_id = a.id AND k.revoked_at IS NULL AND k.expires_at > now())::int`
+	(SELECT count(*) FROM agent_mcp_keys k WHERE k.agent_id = a.id AND k.revoked_at IS NULL AND k.expires_at > now())::int,
+	a.config_key, a.managed_by`
 
 func scanAgent(row pgx.Row) (Agent, error) {
 	var a Agent
+	var key *string
+	var marker []byte
 	err := row.Scan(&a.ID, &a.TenantID, &a.Name, &a.Description, &a.ClientID, &a.CreatedBy, &a.CreatedAt, &a.RevokedAt,
-		&a.Grants, &a.Groups, &a.LastTokenAt, &a.LastCallAt, &a.SecretRotatedAt, &a.OldSecretValidTo, &a.ActiveMCPKeyCount)
+		&a.Grants, &a.Groups, &a.LastTokenAt, &a.LastCallAt, &a.SecretRotatedAt, &a.OldSecretValidTo, &a.ActiveMCPKeyCount,
+		&key, &marker)
 	if a.Groups == nil {
 		a.Groups = []string{}
 	}
-	return a, err
+	if err != nil {
+		return a, err
+	}
+	return a, a.setMarker(key, marker)
 }
 
 // CreateAgent inserts an agent with no grants and its agent.create admin
@@ -168,8 +180,24 @@ func (s *Store) RevokeAgent(ctx context.Context, tenant, id string, by adminlog.
 		return Agent{}, fmt.Errorf("revoke agent: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	a, err := s.RevokeAgentTx(ctx, tx, tenant, id, by)
+	if err != nil {
+		return Agent{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, fmt.Errorf("revoke agent: %w", err)
+	}
+	return a, nil
+}
+
+// RevokeAgentTx is RevokeAgent inside the caller's transaction (a config
+// apply with prune revokes through it).
+func (s *Store) RevokeAgentTx(ctx context.Context, tx pgx.Tx, tenant, id string, by adminlog.Actor) (Agent, error) {
+	if !validUUID(id) {
+		return Agent{}, ErrNotFound
+	}
 	var active bool
-	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL FROM agents WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE`,
+	err := tx.QueryRow(ctx, `SELECT revoked_at IS NULL FROM agents WHERE id = $2::uuid AND tenant_id = $1 FOR UPDATE`,
 		tenant, id).Scan(&active)
 	if errors.Is(err, errNoPoolRow) {
 		return Agent{}, ErrNotFound
@@ -191,9 +219,6 @@ func (s *Store) RevokeAgent(ctx context.Context, tenant, id string, by adminlog.
 			map[string]any{"name": a.Name})); err != nil {
 			return Agent{}, err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return Agent{}, fmt.Errorf("revoke agent: %w", err)
 	}
 	return a, nil
 }

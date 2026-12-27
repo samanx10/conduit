@@ -220,10 +220,11 @@ services:
       # Started is enough: the gateway degrades while the embedder loads.
       embedder:
         condition: service_started
-      # The gateway fetches the web app's JWKS once at startup and backs off
-      # for minutes after a failure, so wait for a JWKS that answers.
+      # Started is enough: the gateway loads the web app's keys in the
+      # background (people's requests answer 503 until then; agents are not
+      # affected).
       web:
-        condition: service_healthy
+        condition: service_started
     restart: on-failure
 
   ingest:

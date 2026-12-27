@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, KeyRound, MoreHorizontal, Pencil, Plug, RefreshCw, Terminal, Trash2 } from "lucide-react";
+import { Activity, FileX2, KeyRound, MoreHorizontal, Pencil, Plug, RefreshCw, Terminal, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useActionState, useEffect, useId, useState, useTransition } from "react";
 
@@ -14,6 +14,7 @@ import {
 } from "@/app/app/governance-actions";
 import { CodeBlock } from "@/components/app/governance/CodeBlock";
 import { GroupChoices } from "@/components/app/governance/GroupChoices";
+import { ManagedEditNote, ManagedRemoveNote } from "@/components/app/governance/Managed";
 import { type Revealed, SecretDialog } from "@/components/app/governance/SecretDialog";
 import { TestConnection } from "@/components/app/governance/TestConnection";
 import { useCan } from "@/components/app/WorkspaceProvider";
@@ -41,19 +42,22 @@ type Panel = "test" | "edit" | "keys" | "rotate" | "revoke" | "connect" | null;
 /**
  * The row menu on the Agents page (audit CUX-15): test the connection, see
  * how to connect, edit name, description and groups, manage MCP keys, rotate
- * the secret, open the agent's activity, revoke. Changes need the admin role;
- * for anyone else those items are disabled and say why.
+ * the secret, open the agent's activity, stop managing it in code, revoke.
+ * Changes need the admin role; for anyone else those items are disabled and
+ * say why. `onUnmanage` is set only for an admin and an agent a file manages.
  */
 export function AgentActions({
   agent,
   urls,
   tracebaseUrl,
   workspaceGroups = [],
+  onUnmanage,
 }: {
   agent: AgentRow;
   urls: ConnectUrls;
   tracebaseUrl: string;
   workspaceGroups?: readonly string[];
+  onUnmanage?: () => void;
 }) {
   const canAdmin = useCan("admin");
   const [panel, setPanel] = useState<Panel>(null);
@@ -97,6 +101,11 @@ export function AgentActions({
               <Activity aria-hidden="true" /> Activity
             </Link>
           </DropdownMenuItem>
+          {onUnmanage && !revoked ? (
+            <DropdownMenuItem onSelect={onUnmanage}>
+              <FileX2 aria-hidden="true" /> Stop managing in code
+            </DropdownMenuItem>
+          ) : null}
           {!revoked ? (
             <DropdownMenuItem variant="destructive" disabled={!canAdmin} title={adminHint} onSelect={() => setPanel("revoke")}>
               <Trash2 aria-hidden="true" /> Revoke
@@ -233,6 +242,7 @@ function EditDialog({
             <DialogTitle>Edit {agent.name}</DialogTitle>
             <DialogDescription>The id, grants and credentials stay the same.</DialogDescription>
           </DialogHeader>
+          <ManagedEditNote managed={agent.managed} />
           <div className="grid gap-1.5">
             <Label htmlFor={ids.name}>Name</Label>
             <Input id={ids.name} value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required autoComplete="off" />
@@ -496,6 +506,7 @@ function RevokeDialog({ agent, open, onClose }: { agent: AgentRow; open: boolean
               Its next call fails, and so does every MCP key it has. This can&apos;t be undone; its audit rows stay.
             </DialogDescription>
           </DialogHeader>
+          <ManagedRemoveNote managed={agent.managed} what="agent" />
           <p role="alert" className="text-sm text-danger empty:hidden">
             {state.error}
           </p>

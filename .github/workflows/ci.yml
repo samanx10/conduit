@@ -46,8 +46,21 @@ jobs:
     # Shell blocks in the docs marked "# ci-check" still run (scripts/docs-lint.sh).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: scripts/docs-lint.sh
+
+  # The workflows, and the example one people copy: a file GitHub can't load
+  # runs none of its jobs, and says so only in the Actions tab.
+  workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+        run: |
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | tar -xz actionlint
+          ./actionlint -color .github/workflows/*.yml examples/config/github-actions.yml
 
   gateway:
     runs-on: ubuntu-latest
@@ -94,6 +107,19 @@ jobs:
       - name: vet
         working-directory: gateway
         run: go vet ./...
+      # The conduit CLI (config as code) builds for every platform it ships
+      # on, and every example config passes it. Its tests, including the
+      # schema check of examples/ against schemas/conduit.schema.json, run
+      # with the rest below.
+      - name: conduit CLI
+        working-directory: gateway
+        run: |
+          for target in linux/arm64 darwin/arm64 windows/amd64; do
+            GOOS=${target%/*} GOARCH=${target#*/} go build -o /dev/null ./cmd/conduit
+          done
+          go build -o "$RUNNER_TEMP/conduit" ./cmd/conduit
+          "$RUNNER_TEMP/conduit" version
+          for f in ../examples/config/*.yaml; do "$RUNNER_TEMP/conduit" validate -f "$f"; done
       - name: test
         working-directory: gateway
         run: go test -race ./...
@@ -182,8 +208,9 @@ jobs:
         working-directory: evals
         run: uv run ruff check .
       # Isolation runs on every push: a cross-tenant leak must never be
-      # something a release notices after the fact.
-      - name: isolation and governance suites
+      # something a release notices after the fact. Config as code drives the
+      # real conduit CLI against the gateway here too.
+      - name: isolation, governance and config-as-code suites
         working-directory: evals
         run: uv run pytest -q
       - name: retrieval eval
@@ -212,7 +239,7 @@ jobs:
         run: |
           (cd ../embedder && uv run python -m embedder.fetch)
           (cd ../embedder && uv run python -m embedder.server > /tmp/embedder.log 2>&1 &)
-          for i in $(seq 1 60); do curl -fs http://127.0.0.1:8090/healthz && break; sleep 1; done
+          for _ in $(seq 1 60); do curl -fs http://127.0.0.1:8090/healthz && break; sleep 1; done
           uv run python retrieval/run.py --space leaf-ir-768 --min-recall 0.95 --max-false-refusals 16
 
   web:
@@ -271,7 +298,7 @@ jobs:
       - name: embedder image serves offline
         run: |
           docker run -d --name embedder --network none conduit-embedder:ci
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             [ "$(docker inspect -f '{{.State.Health.Status}}' embedder)" = healthy ] && exit 0
             sleep 2
           done

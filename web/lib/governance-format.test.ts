@@ -95,6 +95,12 @@ test("groups the workspace doesn't have are named", () => {
   assert.deepEqual(unknownGroups([], []), []);
 });
 
+test("an edit keeps groups the agent already has, even ones the workspace lacks", () => {
+  // A config file set "it" before anyone made the group in Settings: renaming the agent must still work.
+  assert.deepEqual(unknownGroups(["it"], [], ["it"]), []);
+  assert.deepEqual(unknownGroups(["it", "sales"], ["hr"], ["it"]), ["sales"]);
+});
+
 test("days left on a key", () => {
   const now = new Date("2026-12-23T00:00:00Z");
   assert.equal(daysLeft("2027-01-22T00:00:00Z", now), 30);

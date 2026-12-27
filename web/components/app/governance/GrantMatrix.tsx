@@ -5,6 +5,7 @@ import { useId, useState, useTransition } from "react";
 
 import { batchGrants, type GrantChange } from "@/app/app/governance-actions";
 import { CodeBlock } from "@/components/app/governance/CodeBlock";
+import { ManagedBadge } from "@/components/app/governance/Managed";
 import { Tag } from "@/components/app/StatusBadge";
 import { useCan } from "@/components/app/WorkspaceProvider";
 import { Button } from "@/components/ui/button";
@@ -19,6 +20,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { NEXT_APPLY } from "@/lib/config-as-code";
 import { exampleCall, grantBlockedReason, SAMPLE_TOOLS, schemaFields } from "@/lib/governance-format";
 import type { AgentRow, ToolRow } from "@/lib/governance";
 import { cn } from "@/lib/utils";
@@ -26,7 +28,8 @@ import { cn } from "@/lib/utils";
 /**
  * Agents x tools (audit CUX-06). Each cell grants or removes one tool; a
  * high-risk grant asks first. Row and column menus change many cells in one
- * all-or-nothing request. A cell that can't change says why.
+ * all-or-nothing request. A cell that can't change says why. Agents a config
+ * file manages can still change here; the change shows as drift.
  */
 export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: ToolRow[] }) {
   const canAdmin = useCan("admin");
@@ -66,6 +69,7 @@ export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: Tool
   }
 
   const sample = tools.some((t) => SAMPLE_TOOLS.includes(t.name));
+  const anyManaged = shown.some((a) => a.managed);
 
   return (
     <div className="flex flex-col gap-3">
@@ -94,6 +98,9 @@ export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: Tool
         {error}
       </p>
       {!canAdmin ? <p className="text-xs text-muted">You can see grants. Changing them needs the admin role.</p> : null}
+      {canAdmin && anyManaged ? (
+        <p className="text-xs text-muted">Agents managed in code get their grants from a file. You can still change them here. {NEXT_APPLY}</p>
+      ) : null}
       <Table className="border-separate border-spacing-0">
         <TableHeader>
           <TableRow className="hover:bg-transparent">
@@ -136,6 +143,7 @@ export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: Tool
                   <div>
                     <div className="text-fg">{agent.name}</div>
                     <div className="font-mono text-2xs text-muted">{agent.client_id}</div>
+                    {agent.managed ? <ManagedBadge managed={agent.managed} subject={agent.name} className="mt-1" /> : null}
                   </div>
                   {canAdmin ? (
                     <BulkMenu

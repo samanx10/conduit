@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -63,10 +64,12 @@ func (v *HumanVerifier) Ready(ctx context.Context) error {
 		return err
 	}
 	if set == nil || set.Len() == 0 {
-		return errors.New("the key set is empty")
+		return errEmptyKeySet
 	}
 	return nil
 }
+
+var errEmptyKeySet = errors.New("the key set is empty")
 
 func (v *HumanVerifier) Verify(ctx context.Context, token string) (Principal, error) {
 	// Check the algorithm before verification: jwt.Parse picks its verifier from
@@ -231,9 +234,19 @@ const refreshEvery = 30 * time.Second
 
 // RemoteKeySet caches the web app's JWKS and refreshes it in the background,
 // so a key rotation does not need a redeploy and every request does not need a fetch.
+//
+// It never holds up the gateway's start: the web app may be down, or on
+// another host, when the gateway starts, and nothing an agent does needs its
+// keys. Until the first fetch succeeds, Keys returns an error (people's
+// requests get 503, never an unverified pass) and a background loop retries
+// with backoff, from firstFetchRetry up to firstFetchMaxRetry. /readyz stays
+// 200 meanwhile, so a wrong AUTH_JWKS_URL doesn't fail a deploy's health
+// check: after firstFetchStuck each failure is logged as an error that names
+// the URL.
 type RemoteKeySet struct {
 	cache *jwk.Cache
 	url   string
+	log   *slog.Logger
 
 	// mu makes on-demand refreshes single-flight: callers that arrive during a
 	// fetch wait for it and then reuse its result instead of fetching again.
@@ -241,17 +254,82 @@ type RemoteKeySet struct {
 	lastRefresh time.Time
 }
 
-func NewRemoteKeySet(ctx context.Context, url string) (*RemoteKeySet, error) {
-	cache, err := jwk.NewCache(ctx, httprc.NewClient())
+// Backoff of the first fetch, how long one fetch may take, and how long the
+// keys may stay missing before that is an error rather than a warning (a web
+// app that starts slowly is normal; five minutes is a wrong URL or a broken
+// web app). Variables so tests can shorten them.
+var (
+	firstFetchRetry    = time.Second
+	firstFetchMaxRetry = 30 * time.Second
+	fetchTimeout       = 10 * time.Second
+	firstFetchStuck    = 5 * time.Minute
+)
+
+// NewRemoteKeySet registers url and returns at once, fetching the keys in
+// the background until they load. It fails only on a URL the cache can't take.
+func NewRemoteKeySet(ctx context.Context, url string, log *slog.Logger) (*RemoteKeySet, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	cache, err := jwk.NewCache(ctx, httprc.NewClient(httprc.WithHTTPClient(&http.Client{Timeout: fetchTimeout})))
 	if err != nil {
 		return nil, err
 	}
-	if err := cache.Register(ctx, url, jwk.WithMinInterval(5*time.Minute)); err != nil {
+	if err := cache.Register(ctx, url, jwk.WithMinInterval(5*time.Minute), jwk.WithWaitReady(false)); err != nil {
 		return nil, err
 	}
-	return &RemoteKeySet{cache: cache, url: url}, nil
+	r := &RemoteKeySet{cache: cache, url: url, log: log}
+	go r.firstFetch(ctx)
+	return r, nil
 }
 
+// firstFetch fetches until the keys load or ctx ends. After that the cache's
+// own schedule refreshes them, and an unknown kid refetches (Refresh).
+func (r *RemoteKeySet) firstFetch(ctx context.Context) {
+	wait := firstFetchRetry
+	started := time.Now()
+	for attempt := 1; ; attempt++ {
+		if r.loaded(ctx) {
+			r.log.Info("web app signing keys loaded", "attempts", attempt)
+			return
+		}
+		fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
+		_, err := r.cache.Refresh(fetchCtx, r.url)
+		cancel()
+		if err == nil && r.loaded(ctx) {
+			r.log.Info("web app signing keys loaded", "attempts", attempt)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			// The web app answered with a key set that has no keys.
+			err = errEmptyKeySet
+		}
+		if missing := time.Since(started); missing >= firstFetchStuck {
+			r.log.Error("web app signing keys still unavailable: every person's request answers 503. Check AUTH_JWKS_URL and that the web app serves its keys there",
+				"url", r.url, "error", err, "attempt", attempt, "missing_for", missing.Round(time.Second).String(), "retry_in", wait.String())
+		} else {
+			r.log.Warn("web app signing keys unavailable: people's requests answer 503 until they load; agents are not affected",
+				"url", r.url, "error", err, "attempt", attempt, "retry_in", wait.String())
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, firstFetchMaxRetry)
+	}
+}
+
+// loaded reports whether the cache holds a key set.
+func (r *RemoteKeySet) loaded(ctx context.Context) bool {
+	set, err := r.cache.Lookup(ctx, r.url)
+	return err == nil && set != nil && set.Len() > 0
+}
+
+// Keys is the cached set, or an error until the first fetch has succeeded.
 func (r *RemoteKeySet) Keys(ctx context.Context) (jwk.Set, error) {
 	return r.cache.Lookup(ctx, r.url)
 }

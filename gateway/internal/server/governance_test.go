@@ -67,6 +67,9 @@ type env struct {
 	approvals *approvals.Service
 	notify    *notify.Service
 	policies  *approvals.Policies
+	// webKeys is the web app's JWKS as the gateway sees it; a test can take
+	// it down.
+	webKeys *webKeys
 }
 
 func newEnv(t *testing.T, limit ratelimit.Limit) *env {
@@ -166,7 +169,8 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	_ = pubJWK.Set(jwk.AlgorithmKey, jwa.EdDSA())
 	set := jwk.NewSet()
 	_ = set.AddKey(pubJWK)
-	verifier := auth.NewHumanVerifier(auth.StaticKeySet{Set: set}, humanIssuer, "conduit-api", "tenant")
+	e.webKeys = &webKeys{set: set}
+	verifier := auth.NewHumanVerifier(e.webKeys, humanIssuer, "conduit-api", "tenant")
 
 	api := server.New(st, verifier, repo, log, nil)
 	srv := httptest.NewUnstartedServer(nil)

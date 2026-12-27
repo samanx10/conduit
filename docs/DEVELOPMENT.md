@@ -6,12 +6,13 @@ What exists today versus what is still design: [STATUS.md](../STATUS.md).
 | Dir | What |
 | --- | --- |
 | `web/` | Next.js 16: landing page, human sign-in (Better Auth with organizations), onboarding, the `/app` admin app |
-| `gateway/` | Go: everything an agent or the admin UI calls (`/v1/*`, `/mcp`, `/oauth/token`, probes, `/metrics`), plus `migrate`, `seed-agent` and `mint-dev-token` |
+| `gateway/` | Go: everything an agent or the admin UI calls (`/v1/*`, `/mcp`, `/oauth/token`, probes, `/metrics`), plus `migrate`, `seed-agent`, `mint-dev-token` and the `conduit` CLI |
 | `ingest/` | Python worker: claim job, extract, chunk, embed, quality report, sample load, re-embed. No HTTP surface |
 | `embedder/` | Python sidecar: local leaf-ir embeddings behind an OpenAI-compatible `POST /v1/embeddings` ([ADR-009](adr/009-local-semantic-embeddings.md)) |
 | `evals/` | Python, black-box over HTTP: retrieval quality per embedding space, tenant isolation, governance, security |
 | `db/migrations/` | Plain SQL, the single owner of the schema |
 | `contracts/` | Cross-language fixtures: embedding golden vectors, and the MCP exchanges Tracebase's tests load (`contracts/mcp/`) |
+| `schemas/`, `examples/config/` | The JSON Schema for `conduit.yaml` and a complete example with a GitHub Actions workflow ([CONFIG-AS-CODE.md](CONFIG-AS-CODE.md)) |
 | `docs/adr/` | Architecture decisions |
 
 ## Run locally
@@ -30,7 +31,8 @@ pnpm auth:migrate                           # Better Auth's tables, organization
 cd ../gateway
 export GATEWAY_DB_PASSWORD=conduit-gateway-dev INGEST_DB_PASSWORD=conduit-ingest-dev WEB_DB_PASSWORD=conduit-web-dev
 go run ./cmd/migrate -logins up             # db/migrations (goose) as the owner, then the runtime logins and their grants
-CONDUIT_DEV=1 DATABASE_URL=postgres://conduit_gateway_login:conduit-gateway-dev@127.0.0.1:15433/conduit \
+CONDUIT_DEV=1 CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1 \
+  DATABASE_URL=postgres://conduit_gateway_login:conduit-gateway-dev@127.0.0.1:15433/conduit \
   go run ./cmd/gateway                      # http://localhost:8001/readyz
 
 cd ../ingest
@@ -47,8 +49,18 @@ DATABASE_URL=postgres://conduit_web_login:conduit-web-dev@127.0.0.1:15433/condui
 **`CONDUIT_DEV=1`.** Without it the gateway refuses to start unless `DATABASE_URL`,
 `REDIS_URL`, `AUTH_JWKS_URL`, `AUTH_ISSUER` and `CONDUIT_AGENT_SIGNING_KEY` are all set
 (it lists every missing one at once); `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1` counts as a
-signing key. With it, the laptop defaults apply and a throwaway agent key is not needed.
-The worker needs `CONDUIT_DEV=1` too when it runs without `DATABASE_URL` or as the owner.
+signing key. With it, the laptop defaults apply to the rest, but not to the agent
+signing key: that is always an explicit choice ([ADR-004](adr/004-human-vs-machine-auth.md)).
+Without `CONDUIT_AGENT_SIGNING_KEY` or `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1` the gateway
+logs "machine auth disabled", and `/oauth/token` and `/mcp` answer 503 (the admin API and
+the dashboard still work). `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1`, as above, makes a
+throwaway key at each start: client secrets and MCP keys keep working, agent tokens
+stop at a restart. The worker needs `CONDUIT_DEV=1` too when it runs without
+`DATABASE_URL` or as the owner.
+
+The gateway doesn't wait for the web app: it loads the web app's signing keys in the
+background, so it can start first. Until `pnpm dev` answers, signing in to the
+dashboard gets a 503 and `/readyz` shows `"signing_keys": "degraded"`; agents work.
 
 The services run as logins that own no tables, so they can't switch off the audit log's
 triggers ([DEPLOYMENT.md, Database roles](DEPLOYMENT.md#database-roles)). Order on a fresh
@@ -115,6 +127,28 @@ Re-running `seed-agent` with the same `-name` rotates that agent's secret (same 
 history); `-sample-people` adds the sample directory if the workspace has none. New
 workspaces have no sample people: `POST /v1/sample-directory`, the preset checkbox or
 Settings → Sample data adds them. `mint-dev-token` refuses without `CONDUIT_DEV=1`.
+
+### Config as code (the conduit CLI)
+
+`gateway/cmd/conduit` is the `conduit` command: it reads `conduit.yaml`, sends a JSON
+manifest to `/v1/config/plan` and `/apply`, and writes `/v1/config/export` as YAML. Guide:
+[CONFIG-AS-CODE.md](CONFIG-AS-CODE.md). Against a local gateway with a dev key:
+
+```bash
+cd gateway && go build -o /tmp/conduit ./cmd/conduit
+export CONDUIT_API_URL=http://localhost:8001
+export CONDUIT_API_KEY=$(CONDUIT_DEV=1 go run ./cmd/mint-dev-token -tenant acme | jq -r .token)
+/tmp/conduit validate -f ../examples/config/conduit.yaml
+/tmp/conduit plan -f ../examples/config/conduit.yaml
+```
+
+Its tests run in process against a fake gateway (`cli_test.go`), and `schema_test.go`
+checks every file under `examples/` against `schemas/conduit.schema.json` and the CLI,
+and that the schema lists exactly the fields the CLI reads: a new field goes in
+`file.go`, `check.go` and the schema together. The server side is `internal/manifest`
+and `internal/server/config_test.go`; `evals/tests/test_config_as_code.py` builds the CLI and drives it
+against the real gateway binary on its runtime login. Release binaries come from `release.yml` on `v*`
+tags (`-ldflags "-X main.version=..."`).
 
 ### Uploads in an S3-compatible bucket (optional)
 

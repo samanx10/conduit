@@ -105,9 +105,14 @@ export function toggleGroup(raw: string, slug: string): string {
   return next.join(", ");
 }
 
-/** The groups that name no group of the workspace, in the order given. */
-export function unknownGroups(groups: readonly string[], known: readonly string[]): string[] {
-  return groups.filter((g) => !known.includes(g));
+/**
+ * The groups that name no group of the workspace, in the order given. `kept`
+ * are groups the agent already has: an edit may leave them as they are even
+ * when the workspace has no such group (a config file can set groups the
+ * dashboard has not created), so only groups being added are checked.
+ */
+export function unknownGroups(groups: readonly string[], known: readonly string[], kept: readonly string[] = []): string[] {
+  return groups.filter((g) => !known.includes(g) && !kept.includes(g));
 }
 
 /** Tools that act on the fictional sample company's data (CPR-16). */

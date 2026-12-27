@@ -1,0 +1,204 @@
+# Conduit config as code in GitHub Actions (docs/CONFIG-AS-CODE.md).
+# Copy this file to .github/workflows/conduit.yml in the repository that holds
+# conduit.yaml.
+#
+#   Pull request -> conduit plan, posted as the job summary. The check fails
+#                   when the file is invalid or the gateway refuses it.
+#   Push to main -> conduit apply --yes, in the "conduit" environment, so you
+#                   can require a reviewer or limit it to main in Settings >
+#                   Environments.
+#
+# Settings > Secrets and variables > Actions:
+#   variable CONDUIT_API_URL     the gateway, e.g. https://api.conduit.example
+#   secret   CONDUIT_READ_KEY    a read API key (Settings > API keys), for plan
+#   secret   CONDUIT_ADMIN_KEY   an admin API key, for apply (put it on the
+#                                "conduit" environment, not the repository)
+#   secret   CONDUIT_SECRETS_TOKEN  optional: a fine-grained token with
+#                                "Secrets: write" on this repository. With it,
+#                                new agents' credentials are stored as Actions
+#                                secrets; without it they are discarded (rotate
+#                                the agent's secret in the dashboard to get one).
+#
+# Pull requests from forks get no secrets, so their plan step fails: run plan
+# for them by hand, or only accept changes to conduit.yaml from branches.
+#
+# The CLI is built from source at CONDUIT_CLI_COMMIT (below) with go install,
+# which checks the module against the Go checksum database; no release is
+# needed. Once github.com/samanx10/conduit publishes v* releases you can
+# install a release binary instead, checked against its SHA256SUMS: replace
+# the three install steps of each job with
+#
+#   - name: install conduit
+#     shell: bash
+#     working-directory: ${{ runner.temp }}
+#     env:
+#       CONDUIT_CLI_VERSION: v1.2.3   # a release tag, pinned
+#     run: |
+#       base="https://github.com/samanx10/conduit/releases/download/${CONDUIT_CLI_VERSION}"
+#       curl -fsSLO "$base/conduit_linux_amd64.tar.gz"
+#       curl -fsSL "$base/SHA256SUMS" | grep ' conduit_linux_amd64.tar.gz$' | sha256sum -c -
+#       tar -xzf conduit_linux_amd64.tar.gz conduit
+#       sudo install -m 0755 conduit /usr/local/bin/conduit
+#       conduit version
+
+name: conduit
+
+on:
+  pull_request:
+    paths: [conduit.yaml, "descriptions/**", .github/workflows/conduit.yml]
+  push:
+    branches: [main]
+    paths: [conduit.yaml, "descriptions/**", .github/workflows/conduit.yml]
+
+permissions:
+  contents: read
+
+env:
+  CONDUIT_API_URL: ${{ vars.CONDUIT_API_URL }}
+  # The commit of github.com/samanx10/conduit to build the CLI from: the full
+  # 40-character sha of the gateway you apply to (on a VPS, the sha in its
+  # IMAGE_TAG=sha-<sha>), so the CLI and the gateway agree on the file format.
+  # Keep it pinned, never a branch: the apply job runs the CLI with an admin
+  # key, so upgrade on purpose, in a reviewed change to this file.
+  CONDUIT_CLI_COMMIT: set-to-the-full-commit-sha-your-gateway-runs
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # The Go version the pinned commit needs comes from its own go.mod.
+      - name: pin the conduit CLI
+        shell: bash
+        run: |
+          if [[ ! "$CONDUIT_CLI_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Set CONDUIT_CLI_COMMIT in this workflow to the full commit sha (40 hex characters) of the Conduit gateway you apply to."
+            exit 1
+          fi
+          curl -fsSL "https://raw.githubusercontent.com/samanx10/conduit/${CONDUIT_CLI_COMMIT}/gateway/go.mod" -o "$RUNNER_TEMP/conduit-go.mod"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ runner.temp }}/conduit-go.mod
+          cache: false
+      - name: install conduit
+        run: |
+          go install "github.com/samanx10/conduit/gateway/cmd/conduit@${CONDUIT_CLI_COMMIT}"
+          conduit version
+      - name: validate
+        run: conduit validate
+      - name: plan
+        shell: bash
+        env:
+          CONDUIT_API_KEY: ${{ secrets.CONDUIT_READ_KEY }}
+        run: |
+          set +e
+          conduit plan --detailed-exitcode > plan.txt 2> plan.err
+          code=$?
+          set -e
+          cat plan.txt plan.err
+          {
+            echo "### Conduit plan"
+            echo
+            case "$code" in
+              0) echo "No changes: the workspace already matches conduit.yaml." ;;
+              3) echo "Merging applies these changes:" ;;
+              *) echo "The plan failed (exit $code):" ;;
+            esac
+            echo
+            echo '```'
+            cat plan.txt plan.err
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 0: nothing to change, 3: changes to apply on merge. Anything else
+          # (1 an error, 2 an invalid file) fails the check.
+          [ "$code" -eq 0 ] || [ "$code" -eq 3 ]
+
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: conduit
+    # One apply at a time, never cancelled halfway through a queue.
+    concurrency:
+      group: conduit-apply
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      # The Go version the pinned commit needs comes from its own go.mod.
+      - name: pin the conduit CLI
+        shell: bash
+        run: |
+          if [[ ! "$CONDUIT_CLI_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Set CONDUIT_CLI_COMMIT in this workflow to the full commit sha (40 hex characters) of the Conduit gateway you apply to."
+            exit 1
+          fi
+          curl -fsSL "https://raw.githubusercontent.com/samanx10/conduit/${CONDUIT_CLI_COMMIT}/gateway/go.mod" -o "$RUNNER_TEMP/conduit-go.mod"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ runner.temp }}/conduit-go.mod
+          cache: false
+      - name: install conduit
+        run: |
+          go install "github.com/samanx10/conduit/gateway/cmd/conduit@${CONDUIT_CLI_COMMIT}"
+          conduit version
+      # New agents' secrets go to a file only this job can read, never to
+      # the log (off a terminal, apply refuses to print them). The next step
+      # stores or discards them; the last deletes the file.
+      - name: apply
+        shell: bash
+        env:
+          CONDUIT_API_KEY: ${{ secrets.CONDUIT_ADMIN_KEY }}
+        run: |
+          set +e
+          conduit apply --yes --credentials-out "$RUNNER_TEMP/conduit-credentials.json" > apply.txt 2> apply.err
+          code=$?
+          set -e
+          cat apply.txt apply.err
+          {
+            echo "### Conduit apply"
+            echo
+            [ "$code" -eq 0 ] || echo "The apply failed (exit $code):"
+            echo
+            echo '```'
+            cat apply.txt apply.err
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A failed apply fails the job: the workspace may not match the file.
+          exit "$code"
+      - name: store new agents' credentials
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CONDUIT_SECRETS_TOKEN }}
+        run: |
+          creds="$RUNNER_TEMP/conduit-credentials.json"
+          [ -s "$creds" ] || exit 0
+          # Mask every secret before anything could print one.
+          jq -r '.[] | .client_secret, (.mcp_key // empty)' "$creds" | while read -r s; do echo "::add-mask::$s"; done
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::conduit apply created agents: $(jq -r 'keys | join(", ")' "$creds"). No CONDUIT_SECRETS_TOKEN is set, so their secrets were not kept. Rotate each one's secret in the dashboard to get a new one."
+            exit 0
+          fi
+          for key in $(jq -r 'keys[]' "$creds"); do
+            prefix="CONDUIT_$(printf %s "$key" | tr 'a-z-' 'A-Z_')"
+            jq -r --arg k "$key" '.[$k].client_id' "$creds" | gh secret set "${prefix}_CLIENT_ID" --repo "$GITHUB_REPOSITORY"
+            jq -r --arg k "$key" '.[$k].client_secret' "$creds" | gh secret set "${prefix}_CLIENT_SECRET" --repo "$GITHUB_REPOSITORY"
+            if [ "$(jq -r --arg k "$key" '.[$k].mcp_key // empty' "$creds")" != "" ]; then
+              jq -r --arg k "$key" '.[$k].mcp_key' "$creds" | gh secret set "${prefix}_MCP_KEY" --repo "$GITHUB_REPOSITORY"
+            fi
+            echo "Stored ${prefix}_CLIENT_ID and ${prefix}_CLIENT_SECRET."
+          done
+      - name: delete the credentials file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/conduit-credentials.json"
+
+  # Optional: a nightly drift check. Exit 3 means someone changed a managed
+  # agent or policy in the dashboard since the last apply. Uncomment to use.
+  # drift:
+  #   if: github.event_name == 'schedule'
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v5
+  #     - (the three install steps above)
+  #     - env: {CONDUIT_API_KEY: "${{ secrets.CONDUIT_READ_KEY }}"}
+  #       run: conduit plan --detailed-exitcode
+  # (and add `schedule: [{cron: "0 6 * * *"}]` under `on:`)

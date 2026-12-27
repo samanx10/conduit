@@ -73,7 +73,10 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
-	keys, err := auth.NewRemoteKeySet(ctx, cfg.AuthJWKSURL)
+	// The web app's keys load in the background: the gateway starts and
+	// serves agents even while the web app is down (people's requests answer
+	// 503 until the keys load, and /readyz says so).
+	keys, err := auth.NewRemoteKeySet(ctx, cfg.AuthJWKSURL, log)
 	if err != nil {
 		return fmt.Errorf("jwks: %w", err)
 	}

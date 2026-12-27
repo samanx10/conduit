@@ -156,10 +156,12 @@ func TestReadyzDegradedStaysReady(t *testing.T) {
 	}
 }
 
+// Without the web app's signing keys the gateway stays ready, and says so:
+// agents and API keys don't need them (people's requests answer 503).
 func TestReadyzWithoutSigningKeys(t *testing.T) {
 	url := probeServer(t, keySet(t, false), nil)
 	resp, body, raw := get(t, url+"/readyz", nil)
-	if checks, _ := body["checks"].(map[string]any); resp.StatusCode != 503 || checks["signing_keys"] != "failing" {
+	if checks, _ := body["checks"].(map[string]any); resp.StatusCode != 200 || body["status"] != "ok" || checks["signing_keys"] != "degraded" {
 		t.Fatalf("readyz with an empty key set: %d %s", resp.StatusCode, raw)
 	}
 }

@@ -1,6 +1,7 @@
 import "server-only";
 
 import { type ApiResult, apiGet } from "@/lib/api";
+import type { Managed } from "@/lib/config-as-code";
 import {
   type ApprovalsFilters,
   type ApprovalsView,
@@ -81,6 +82,8 @@ export type Policy = {
   require_distinct_from_creator: boolean;
   updated_by: string;
   updated_at: string;
+  /** Set when a file manages the rule (config as code), with what drifted since its last apply. */
+  managed: Managed | null;
 };
 
 export function listPolicies(): Promise<ApiResult<{ policies: Policy[] }>> {

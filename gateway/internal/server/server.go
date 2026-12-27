@@ -76,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerWorkspace(rt)
 	s.registerOversight(rt)
 	s.registerEmbeddings(rt)
+	s.registerConfig(rt)
 	s.routes = rt.rules
 	// Outside in: CORS answers preflights, every request gets an id, the
 	// request line is logged (with what handlers learned about it), and a
@@ -84,6 +85,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 type principalKey struct{}
+
+// KeysUnavailableDetail is the 503 a person's request gets while the web
+// app's signing keys are not loaded. API keys and agents are not affected.
+const KeysUnavailableDetail = "The gateway can't check sign-ins yet: it hasn't loaded the web app's signing keys. Try again in a minute."
 
 // requireHuman is pipeline stages 1 and 2 for the admin API: verify the
 // credential, then hand the handler a principal whose tenant it must use
@@ -103,8 +108,11 @@ func (s *Server) requireHuman(next func(http.ResponseWriter, *http.Request, auth
 		principal, err := s.verifier.Verify(r.Context(), token)
 		if err != nil {
 			if errors.Is(err, auth.ErrKeysUnavailable) {
+				// The web app's keys haven't loaded (it is down, or the
+				// gateway started before it): nothing unverified passes.
 				s.log.ErrorContext(r.Context(), "jwks unavailable", "error", err)
-				writeJSON(w, http.StatusServiceUnavailable, errorBody("Key set unavailable"))
+				w.Header().Set("Retry-After", "30")
+				writeJSON(w, http.StatusServiceUnavailable, errorBody(KeysUnavailableDetail))
 				return
 			}
 			unauthorized(w, "Invalid token")

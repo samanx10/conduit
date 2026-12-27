@@ -60,6 +60,7 @@ func (s *Server) connectURLs() connect.URLs {
 func (s *Server) registerAgents(rt *router) {
 	rt.handle("GET /v1/presets", auth.RoleDemo, s.withTenant(s.listPresets))
 	rt.handle("POST /v1/agents", auth.RoleAdmin, s.withTenant(s.createAgent))
+	rt.handle("GET /v1/agents/{id}", auth.RoleDemo, s.withTenant(s.getAgent))
 	rt.handle("PATCH /v1/agents/{id}", auth.RoleAdmin, s.withTenant(s.updateAgent))
 	rt.handle("POST /v1/agents/{id}/rotate-secret", auth.RoleAdmin, s.withTenant(s.rotateSecret))
 	rt.handle("PUT /v1/agents/{id}/grants", auth.RoleAdmin, s.withTenant(s.setGrants))
@@ -508,6 +509,16 @@ func (s *Server) agentOf(ctx context.Context, tenant, id string) (store.Agent, e
 		}
 	}
 	return store.Agent{}, store.ErrNotFound
+}
+
+// getAgent is GET /v1/agents/{id}: one agent as GET /v1/agents lists it,
+// with its marker and drift when a file manages it (ADR-011).
+func (s *Server) getAgent(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	agent, err := s.agentOf(r.Context(), p.Tenant, r.PathValue("id"))
+	if !s.agentWriteError(w, err, p, "read agent") {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agent": agent})
 }
 
 // agentConnect is GET /v1/agents/{id}/connect: the URLs and snippets with

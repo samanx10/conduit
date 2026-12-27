@@ -63,7 +63,7 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 		log.Warn("DEV: using an ephemeral agent signing key; agent tokens stop working on restart",
 			"flag", "CONDUIT_DEV_EPHEMERAL_AGENT_KEY")
 	default:
-		log.Warn("machine auth disabled: set CONDUIT_AGENT_SIGNING_KEY; /oauth/token and /mcp answer 503")
+		log.Warn("machine auth disabled: set CONDUIT_AGENT_SIGNING_KEY (or, on a laptop, CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1); /oauth/token and /mcp answer 503")
 		return gov, func() {}, nil
 	}
 

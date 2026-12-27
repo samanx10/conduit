@@ -317,9 +317,10 @@ services:
         condition: service_healthy
       embedder:
         condition: service_started
-      # It fetches the web app's JWKS at startup and backs off after a failure.
+      # Started is enough: it loads the web app's keys in the background and
+      # serves agents meanwhile (people's requests answer 503 until then).
       web:
-        condition: service_healthy
+        condition: service_started
     deploy:
       resources:
         limits:

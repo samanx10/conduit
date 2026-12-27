@@ -38,12 +38,12 @@ var expectedGrants = map[string]relGrants{
 	"admin_events":        {grants: map[string]string{"conduit_gateway": "INSERT SELECT", "conduit_web": "INSERT"}},
 	"admin_events_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE", "conduit_web": "USAGE"}},
 	"agent_mcp_keys":      {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_used_at,revoked_at)"}},
-	"agents": {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(description,groups,last_call_at,last_token_at," +
-		"name,prev_secret_expires_at,prev_secret_hash,revoked_at,secret_hash,secret_hash_alg,secret_rotated_at)"}},
+	"agents": {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(config_key,description,groups,last_call_at,last_token_at," +
+		"managed_by,name,prev_secret_expires_at,prev_secret_hash,revoked_at,secret_hash,secret_hash_alg,secret_rotated_at)"}},
 	"audit_events":        {grants: map[string]string{"conduit_gateway": "INSERT SELECT"}},
 	"audit_events_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
 	"approval_policies": {grants: map[string]string{
-		"conduit_gateway": "DELETE INSERT SELECT UPDATE(mode,require_distinct_from_creator,ttl_seconds,updated_at,updated_by)",
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(managed_by,mode,require_distinct_from_creator,ttl_seconds,updated_at,updated_by)",
 	}},
 	"audit_poll_counts":    {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_at,repeats)"}},
 	"audit_prunes":         {grants: map[string]string{"conduit_gateway": "SELECT"}},

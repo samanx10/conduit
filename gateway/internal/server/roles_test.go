@@ -119,6 +119,15 @@ var wantRoles = map[string]auth.Role{
 	"GET /v1/audit/export":                           auth.RoleMember,
 	"GET /v1/settings/retention":                     auth.RoleDemo,
 	"PUT /v1/settings/retention":                     auth.RoleOwner,
+
+	// Config as code (Phase 10, routes_config.go): plan and export read,
+	// apply and "stop managing" change agents and policies.
+	"GET /v1/agents/{id}":              auth.RoleDemo,
+	"POST /v1/config/plan":             auth.RoleDemo,
+	"POST /v1/config/apply":            auth.RoleAdmin,
+	"GET /v1/config/export":            auth.RoleDemo,
+	"DELETE /v1/agents/{id}/managed":   auth.RoleAdmin,
+	"DELETE /v1/policies/{id}/managed": auth.RoleAdmin,
 }
 
 // The table is read from the mux the gateway really builds, not from a list

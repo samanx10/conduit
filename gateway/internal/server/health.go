@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -14,11 +15,15 @@ import (
 
 // Probes. /livez says the process is up and serving HTTP: restart it if not.
 // /readyz says it can serve a request end to end: Postgres answers, Redis
-// answers (rate limits fail closed without it), the web app's signing keys
-// are loaded, and whatever else was added with AddReadyCheck (the embedder,
-// when it is a service of its own). A load balancer sends traffic only while
-// /readyz is 200. /healthz is /readyz, for the probes and scripts that
-// already use it.
+// answers (rate limits fail closed without it), and whatever else was added
+// with AddReadyCheck (the embedder, when it is a service of its own). A load
+// balancer sends traffic only while /readyz is 200. /healthz is /readyz, for
+// the probes and scripts that already use it.
+//
+// The web app's signing keys are reported ("signing_keys") but only as
+// degraded when missing: agents (/mcp, /oauth/token) and API keys don't need
+// them, so a web app that is down must not take the gateway out of service.
+// People's requests answer 503 until the keys load.
 
 // ReadyCheck reports whether one dependency can serve traffic; nil is ready.
 // It gets a context that ends after readyTimeout. An error that wraps
@@ -76,7 +81,12 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 
 	checks := []namedCheck{{"database", s.store.Ping}}
 	if s.verifier != nil {
-		checks = append(checks, namedCheck{"signing_keys", s.verifier.Ready})
+		checks = append(checks, namedCheck{"signing_keys", func(ctx context.Context) error {
+			if err := s.verifier.Ready(ctx); err != nil {
+				return fmt.Errorf("%w: %w", ErrDegraded, err)
+			}
+			return nil
+		}})
 	}
 	checks = append(checks, s.ready...)
 

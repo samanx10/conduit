@@ -2,8 +2,10 @@ package approvals
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -42,6 +44,45 @@ type Policy struct {
 	RequireDistinct bool      `json:"require_distinct_from_creator"`
 	UpdatedBy       string    `json:"updated_by"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	// Marker is set when a file manages the policy (ADR-011); Managed is
+	// what the API shows of it, drift included, null otherwise.
+	Marker  *store.Marker  `json:"-"`
+	Managed *store.Managed `json:"managed"`
+}
+
+// PolicySpec is a policy in config as code's canonical form. Agent is the
+// agent's key in the file, nil for every agent. Tool and agent are the
+// policy's identity; drift compares the rest (PolicySpecFields).
+type PolicySpec struct {
+	Tool            string  `json:"tool"`
+	Agent           *string `json:"agent"`
+	Mode            string  `json:"mode"`
+	TTLSeconds      *int    `json:"ttl_seconds"`
+	RequireDistinct bool    `json:"require_distinct_from_creator"`
+}
+
+// PolicySpecFields are the fields a policy's drift and plan compare, in order.
+var PolicySpecFields = []string{"mode", "ttl_seconds", "require_distinct_from_creator"}
+
+// Diff names the fields where s and other differ, in PolicySpecFields order.
+func (s PolicySpec) Diff(other PolicySpec) []string {
+	out := []string{}
+	if s.Mode != other.Mode {
+		out = append(out, "mode")
+	}
+	if (s.TTLSeconds == nil) != (other.TTLSeconds == nil) || (s.TTLSeconds != nil && *s.TTLSeconds != *other.TTLSeconds) {
+		out = append(out, "ttl_seconds")
+	}
+	if s.RequireDistinct != other.RequireDistinct {
+		out = append(out, "require_distinct_from_creator")
+	}
+	return out
+}
+
+// Spec is the policy's current settings in canonical form, with agent as the
+// key its agent has in the file (nil for every agent).
+func (pol Policy) Spec(agent *string) PolicySpec {
+	return PolicySpec{Tool: pol.Tool, Agent: agent, Mode: pol.Mode, TTLSeconds: pol.TTLSeconds, RequireDistinct: pol.RequireDistinct}
 }
 
 // PolicyInput is a policy to set. AgentID "" means every agent.
@@ -180,15 +221,30 @@ func (p *Policies) RequireDistinct(ctx context.Context, tenant, tool, agentID st
 }
 
 const policyColumns = `p.id::text, p.tool_name, p.agent_id::text, a.name, p.mode, p.ttl_seconds,
-	p.require_distinct_from_creator, p.updated_by, p.updated_at`
+	p.require_distinct_from_creator, p.updated_by, p.updated_at, p.managed_by`
 
 const policyFrom = ` FROM approval_policies p LEFT JOIN agents a ON a.id = p.agent_id AND a.tenant_id = p.tenant_id`
 
 func scanPolicy(row pgx.Row) (Policy, error) {
 	var pol Policy
+	var marker []byte
 	err := row.Scan(&pol.ID, &pol.Tool, &pol.AgentID, &pol.AgentName, &pol.Mode, &pol.TTLSeconds,
-		&pol.RequireDistinct, &pol.UpdatedBy, &pol.UpdatedAt)
-	return pol, err
+		&pol.RequireDistinct, &pol.UpdatedBy, &pol.UpdatedAt, &marker)
+	if err != nil {
+		return pol, err
+	}
+	m, err := store.ParseMarker(marker)
+	if err != nil || m == nil {
+		return pol, err
+	}
+	pol.Marker = m
+	var applied PolicySpec
+	if json.Unmarshal(m.Spec, &applied) != nil {
+		pol.Managed = m.View(slices.Clone(PolicySpecFields))
+		return pol, nil
+	}
+	pol.Managed = m.View(pol.Spec(applied.Agent).Diff(applied))
+	return pol, nil
 }
 
 // List returns the tenant's policies, by tool, the every-agent row first.
@@ -196,12 +252,56 @@ func (p *Policies) List(ctx context.Context, tenant string) ([]Policy, error) {
 	if tenant == "" {
 		return nil, store.ErrNoTenant
 	}
-	rows, err := p.pool.Query(ctx, `SELECT `+policyColumns+policyFrom+` WHERE p.tenant_id = $1
+	return listPolicies(ctx, p.pool, tenant)
+}
+
+// ListIn is List through q, inside a config apply's transaction. It locks
+// nothing; the apply locks the rows it changes with LockTx.
+func (p *Policies) ListIn(ctx context.Context, q store.Querier, tenant string) ([]Policy, error) {
+	if tenant == "" {
+		return nil, store.ErrNoTenant
+	}
+	return listPolicies(ctx, q, tenant)
+}
+
+// LockTx locks the tenant's policies with these ids FOR UPDATE, in id order,
+// until tx ends (a config apply, before it changes them).
+func (p *Policies) LockTx(ctx context.Context, tx pgx.Tx, tenant string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM approval_policies WHERE tenant_id = $1 AND id = ANY($2::uuid[])
+		ORDER BY id FOR UPDATE`, tenant, ids); err != nil {
+		return fmt.Errorf("lock policies: %w", err)
+	}
+	return nil
+}
+
+func listPolicies(ctx context.Context, q store.Querier, tenant string) ([]Policy, error) {
+	rows, err := q.Query(ctx, `SELECT `+policyColumns+policyFrom+` WHERE p.tenant_id = $1
 		ORDER BY p.tool_name, p.agent_id IS NOT NULL, a.name, p.created_at`, tenant)
 	if err != nil {
 		return nil, fmt.Errorf("list policies: %w", err)
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Policy, error) { return scanPolicy(r) })
+}
+
+// CheckPolicy is Put's validation of a policy's settings, for callers that
+// check before they write (a config plan).
+func CheckPolicy(in PolicyInput) error {
+	switch in.Mode {
+	case pipeline.PolicyAllow, pipeline.PolicyDeny:
+		if in.TTLSeconds != nil || in.RequireDistinct {
+			return fmt.Errorf("%w: a TTL and a second approver only apply to mode hold", ErrBadPolicy)
+		}
+	case pipeline.PolicyHold:
+		if in.TTLSeconds != nil && (*in.TTLSeconds < 60 || *in.TTLSeconds > 30*24*3600) {
+			return fmt.Errorf("%w: ttl_seconds must be between 60 and 2592000", ErrBadPolicy)
+		}
+	default:
+		return fmt.Errorf("%w: mode must be allow, hold or deny", ErrBadPolicy)
+	}
+	return nil
 }
 
 // Put sets the policy for (tool, agent), creating or replacing it, and logs
@@ -210,17 +310,33 @@ func (p *Policies) Put(ctx context.Context, tenant string, in PolicyInput, by ad
 	if tenant == "" {
 		return Policy{}, store.ErrNoTenant
 	}
-	switch in.Mode {
-	case pipeline.PolicyAllow, pipeline.PolicyDeny:
-		if in.TTLSeconds != nil || in.RequireDistinct {
-			return Policy{}, fmt.Errorf("%w: a TTL and a second approver only apply to mode hold", ErrBadPolicy)
-		}
-	case pipeline.PolicyHold:
-		if in.TTLSeconds != nil && (*in.TTLSeconds < 60 || *in.TTLSeconds > 30*24*3600) {
-			return Policy{}, fmt.Errorf("%w: ttl_seconds must be between 60 and 2592000", ErrBadPolicy)
-		}
-	default:
-		return Policy{}, fmt.Errorf("%w: mode must be allow, hold or deny", ErrBadPolicy)
+	if err := CheckPolicy(in); err != nil {
+		return Policy{}, err
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return Policy{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	pol, err := p.PutTx(ctx, tx, tenant, in, by)
+	if err != nil {
+		return Policy{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Policy{}, err
+	}
+	p.Invalidate(tenant)
+	return pol, nil
+}
+
+// PutTx is Put inside the caller's transaction. The caller invalidates the
+// cache (Invalidate) once it commits.
+func (p *Policies) PutTx(ctx context.Context, tx pgx.Tx, tenant string, in PolicyInput, by adminlog.Actor) (Policy, error) {
+	if tenant == "" {
+		return Policy{}, store.ErrNoTenant
+	}
+	if err := CheckPolicy(in); err != nil {
+		return Policy{}, err
 	}
 	var agent any
 	if in.AgentID != "" {
@@ -229,11 +345,6 @@ func (p *Policies) Put(ctx context.Context, tenant string, in PolicyInput, by ad
 		}
 		agent = in.AgentID
 	}
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return Policy{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 	if agent != nil {
 		var ok bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE id = $1::uuid AND tenant_id = $2)`,
@@ -248,7 +359,7 @@ func (p *Policies) Put(ctx context.Context, tenant string, in PolicyInput, by ad
 		return Policy{}, err
 	}
 	var id string
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		INSERT INTO approval_policies (tenant_id, tool_name, agent_id, mode, ttl_seconds, require_distinct_from_creator, updated_by)
 		VALUES ($1, $2, $3::uuid, $4, $5, $6, $7)
 		ON CONFLICT (tenant_id, tool_name, agent_id) DO UPDATE SET
@@ -268,15 +379,7 @@ func (p *Policies) Put(ctx context.Context, tenant string, in PolicyInput, by ad
 	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.PolicySet, adminlog.TargetPolicy, id, detail)); err != nil {
 		return Policy{}, err
 	}
-	pol, err := scanPolicy(tx.QueryRow(ctx, `SELECT `+policyColumns+policyFrom+` WHERE p.id = $1::uuid`, id))
-	if err != nil {
-		return Policy{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return Policy{}, err
-	}
-	p.Invalidate(tenant)
-	return pol, nil
+	return scanPolicy(tx.QueryRow(ctx, `SELECT `+policyColumns+policyFrom+` WHERE p.id = $1::uuid`, id))
 }
 
 // Delete removes a policy: the tool's risk decides again. Logged as
@@ -293,9 +396,25 @@ func (p *Policies) Delete(ctx context.Context, tenant, id string, by adminlog.Ac
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := p.DeleteTx(ctx, tx, tenant, id, by); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	p.Invalidate(tenant)
+	return nil
+}
+
+// DeleteTx is Delete inside the caller's transaction. The caller invalidates
+// the cache once it commits.
+func (p *Policies) DeleteTx(ctx context.Context, tx pgx.Tx, tenant, id string, by adminlog.Actor) error {
+	if !ValidID(id) {
+		return store.ErrNotFound
+	}
 	var tool string
 	var agent *string
-	err = tx.QueryRow(ctx, `DELETE FROM approval_policies WHERE id = $1::uuid AND tenant_id = $2
+	err := tx.QueryRow(ctx, `DELETE FROM approval_policies WHERE id = $1::uuid AND tenant_id = $2
 		RETURNING tool_name, agent_id::text`, id, tenant).Scan(&tool, &agent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.ErrNotFound
@@ -307,14 +426,70 @@ func (p *Policies) Delete(ctx context.Context, tenant, id string, by adminlog.Ac
 	if agent != nil {
 		detail["agent_id"] = *agent
 	}
-	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.PolicySet, adminlog.TargetPolicy, id, detail)); err != nil {
-		return err
+	return adminlog.Record(ctx, tx, by.For(tenant, adminlog.PolicySet, adminlog.TargetPolicy, id, detail))
+}
+
+// MarkTx makes a policy managed in code with marker m. No admin event of its
+// own: the change it belongs to has one, and the apply writes config.apply.
+func (p *Policies) MarkTx(ctx context.Context, tx pgx.Tx, tenant, id string, m store.Marker) error {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("mark policy: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE approval_policies SET managed_by = $3 WHERE id = $2::uuid AND tenant_id = $1`,
+		tenant, id, raw)
+	if err != nil {
+		return fmt.Errorf("mark policy: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// Unmanage clears a policy's marker ("Stop managing in code") and writes
+// policy.unmanage. store.ErrNotManaged when there is none.
+func (p *Policies) Unmanage(ctx context.Context, tenant, id string, by adminlog.Actor) (Policy, error) {
+	if tenant == "" {
+		return Policy{}, store.ErrNoTenant
+	}
+	if !ValidID(id) {
+		return Policy{}, store.ErrNotFound
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return Policy{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	before, err := scanPolicy(tx.QueryRow(ctx, `SELECT `+policyColumns+policyFrom+`
+		WHERE p.id = $1::uuid AND p.tenant_id = $2 FOR UPDATE OF p`, id, tenant))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Policy{}, store.ErrNotFound
+	}
+	if err != nil {
+		return Policy{}, fmt.Errorf("unmanage policy: %w", err)
+	}
+	if before.Marker == nil {
+		return Policy{}, store.ErrNotManaged
+	}
+	if _, err := tx.Exec(ctx, `UPDATE approval_policies SET managed_by = NULL WHERE id = $1::uuid`, id); err != nil {
+		return Policy{}, fmt.Errorf("unmanage policy: %w", err)
+	}
+	detail := map[string]any{"tool": before.Tool, "key": before.Marker.Key}
+	if before.AgentID != nil {
+		detail["agent_id"] = *before.AgentID
+	}
+	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.PolicyUnmanage, adminlog.TargetPolicy, id, detail)); err != nil {
+		return Policy{}, err
+	}
+	pol, err := scanPolicy(tx.QueryRow(ctx, `SELECT `+policyColumns+policyFrom+` WHERE p.id = $1::uuid`, id))
+	if err != nil {
+		return Policy{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return Policy{}, err
 	}
-	p.Invalidate(tenant)
-	return nil
+	return pol, nil
 }
 
 var _ pipeline.PolicySource = (*Service)(nil)

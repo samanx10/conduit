@@ -18,6 +18,7 @@ export const site = {
     docs: `${githubRepo}#readme`,
     readme: `${githubRepo}#readme`,
     adrs: `${githubRepo}/tree/main/docs/adr`,
+    configAsCode: `${githubRepo}/blob/main/docs/CONFIG-AS-CODE.md`,
     contact: "mailto:conduit@samanp.xyz", // TODO(user): confirm this mailbox exists.
   },
   author: { name: "Saman Pandey", url: "https://github.com/samanx10" },

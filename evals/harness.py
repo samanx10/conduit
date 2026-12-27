@@ -258,9 +258,13 @@ def _wait_until_healthy(base_url: str, process: subprocess.Popen, timeout: float
         if process.poll() is not None:
             raise RuntimeError(f"gateway exited with code {process.returncode}")
         try:
-            if httpx.get(f"{base_url}/healthz", timeout=2.0).status_code == 200:
+            # Ready, and the JWKS served above loaded: the gateway starts
+            # without the web app's keys and loads them in the background, so
+            # a 200 alone could still answer a suite's first human request 503.
+            resp = httpx.get(f"{base_url}/healthz", timeout=2.0)
+            if resp.status_code == 200 and resp.json()["checks"].get("signing_keys") == "ok":
                 return
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError, KeyError):
             pass
         time.sleep(0.3)
     process.kill()

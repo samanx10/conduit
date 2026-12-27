@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/samanx10/conduit/main/schemas/conduit.schema.json",
+  "title": "conduit.yaml",
+  "description": "A Conduit workspace's agents and approval policies, kept in your repository and applied with the conduit CLI (validate, plan, apply, export). The gateway checks the file again with the dashboard's own rules. Guide: https://github.com/samanx10/conduit/blob/main/docs/CONFIG-AS-CODE.md",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {
+      "description": "The file format's version. Always 1.",
+      "const": 1
+    },
+    "agents": {
+      "description": "Agents by key. The key is how the file finds an agent again on the next apply; renaming the key creates a new agent. An agent made in the dashboard with the same name (or the id adopt names) is adopted instead of duplicated. At most 100.",
+      "type": "object",
+      "maxProperties": 100,
+      "propertyNames": {
+        "description": "An agent key: 1 to 63 lowercase letters, digits and dashes, starting with a letter or digit.",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+      },
+      "additionalProperties": { "$ref": "#/$defs/agent" }
+    },
+    "policies": {
+      "description": "Approval policies: allow, hold or deny a tool for every agent or for one. A tool and agent pair appears at most once. Without a policy, the tool's own risk decides (high-risk tools are held). At most 500.",
+      "type": "array",
+      "maxItems": 500,
+      "items": { "$ref": "#/$defs/policy" }
+    }
+  },
+  "$defs": {
+    "toolName": {
+      "description": "A tool name, like search_documents.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,62}$",
+      "examples": ["search_documents", "get_passage", "lookup_user", "reset_password"]
+    },
+    "oneLine": {
+      "type": "string",
+      "pattern": "^[^\\x00-\\x1f\\x7f]*\\S[^\\x00-\\x1f\\x7f]*$"
+    },
+    "agent": {
+      "description": "One agent. It needs grants, or a preset to take its grants from.",
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [{ "required": ["grants"] }, { "required": ["preset"] }],
+      "not": { "required": ["description", "description_file"] },
+      "properties": {
+        "adopt": {
+          "description": "The id of an agent made in the dashboard (not revoked, not managed in code) that this key takes over, when several share its name and the name can't say which. conduit export writes it for those. Once this key manages the agent it does nothing, also after that agent is revoked, and you can remove it.",
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "examples": ["3f2b8c1e-5d4a-4c2b-9e7f-0a1b2c3d4e5f"]
+        },
+        "name": {
+          "description": "The name shown in the dashboard and the audit log. Defaults to the key. 1 to 80 characters on one line.",
+          "$ref": "#/$defs/oneLine",
+          "maxLength": 80
+        },
+        "description": {
+          "description": "What the agent is for, shown on its page. At most 500 characters. Use description_file for longer text kept in its own file.",
+          "type": "string",
+          "maxLength": 500
+        },
+        "description_file": {
+          "description": "A file with the description, relative to this file's directory and inside it (no .. out of it), like ./descriptions/triage-bot.md. The CLI reads it; at most 500 characters.",
+          "type": "string",
+          "minLength": 1,
+          "not": { "pattern": "^(/|\\\\|~|[A-Za-z]:)" }
+        },
+        "grants": {
+          "description": "The tools the agent may call: exactly this set, so a tool missing here is taken away on apply. An empty list grants nothing. Overrides preset's grants.",
+          "type": "array",
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/toolName" }
+        },
+        "preset": {
+          "description": "A preset that fills grants when grants is not set, as in the dashboard's New agent dialog. The gateway lists its presets at GET /v1/presets.",
+          "type": "string",
+          "minLength": 1,
+          "examples": ["knowledge-reader", "support-triage", "helpdesk-with-approval", "tracebase", "custom"]
+        },
+        "groups": {
+          "description": "Groups (teams) the agent belongs to: it reads documents restricted to these groups. At most 20.",
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "description": "A group's slug, as in Settings > Groups.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "sample_people": {
+          "description": "When the agent is created, also add the sample company's people (for lookup_user and reset_password) if the workspace has none. Ignored for an agent that exists.",
+          "type": "boolean"
+        },
+        "mcp_key": {
+          "description": "When the agent is created, also make an MCP key for clients that can't use client credentials. Shown once in the apply output. Ignored for an agent that exists. Use {} for the defaults.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "days": {
+              "description": "How long the key lasts: 1 to 365 days. Defaults to the gateway's MCP_KEY_TTL (90 days).",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365
+            },
+            "name": {
+              "description": "The key's name in the agent's MCP keys list. 1 to 80 characters.",
+              "$ref": "#/$defs/oneLine",
+              "maxLength": 80
+            }
+          }
+        }
+      }
+    },
+    "policy": {
+      "description": "One approval policy.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "mode"],
+      "properties": {
+        "tool": {
+          "description": "The tool the policy is for, like reset_password. System tools (get_call_status, withdraw_call) can't have one.",
+          "$ref": "#/$defs/toolName"
+        },
+        "agent": {
+          "description": "The key of the agent the policy is for: one in this file, or one already managed in code. Leave it out for every agent.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+        },
+        "mode": {
+          "description": "allow: run without asking. hold: wait for a person in Approvals. deny: refuse.",
+          "enum": ["allow", "hold", "deny"]
+        },
+        "ttl_seconds": {
+          "description": "With mode hold: how long a held call waits for a decision before it expires, 60 to 2592000 seconds (30 days). Defaults to the gateway's APPROVAL_TTL.",
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000
+        },
+        "require_distinct_from_creator": {
+          "description": "With mode hold: the person who approves must not be the one who created the agent.",
+          "type": "boolean"
+        }
+      },
+      "if": { "properties": { "mode": { "enum": ["allow", "deny"] } }, "required": ["mode"] },
+      "then": {
+        "properties": {
+          "ttl_seconds": false,
+          "require_distinct_from_creator": { "const": false }
+        }
+      }
+    }
+  }
+}

@@ -229,6 +229,25 @@ claude mcp add --transport http conduit https://conduit.samanp.xyz/mcp/key \
 
 Desktop clients connect to `/mcp/key` with the key; scripts trade the client secret at `/oauth/token` for a short-lived token and call `/mcp`. Either way the agent only sees the tools it was granted.
 
+### Config as Code
+
+Agents and approval policies can live in a `conduit.yaml` in your own repository instead of being clicked together in the dashboard, so changes go through pull requests and every workspace (staging, production) gets the same setup:
+
+```yaml
+version: 1
+agents:
+  triage-bot:
+    name: Triage bot
+    grants: [search_documents, get_passage, lookup_user]
+    groups: [it]
+policies:
+  - tool: reset_password
+    mode: hold
+    ttl_seconds: 900
+```
+
+`conduit plan` shows what would change, `conduit apply` makes it in one transaction with the dashboard's own checks, and `conduit export` turns an existing workspace into a file. The dashboard keeps working: what a file manages carries a "Managed in code" badge, and an edit made there shows as drift until the next apply. Nothing is deleted unless you ask with `--prune`. Guide, CI workflow and troubleshooting: [docs/CONFIG-AS-CODE.md](docs/CONFIG-AS-CODE.md).
+
 ---
 
 ## Project Structure
@@ -242,6 +261,7 @@ conduit/
 │   └── lib/                   # auth.ts, session.ts, api.ts (JWT bridge), email.ts
 ├── gateway/                   # Go: everything an agent or the admin UI calls
 │   ├── cmd/gateway/           # main: config, wiring, graceful shutdown
+│   ├── cmd/conduit/           # the conduit CLI: validate, plan, apply, export (config as code)
 │   ├── internal/auth/         # human JWT (web JWKS), agent JWT (client credentials), /me
 │   ├── internal/pipeline/     # the eight stages, one file each, run in order
 │   ├── internal/mcp/          # MCP server, tools/list filtering, _meta trace propagation
@@ -258,6 +278,8 @@ conduit/
 ├── ingest/                    # Python worker: extract, chunk, embed, quality report, sample load, re-embed
 ├── embedder/                  # Python sidecar: local leaf-ir embeddings behind an OpenAI-compatible API
 ├── contracts/                 # golden fixtures: embeddings in both languages, MCP exchanges for Tracebase
+├── schemas/                   # JSON Schema for conduit.yaml, for editors and CI
+├── examples/config/           # a complete conduit.yaml and a GitHub Actions workflow for it
 ├── evals/                     # Python: retrieval set, isolation canary, injection suite (black-box over HTTP)
 ├── db/migrations/             # Plain SQL, the single schema owner
 ├── docs/adr/                  # Architecture decision records
@@ -328,7 +350,8 @@ pnpm install && pnpm auth:migrate                  # Better Auth's tables, organ
 (cd ../gateway && go run ./cmd/migrate -logins up) # runtime logins, granted the new tables
 pnpm dev                                           # http://localhost:3001
 
-cd ../gateway && CONDUIT_DEV=1 go run ./cmd/gateway   # REST + MCP at :8001/mcp
+# a throwaway agent signing key: without one /oauth/token and /mcp answer 503
+cd ../gateway && CONDUIT_DEV=1 CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1 go run ./cmd/gateway   # REST + MCP at :8001/mcp
 
 cd ../ingest && uv sync
 uv run python -m ingest.seed                       # demo corpus: acme and the globex canary tenant

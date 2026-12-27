@@ -140,6 +140,17 @@ export async function deletePolicy(_prev: ActionState, form: FormData): Promise<
   return { error: null };
 }
 
+/** "Stop managing in code" for one rule (admin): the dashboard owns it again, as it is now. */
+export async function unmanagePolicy(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const id = String(form.get("policy_id") ?? "");
+  if (!isCallId(id)) return { error: "Missing rule." };
+  const result = await apiDelete(`/v1/policies/${id}/managed`);
+  revalidatePath("/app/approvals");
+  revalidatePath("/app/settings");
+  if (!result.ok) return { error: actionError(result.status, result.error) };
+  return { error: null };
+}
+
 export type ChannelState = ActionState & { secret: string | null; name: string | null };
 
 function listOf(value: FormDataEntryValue | null): string[] {

@@ -5,6 +5,7 @@ import { DemoLock } from "@/components/app/DemoLock";
 import { ModelKeyForm } from "@/components/app/knowledge/ModelKeyForm";
 import { PageHeader, Section } from "@/components/app/PageParts";
 import { ApiKeysSection } from "@/components/app/settings/ApiKeys";
+import { ConfigAsCodeSection } from "@/components/app/settings/ConfigAsCode";
 import { GroupsSection } from "@/components/app/settings/Groups";
 import { MembersSection } from "@/components/app/settings/Members";
 import { Notifications } from "@/components/app/settings/Notifications";
@@ -31,6 +32,7 @@ export async function SettingsPage({ user }: { user: WorkspaceUser }) {
       <GroupsSection user={user} />
       <AnswerModelSection />
       <ApiKeysSection user={user} />
+      <ConfigAsCodeSection />
       <EmbeddingsSection user={user} />
       <Section
         title="Sample data"

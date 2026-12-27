@@ -41,14 +41,17 @@ export type CreateAgentInput = {
 
 /**
  * An agent's groups must be the workspace's groups (Settings → Groups): a
- * typo would otherwise give it an ACL nobody can see documents under.
+ * typo would otherwise give it an ACL nobody can see documents under. An edit
+ * only checks the groups it adds (`kept` are the agent's current ones), so an
+ * agent whose config file set a group the workspace has not created can
+ * still be renamed here.
  */
-async function checkGroups(groups: string[] | undefined): Promise<string | null> {
+async function checkGroups(groups: string[] | undefined, kept: readonly string[] = []): Promise<string | null> {
   if (!groups?.length) return null;
   const user = await getCurrentUser();
   if (!user?.workspaceId || user.isDemo) return null; // the gateway refuses these anyway
   const known = (await listGroups(user.workspaceId)).map((g) => g.slug);
-  const unknown = unknownGroups(groups, known);
+  const unknown = unknownGroups(groups, known, kept);
   if (unknown.length === 0) return null;
   const list = unknown.map((g) => `"${g}"`).join(", ");
   return `This workspace has no group ${list}. Create it in Settings → Groups first, or pick one of the groups listed.`;
@@ -106,7 +109,12 @@ export async function updateAgent(
 ): Promise<Result<AgentRow>> {
   if (!agentId) return { ok: false, error: "Missing agent." };
   if (patch.name !== undefined && !patch.name.trim()) return { ok: false, error: "Give the agent a name." };
-  const badGroups = await checkGroups(patch.groups);
+  let kept: string[] = [];
+  if (patch.groups?.length) {
+    const current = await apiGet<{ agent: AgentRow }>(`/v1/agents/${encodeURIComponent(agentId)}`);
+    if (current.ok) kept = current.data.agent.groups;
+  }
+  const badGroups = await checkGroups(patch.groups, kept);
   if (badGroups) return { ok: false, error: badGroups };
   const result = await apiPatch<{ agent: AgentRow }>(`/v1/agents/${encodeURIComponent(agentId)}`, patch);
   if (!result.ok) return { ok: false, error: actionError(result.status, result.error) };
@@ -175,6 +183,21 @@ export async function revokeAgent(_prev: ActionState, form: FormData): Promise<A
   const result = await apiPost(`/v1/agents/${encodeURIComponent(id)}/revoke`);
   if (!result.ok) return { error: actionError(result.status, result.error) };
   revalidate();
+  return { error: null };
+}
+
+/**
+ * "Stop managing in code" (admin): the dashboard owns the agent again. Its
+ * settings stay as they are; the gateway clears the marker and logs it.
+ */
+export async function unmanageAgent(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const id = String(form.get("agent_id") ?? "");
+  if (!id) return { error: "Missing agent." };
+  const result = await apiDelete(`/v1/agents/${encodeURIComponent(id)}/managed`);
+  if (!result.ok) return { error: actionError(result.status, result.error) };
+  revalidate();
+  revalidatePath("/app/approvals");
+  revalidatePath("/app/settings");
   return { error: null };
 }
 

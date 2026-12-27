@@ -66,7 +66,22 @@ func (s *Store) CreateAgentWith(ctx context.Context, tenant string, in NewAgent,
 		return Agent{}, fmt.Errorf("create agent: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	a, err := s.CreateAgentTx(ctx, tx, tenant, in, by)
+	if err != nil {
+		return Agent{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, fmt.Errorf("create agent: %w", err)
+	}
+	return a, nil
+}
 
+// CreateAgentTx is CreateAgentWith inside the caller's transaction (a config
+// apply creates agents through it, with the same checks and admin events).
+func (s *Store) CreateAgentTx(ctx context.Context, tx pgx.Tx, tenant string, in NewAgent, by adminlog.Actor) (Agent, error) {
+	if tenant == "" {
+		return Agent{}, ErrNoTenant
+	}
 	// One create at a time per workspace, so the cap and the name suffix are
 	// decided on a stable count (agents has no tenants row to lock).
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('conduit:agents:' || $1, 0))`, tenant); err != nil {
@@ -81,6 +96,7 @@ func (s *Store) CreateAgentWith(ctx context.Context, tenant string, in NewAgent,
 			return Agent{}, ErrAgentLimit
 		}
 	}
+	var err error
 	name := in.Name
 	if name == "" {
 		if name, err = freeAgentName(ctx, tx, tenant, in.NameBase); err != nil {
@@ -137,9 +153,6 @@ func (s *Store) CreateAgentWith(ctx context.Context, tenant string, in NewAgent,
 	}
 	a, err := scanAgent(tx.QueryRow(ctx, `SELECT `+agentColumns+` FROM agents a WHERE a.id = $1::uuid`, id))
 	if err != nil {
-		return Agent{}, fmt.Errorf("create agent: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return Agent{}, fmt.Errorf("create agent: %w", err)
 	}
 	return a, nil
@@ -291,6 +304,18 @@ func (s *Store) UpdateAgent(ctx context.Context, tenant, id string, p AgentPatch
 		return Agent{}, fmt.Errorf("update agent: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	a, err := s.UpdateAgentTx(ctx, tx, tenant, id, p, by)
+	if err != nil {
+		return Agent{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Agent{}, fmt.Errorf("update agent: %w", err)
+	}
+	return a, nil
+}
+
+// UpdateAgentTx is UpdateAgent inside the caller's transaction.
+func (s *Store) UpdateAgentTx(ctx context.Context, tx pgx.Tx, tenant, id string, p AgentPatch, by adminlog.Actor) (Agent, error) {
 	active, err := lockAgent(ctx, tx, tenant, id)
 	if err != nil {
 		return Agent{}, err
@@ -338,9 +363,6 @@ func (s *Store) UpdateAgent(ctx context.Context, tenant, id string, p AgentPatch
 	if err != nil {
 		return Agent{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return Agent{}, fmt.Errorf("update agent: %w", err)
-	}
 	return a, nil
 }
 
@@ -379,6 +401,17 @@ func (s *Store) SetGrants(ctx context.Context, tenant, agentID string, tools []s
 		return nil, nil, fmt.Errorf("set grants: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if added, removed, err = s.SetGrantsTx(ctx, tx, tenant, agentID, tools, by); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("set grants: %w", err)
+	}
+	return added, removed, nil
+}
+
+// SetGrantsTx is SetGrants inside the caller's transaction.
+func (s *Store) SetGrantsTx(ctx context.Context, tx pgx.Tx, tenant, agentID string, tools []string, by adminlog.Actor) (added, removed []string, err error) {
 	if _, err := lockAgent(ctx, tx, tenant, agentID); err != nil {
 		return nil, nil, err
 	}
@@ -386,14 +419,7 @@ func (s *Store) SetGrants(ctx context.Context, tenant, agentID string, tools []s
 	if err := checkTools(ctx, tx, want); err != nil {
 		return nil, nil, err
 	}
-	added, removed, err = applyGrants(ctx, tx, tenant, agentID, want, true, by)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, fmt.Errorf("set grants: %w", err)
-	}
-	return added, removed, nil
+	return applyGrants(ctx, tx, tenant, agentID, want, true, by)
 }
 
 // applyGrants adds want (and, when exact, removes every other grant) for one

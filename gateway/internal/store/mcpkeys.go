@@ -64,6 +64,18 @@ func (s *Store) CreateMCPKey(ctx context.Context, tenant, agentID string, in New
 		return MCPKey{}, fmt.Errorf("create mcp key: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	k, err := s.CreateMCPKeyTx(ctx, tx, tenant, agentID, in, by)
+	if err != nil {
+		return MCPKey{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return MCPKey{}, fmt.Errorf("create mcp key: %w", err)
+	}
+	return k, nil
+}
+
+// CreateMCPKeyTx is CreateMCPKey inside the caller's transaction.
+func (s *Store) CreateMCPKeyTx(ctx context.Context, tx pgx.Tx, tenant, agentID string, in NewMCPKeyRow, by adminlog.Actor) (MCPKey, error) {
 	active, err := lockAgent(ctx, tx, tenant, agentID)
 	if err != nil {
 		return MCPKey{}, err
@@ -91,9 +103,6 @@ func (s *Store) CreateMCPKey(ctx context.Context, tenant, agentID string, in New
 	if err := adminlog.Record(ctx, tx, by.For(tenant, adminlog.AgentMCPCreate, adminlog.TargetAgent, agentID,
 		map[string]any{"key_id": k.ID, "name": k.Name, "last4": k.Last4, "expires_at": k.ExpiresAt.UTC().Format(time.RFC3339)})); err != nil {
 		return MCPKey{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return MCPKey{}, fmt.Errorf("create mcp key: %w", err)
 	}
 	return k, nil
 }

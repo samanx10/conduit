@@ -1,6 +1,6 @@
 // Package adminlog records what people change in a workspace: agents, grants,
-// tools, the model key, documents, members, API keys, policies, channels and
-// the workspace itself (contract K2, audit finding CBE-07).
+// tools, the model key, documents, members, API keys, policies, channels,
+// config applies and the workspace itself (contract K2, audit finding CBE-07).
 //
 // Every change writes one admin_events row with Record, inside the same
 // transaction as the change, so the two commit together or not at all. The
@@ -75,6 +75,13 @@ const (
 	EmbeddingReembedCancel = "embedding.reembed_cancel"
 	EmbeddingKeySet        = "embedding.key_set"
 	EmbeddingKeyClear      = "embedding.key_clear"
+
+	// Config as code (Phase 10, ADR-011). config.apply is one event per
+	// apply that changed something, next to each resource's own events;
+	// *.unmanage is "Stop managing in code".
+	ConfigApply    = "config.apply"
+	AgentUnmanage  = "agent.unmanage"
+	PolicyUnmanage = "policy.unmanage"
 )
 
 // Target types.

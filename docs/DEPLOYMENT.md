@@ -41,13 +41,30 @@ workspace's own OpenAI-compatible or Gemini key (ADR-009). pgvector 0.8 or later
 | `conduit-embedder` | `docker build embedder` | `POST /v1/embeddings` on `:8090`, models baked in and sha256-checked, non-root, read-only filesystem | Nothing (about 250 MB RSS; compose caps it at 512 MB) |
 
 Probes: the gateway's `/livez` is liveness (the process answers), `/readyz` readiness
-(database, signing keys, Redis, and the embedder, which reports `degraded` but keeps it
-ready); `/healthz` is the same as `/readyz`. `/metrics` is Prometheus text behind
+(database and Redis; the embedder and the web app's signing keys report `degraded` but
+keep it ready); `/healthz` is the same as `/readyz`. `/metrics` is Prometheus text behind
 `Authorization: Bearer $METRICS_TOKEN` (404 without a token outside `CONDUIT_DEV=1`).
 
 The browser never talks to the gateway's admin API directly: the web server mints a
 15-minute JWT from the session and calls the gateway, which checks it against the web
 app's public keys (`/api/auth/jwks`). Agents call the gateway's `/mcp` directly.
+
+The gateway doesn't wait for the web app to start. It loads those keys in the
+background, retrying with backoff (1 s up to 30 s) until the web app answers, and
+serves everything that doesn't need them meanwhile: `/mcp` and `/oauth/token` for
+agents, API keys (`cdk_`, so CI's `conduit plan` and `apply` work), `/readyz`. A
+person's request answers 503 ("The gateway can't check sign-ins yet ...") with
+`Retry-After: 30` until the keys load; no token is ever accepted unchecked. `/readyz`
+stays 200 and shows `"signing_keys": "degraded"` meanwhile, so a web app that is down
+(on another host, say) never takes agents down with it. After the first load the keys
+are refreshed in the background, and at once when a token names a key id the gateway
+hasn't seen (at most every 30 s).
+
+The same means a wrong `AUTH_JWKS_URL` doesn't fail a deploy's health check: the gateway
+is ready and agents work, but no one can sign in. Each failed fetch is logged with the URL
+and the reason, as a warning for the first 5 minutes and as an error ("web app signing
+keys still unavailable") after that. After a deploy, check that `/readyz` shows
+`"signing_keys": "ok"` once the web app is up, or alert on that error.
 
 ## Configuration that decides where things live
 
@@ -203,10 +220,10 @@ Compose also runs the embedder (`--profile embed` runs it alone, on 127.0.0.1:18
 `CONDUIT_DEV_EPHEMERAL_AGENT_KEY=1` unless you set `CONDUIT_AGENT_SIGNING_KEY`: agent tokens
 then stop working at every gateway restart, so set a real key for anything but a laptop.
 
-The web container is healthy once its JWKS answers, and the gateway waits for that (it
-fetches the keys once at startup and backs off for minutes after a failure). Without the
-auth tables the web app stays unhealthy and the gateway never starts: run step 2 and
-restart `web`. There is no mail provider in compose (`EMAIL_LOG_ONLY=1`): verification and
+The web container is healthy once its JWKS answers. The gateway only waits for it to
+start: it loads the keys in the background, so until the web app answers, signing in
+fails with a 503 while agents keep working. Without the auth tables the web app stays
+unhealthy and nobody can sign in: run step 2 and restart `web`. There is no mail provider in compose (`EMAIL_LOG_ONLY=1`): verification and
 reset links are printed by `docker compose logs web`. That is for a local stack only;
 anyone who can read the log can confirm any address. On a public https origin the web app
 refuses `EMAIL_LOG_ONLY` or the placeholder `BETTER_AUTH_SECRET`: set
@@ -413,7 +430,7 @@ Run from a clean commit; the image tag is the commit hash.
   `CONDUIT_SECRETS_KEY`, `GATEWAY_PUBLIC_URL`, `CONDUIT_SECRET_PEPPER` or `EMBEDDER_URL`. Add
   them (keys as secrets), provision a Redis, and either deploy the embedder as a service or
   keep `hashing-v1` as the default space. Its smoke test `curl /healthz` now also needs
-  Redis and the JWKS.
+  Redis (the web app's JWKS only shows as `degraded` until it answers).
 - **The ingest job runs on a schedule.** `INGEST_TRIGGER=cloudrun-job` (execute the
   job on each upload) is reserved but not built; use a polling worker (min instances 1)
   or the 5-minute schedule.
