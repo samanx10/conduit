@@ -23,7 +23,7 @@ import { listMembers } from "@/lib/workspace-db";
  * Settings is a list of sections (Phase 8 plan 2.3): each lives in
  * components/app/settings/ and is added here with one line.
  */
-export async function SettingsPage({ user }: { user: WorkspaceUser }) {
+export async function SettingsPage({ user, slackStatus }: { user: WorkspaceUser; slackStatus?: string }) {
   return (
     <>
       <PageHeader eyebrow={user.workspaceName} title="Settings" />
@@ -42,7 +42,7 @@ export async function SettingsPage({ user }: { user: WorkspaceUser }) {
           <SampleData />
         </Suspense>
       </Section>
-      <NotificationsSection user={user} />
+      <NotificationsSection user={user} slackStatus={slackStatus} />
       <Retention />
       <DeleteWorkspaceSection user={user} />
     </>
@@ -71,8 +71,8 @@ async function AnswerModelSection() {
  * Email channels start with the people who can approve (assumption A12): the
  * workspace's owners and admins. The demo workspace has no members list.
  */
-async function NotificationsSection({ user }: { user: WorkspaceUser }) {
+async function NotificationsSection({ user, slackStatus }: { user: WorkspaceUser; slackStatus?: string }) {
   const members = user.isDemo ? [] : await listMembers(user.workspaceId);
   const approvers = members.filter((m) => m.role === "owner" || m.role === "admin").map((m) => m.email);
-  return <Notifications approverEmails={approvers.length > 0 ? approvers : undefined} />;
+  return <Notifications slackStatus={slackStatus} approverEmails={approvers.length > 0 ? approvers : undefined} />;
 }

@@ -10,6 +10,13 @@ export type HeldCallStatus =
   | "executing"
   | "execution_unknown";
 
+export const NOTIFICATION_EVENT_LABELS: Record<string, string> = {
+  "call.held": "A call is held for approval",
+  "call.decided": "A held call is approved or rejected",
+  "call.expired": "A held call expires unanswered",
+  "call.withdrawn": "The agent withdraws a held call",
+};
+
 /** The tabs: the pending inbox, the decided history and the approval rules. */
 export type ApprovalsView = "pending" | "history" | "rules";
 

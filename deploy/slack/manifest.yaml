@@ -1,0 +1,24 @@
+display_information:
+  name: Conduit Approvals
+  description: Review governed tool calls from Slack
+features:
+  bot_user:
+    display_name: Conduit Approvals
+oauth_config:
+  redirect_urls:
+    - https://conduit.example.com/oauth/slack/callback
+  scopes:
+    bot:
+      - chat:write
+      - chat:write.public
+      - incoming-webhook
+settings:
+  event_subscriptions:
+    request_url: https://gateway.example.com/v1/slack/actions
+    bot_events:
+      - app_uninstalled
+  interactivity:
+    is_enabled: true
+    request_url: https://gateway.example.com/v1/slack/actions
+  socket_mode_enabled: false
+  token_rotation_enabled: false

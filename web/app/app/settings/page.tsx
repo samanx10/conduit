@@ -6,10 +6,14 @@ import { PageSkeleton, RequireWorkspace } from "@/components/app/WorkspaceGate";
 
 export const metadata: Metadata = { title: "Settings" };
 
-export default function Page() {
+export default function Page({ searchParams }: PageProps<"/app/settings">) {
   return (
     <Suspense fallback={<PageSkeleton />}>
-      <RequireWorkspace next="/app/settings">{(user) => <SettingsPage user={user} />}</RequireWorkspace>
+      {searchParams.then(({ slack }) => (
+        <RequireWorkspace next="/app/settings">
+          {(user) => <SettingsPage user={user} slackStatus={typeof slack === "string" ? slack : undefined} />}
+        </RequireWorkspace>
+      ))}
     </Suspense>
   );
 }

@@ -9,6 +9,7 @@ import (
 // Oversight is Phase 8 W3's block: notifications, and the background expirer
 // and sweeper that give every held call a terminal state.
 type Oversight struct {
+	SlackClientID, SlackClientSecret, SlackSigningSecret string
 	// WebURL is the web app's public address, for the links in notifications
 	// (WEB_PUBLIC_URL, default http://localhost:3001).
 	WebURL string
@@ -33,10 +34,12 @@ type Oversight struct {
 
 func loadOversight(c *Config) error {
 	o := Oversight{
-		WebURL:       env("WEB_PUBLIC_URL", "http://localhost:3001"),
-		ResendAPIKey: env("RESEND_API_KEY", ""),
-		EmailFrom:    env("EMAIL_FROM", ""),
-		EmailLogOnly: env("EMAIL_LOG_ONLY", "") == "1",
+		SlackClientID: env("SLACK_CLIENT_ID", ""), SlackClientSecret: env("SLACK_CLIENT_SECRET", ""),
+		SlackSigningSecret: env("SLACK_SIGNING_SECRET", ""),
+		WebURL:             env("WEB_PUBLIC_URL", "http://localhost:3001"),
+		ResendAPIKey:       env("RESEND_API_KEY", ""),
+		EmailFrom:          env("EMAIL_FROM", ""),
+		EmailLogOnly:       env("EMAIL_LOG_ONLY", "") == "1",
 	}
 	switch env("NOTIFY_ALLOW_PRIVATE", "") {
 	case "1":

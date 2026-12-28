@@ -36,6 +36,7 @@ var wantRoles = map[string]auth.Role{
 	"/mcp/key":                 "",
 	"GET /.well-known/conduit": "",
 	// Signing the CLI in (routes_cli.go): no credential exists yet.
+	"POST /v1/slack/actions":                            "",
 	"POST /v1/cli/logins":                               "",
 	"POST /v1/cli/token":                                "",
 	"GET /.well-known/oauth-protected-resource/mcp":     "",
@@ -135,6 +136,10 @@ var wantRoles = map[string]auth.Role{
 	// MCP servers (Phase 11, routes_upstreams.go).
 	"GET /v1/upstreams":                  auth.RoleDemo,
 	"POST /v1/upstreams":                 auth.RoleAdmin,
+	"POST /v1/slack/install":             auth.RoleAdmin,
+	"POST /v1/slack/install/complete":    auth.RoleAdmin,
+	"GET /v1/slack/link/{code}":          auth.RoleMember,
+	"POST /v1/slack/link/{code}":         auth.RoleMember,
 	"GET /v1/cli/logins/{code}":          auth.RoleAdmin,
 	"POST /v1/cli/logins/{code}/approve": auth.RoleAdmin,
 	"POST /v1/cli/logins/{code}/deny":    auth.RoleAdmin,
@@ -172,6 +177,7 @@ func TestRouteRoleTable(t *testing.T) {
 			t.Errorf("%s: least role %q, want %q", r.Pattern, r.MinRole, want)
 		}
 		if r.MinRole == "" && !strings.HasPrefix(r.Pattern, "POST /v1/cli/") &&
+			r.Pattern != "POST /v1/slack/actions" &&
 			(strings.Contains(r.Pattern, "/v1/") || strings.HasSuffix(r.Pattern, " /me")) {
 			t.Errorf("%s is a human route registered as public", r.Pattern)
 		}

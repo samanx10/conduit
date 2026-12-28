@@ -13,7 +13,7 @@ export type NavEntry = { href: string; label: string; exact?: boolean; external?
 const SUB_PAGE_LABELS: Record<string, string> = { new: "New", edit: "Edit" };
 
 /** Pages reached by a link from outside the app, so not in the sidebar. */
-const UNLISTED_LABELS: Record<string, string> = { "/app/cli": "CLI sign-in" };
+const UNLISTED_LABELS: Record<string, string> = { "/app/cli": "CLI sign-in", "/app/slack/link": "Link Slack account" };
 
 export function breadcrumbsFor(pathname: string, nav: readonly NavEntry[]): Crumb[] {
   const path = pathname.replace(/\/+$/, "") || "/";

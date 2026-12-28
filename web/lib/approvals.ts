@@ -109,7 +109,7 @@ export type Delivery = {
 /** One notification channel (`GET /v1/settings/notifications`). The URL and secret never come back. */
 export type Channel = {
   id: string;
-  kind: "webhook" | "slack" | "email";
+  kind: "webhook" | "slack" | "slack_app" | "email";
   name: string;
   /** The host a webhook or Slack URL points at. */
   target_hint: string;
@@ -120,9 +120,10 @@ export type Channel = {
   created_at: string;
   updated_at: string;
   last_delivery: Delivery | null;
+  reconnect?: boolean;
 };
 
-export type ChannelList = { channels: Channel[]; events: string[]; sealing: boolean };
+export type ChannelList = { channels: Channel[]; events: string[]; sealing: boolean; slack_enabled?: boolean };
 
 export function listChannels(): Promise<ApiResult<ChannelList>> {
   return apiGet("/v1/settings/notifications");

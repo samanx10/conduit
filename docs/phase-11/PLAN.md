@@ -655,6 +655,8 @@ The CLI needs an install path that isn't `go install`. Publish the binaries `rel
 
 **Depends on:** nothing in code. Merge after C2 to keep migration order. **Outcome:** a linked admin approves or rejects from the Slack message.
 
+Implementation and setup are in [Slack approvals](../../deploy/slack/README.md). Verification gaps are tracked in [LEFTOVERS.md](LEFTOVERS.md).
+
 #### Setup
 
 The operator creates one Slack app per Conduit deployment and sets `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` and `SLACK_SIGNING_SECRET`. Ship an app manifest in `deploy/slack/manifest.yaml`. Without these variables, the current incoming-webhook channel keeps working and nothing new is shown.

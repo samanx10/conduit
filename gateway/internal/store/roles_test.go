@@ -95,8 +95,14 @@ var expectedGrants = map[string]relGrants{
 	}},
 	"ingest_tenant_turns": {grants: map[string]string{"conduit_ingest": "INSERT SELECT UPDATE(last_claimed_at)"}},
 	"mock_accounts":       {grants: map[string]string{"conduit_gateway": "SELECT UPDATE(last_reset_at,reset_count)"}},
+	"slack_actions":       {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE(attempts,done_at,next_at)"}},
+	"slack_identities":    {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE(linked_at,user_id)"}},
+	"slack_installs":      {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE(installed_by,revoked_at,team_name,token_sealed)"}},
+	"slack_link_codes":    {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT"}},
+	"slack_messages":      {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT"}},
+	"slack_states":        {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT"}},
 	"notification_channels": {grants: map[string]string{
-		"conduit_gateway": "DELETE INSERT SELECT UPDATE(enabled,events,name,recipients,updated_at)",
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(enabled,events,name,recipients,target_hint,updated_at)",
 	}},
 	"notification_outbox": {grants: map[string]string{
 		"conduit_gateway": "DELETE INSERT SELECT UPDATE(attempts,delivered_at,failed_at,last_error,last_status,lease_until,next_attempt_at)",

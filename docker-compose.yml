@@ -185,6 +185,9 @@ services:
       # Notifications for held calls: links point at the web app; with no mail
       # provider, email channels print to this container's log.
       WEB_PUBLIC_URL: ${WEB_URL:-http://localhost:3001}
+      SLACK_CLIENT_ID: ${SLACK_CLIENT_ID:-}
+      SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET:-}
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
       EMAIL_LOG_ONLY: ${EMAIL_LOG_ONLY:-1}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       EMAIL_FROM: ${EMAIL_FROM:-}

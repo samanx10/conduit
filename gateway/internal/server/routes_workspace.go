@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/store"
 )
@@ -243,27 +244,13 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request, p auth.
 // person can approve in the web app.
 func (s *Server) guardSelfApproval(next HumanHandler) HumanHandler {
 	return func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-		person := p.Person()
-		if s.store == nil || (p.Kind == auth.KindHuman && p.AdminCount <= 1) {
+		err := s.checkApprovalCreator(r.Context(), p, r.PathValue("id"))
+		if err == nil {
 			next(w, r, p)
 			return
 		}
-		creator, err := s.store.ApprovalAgentCreator(r.Context(), p.Tenant, r.PathValue("id"))
-		if errors.Is(err, store.ErrNotFound) || (err == nil && person != "" && creator != person) {
-			next(w, r, p) // the handler answers 404 for a missing call
-			return
-		}
-		if err != nil {
+		if !errors.Is(err, approvals.ErrSelfApproval) {
 			s.internalError(w, "check who created the agent", err, p)
-			return
-		}
-		ws, err := s.store.WorkspaceSettings(r.Context(), p.Tenant)
-		if err != nil {
-			s.internalError(w, "read workspace settings", err, p)
-			return
-		}
-		if ws.AllowSelfApproval {
-			next(w, r, p)
 			return
 		}
 		detail := "You created the agent that made this call, so another admin has to approve it. You can still reject it."
@@ -272,6 +259,25 @@ func (s *Server) guardSelfApproval(next HumanHandler) HumanHandler {
 		}
 		writeJSON(w, http.StatusConflict, map[string]string{"detail": detail, "code": CodeSelfApproval})
 	}
+}
+
+func (s *Server) checkApprovalCreator(ctx context.Context, p auth.Principal, id string) error {
+	person := p.Person()
+	if s.store == nil || (p.Kind == auth.KindHuman && p.AdminCount <= 1) {
+		return nil
+	}
+	creator, err := s.store.ApprovalAgentCreator(ctx, p.Tenant, id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && person != "" && creator != person) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ws, err := s.store.WorkspaceSettings(ctx, p.Tenant)
+	if err != nil || ws.AllowSelfApproval {
+		return err
+	}
+	return approvals.ErrSelfApproval
 }
 
 // --- Admin API keys -------------------------------------------------------

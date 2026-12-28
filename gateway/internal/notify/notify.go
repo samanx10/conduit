@@ -79,6 +79,7 @@ var (
 
 // Config is how the gateway sends.
 type Config struct {
+	Slack SlackConfig
 	// WebURL is the Conduit web app, for the links in every message.
 	WebURL string
 	// ResendAPIKey and EmailFrom send email through Resend's HTTP API.
@@ -97,6 +98,7 @@ type Config struct {
 
 // Call is what a notification says about a held call. Args are redacted.
 type Call struct {
+	SlackHash   string          `json:"slack_args_hash,omitempty"`
 	ID          string          `json:"call_id"`
 	Tenant      string          `json:"-"`
 	AgentID     string          `json:"agent_id"`
@@ -144,6 +146,7 @@ type Channel struct {
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	LastDelivery *Delivery `json:"last_delivery"`
+	Reconnect    bool      `json:"reconnect,omitempty"`
 }
 
 // Delivery is one outbox row: one event for one channel, and how sending it went.
@@ -215,8 +218,12 @@ func (s *Service) Enqueue(ctx context.Context, tx pgx.Tx, event string, c Call) 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO notification_outbox (tenant_id, channel_id, event, call_id, payload)
-		SELECT tenant_id, id, $2, $3::uuid, $4 FROM notification_channels
-		WHERE tenant_id = $1 AND enabled AND $2 = ANY(events)`, c.Tenant, event, nullUUID(c.ID), body); err != nil {
+		SELECT tenant_id, id, $2, $3::uuid,
+			CASE WHEN kind = 'slack_app' THEN $4::jsonb ELSE $4::jsonb #- '{call,slack_args_hash}' END
+		FROM notification_channels
+		WHERE tenant_id = $1 AND (
+			(enabled AND $2 = ANY(events)) OR (kind = 'slack_app' AND $2 <> 'call.held')
+		)`, c.Tenant, event, nullUUID(c.ID), body); err != nil {
 		return fmt.Errorf("enqueue %s: %w", event, err)
 	}
 	return nil
@@ -505,9 +512,10 @@ func (s *Service) DeleteChannel(ctx context.Context, tenant, id string, by admin
 const channelColumns = `c.id::text, c.kind, c.name, c.target_hint, c.recipients, c.events, c.enabled, c.created_by,
 	c.created_at, c.updated_at,
 	d.id, d.event, d.call_id::text, d.attempts, d.next_attempt_at, d.delivered_at, d.failed_at, d.last_status,
-	d.last_error, d.created_at`
+	d.last_error, d.created_at, coalesce(i.revoked_at IS NOT NULL, false)`
 
 const channelFrom = ` FROM notification_channels c
+	LEFT JOIN slack_installs i ON i.tenant_id=c.tenant_id AND i.team_id=c.slack_team
 	LEFT JOIN LATERAL (SELECT * FROM notification_outbox o WHERE o.channel_id = c.id ORDER BY o.id DESC LIMIT 1) d ON true`
 
 type querier interface {
@@ -530,7 +538,7 @@ func scanChannel(row pgx.Row) (Channel, error) {
 	}
 	err := row.Scan(&c.ID, &c.Kind, &c.Name, &c.TargetHint, &c.Recipients, &c.Events, &c.Enabled, &c.CreatedBy,
 		&c.CreatedAt, &c.UpdatedAt, &d.ID, &d.Event, &d.CallID, &d.Attempts, &d.NextAttemptAt, &d.DeliveredAt,
-		&d.FailedAt, &d.LastStatus, &d.LastError, &d.CreatedAt)
+		&d.FailedAt, &d.LastStatus, &d.LastError, &d.CreatedAt, &c.Reconnect)
 	if err != nil {
 		return c, err
 	}

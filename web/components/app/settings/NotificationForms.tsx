@@ -18,18 +18,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import type { ActionState } from "@/lib/action-state";
+import { NOTIFICATION_EVENT_LABELS } from "@/lib/approvals-format";
 import { submitKeepingValues } from "@/lib/form-submit";
 import { cn } from "@/lib/utils";
 
-export const EVENT_LABELS: Record<string, string> = {
-  "call.held": "A call is held for approval",
-  "call.decided": "A held call is approved or rejected",
-  "call.expired": "A held call expires unanswered",
-  "call.withdrawn": "The agent withdraws a held call",
-};
-
 const KINDS = [
-  { kind: "slack", label: "Slack", help: "An incoming webhook URL from your Slack app (https://hooks.slack.com/…)." },
+  { kind: "slack", label: "Slack webhook", help: "An incoming webhook URL from your Slack app (https://hooks.slack.com/…)." },
   { kind: "webhook", label: "Webhook", help: "Your own HTTPS endpoint. Each request is signed with a secret shown once." },
   { kind: "email", label: "Email", help: "Up to 20 addresses." },
 ] as const;
@@ -44,10 +38,12 @@ export function AddChannel({
   events,
   sealing,
   defaultRecipients = [],
+  oneWay = false,
 }: {
   events: string[];
   sealing: boolean;
   defaultRecipients?: readonly string[];
+  oneWay?: boolean;
 }) {
   const [kind, setKind] = useState<(typeof KINDS)[number]["kind"]>("slack");
   const form = useRef<HTMLFormElement>(null);
@@ -68,6 +64,7 @@ export function AddChannel({
       <div className="flex flex-col gap-4">
         {state.secret ? <SigningSecret secret={state.secret} name={state.name ?? "the webhook"} /> : null}
         <form ref={form} onSubmit={submitKeepingValues(action)} className="flex flex-col gap-4 rounded-md border border-line p-4" aria-label="Add a notification channel">
+          {oneWay ? <h3 className="text-sm font-medium text-fg">One-way notifications</h3> : null}
           <fieldset className="flex flex-wrap gap-4">
             <legend className="mb-2 text-xs text-muted">Send to</legend>
             {KINDS.map((k) => (
@@ -126,12 +123,12 @@ export function AddChannel({
             {events.map((e) => (
               <label key={e} className="flex items-center gap-2 text-sm text-fg">
                 <Checkbox name="events" value={e} defaultChecked={e !== "call.withdrawn"} />
-                {EVENT_LABELS[e] ?? e}
+                {NOTIFICATION_EVENT_LABELS[e] ?? e}
               </label>
             ))}
           </fieldset>
           <div className="flex flex-wrap items-center gap-3">
-            <Button type="submit" variant="primary" disabled={pending || (needsUrl && !sealing)}>
+            <Button type="submit" variant={oneWay ? "secondary" : "primary"} disabled={pending || (needsUrl && !sealing)}>
               {pending ? "Adding…" : "Add channel"}
             </Button>
             {state.error ? (
@@ -174,7 +171,17 @@ function SigningSecret({ secret, name }: { secret: string; name: string }) {
 }
 
 /** One channel's controls: send a test, turn it on or off, remove it. */
-export function ChannelControls({ id, name, enabled }: { id: string; name: string; enabled: boolean }) {
+export function ChannelControls({
+  id,
+  name,
+  enabled,
+  canTest = true,
+}: {
+  id: string;
+  name: string;
+  enabled: boolean;
+  canTest?: boolean;
+}) {
   const [test, testAction, testing] = useActionState(testChannel, { error: null, outcome: null } as TestState);
   const [toggle, toggleAction, toggling] = useActionState(setChannelEnabled, { error: null } as ActionState);
   const [confirming, setConfirming] = useState(false);
@@ -185,12 +192,14 @@ export function ChannelControls({ id, name, enabled }: { id: string; name: strin
     <DemoLock min="admin" hint={false}>
       <div className="flex flex-col items-end gap-1">
         <div className="flex flex-wrap items-center justify-end gap-1">
-          <form action={testAction}>
-            <input type="hidden" name="channel_id" value={id} />
-            <Button type="submit" size="sm" disabled={testing || !enabled}>
-              {testing ? "Sending…" : "Send test"}
-            </Button>
-          </form>
+          {canTest ? (
+            <form action={testAction}>
+              <input type="hidden" name="channel_id" value={id} />
+              <Button type="submit" size="sm" disabled={testing || !enabled}>
+                {testing ? "Sending…" : "Send test"}
+              </Button>
+            </form>
+          ) : null}
           <form action={toggleAction}>
             <input type="hidden" name="channel_id" value={id} />
             <input type="hidden" name="enabled" value={enabled ? "false" : "true"} />

@@ -165,7 +165,7 @@ func (s *Server) listChannels(w http.ResponseWriter, r *http.Request, p auth.Pri
 		chs = []notify.Channel{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"channels": chs, "events": notify.Events,
-		"sealing": s.ov.Notify.SealingEnabled()})
+		"sealing": s.ov.Notify.SealingEnabled(), "slack_enabled": s.ov.Notify.SlackEnabled()})
 }
 
 func (s *Server) channelError(w http.ResponseWriter, what string, err error, p auth.Principal) {

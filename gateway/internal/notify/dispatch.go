@@ -109,21 +109,33 @@ func (s *Service) Prune(ctx context.Context) error {
 		WHERE (delivered_at IS NOT NULL AND delivered_at < now() - $1::double precision * interval '1 second')
 		   OR (failed_at IS NOT NULL AND failed_at < now() - $1::double precision * interval '1 second')`,
 		keepFor.Seconds())
+	if err != nil || !s.SlackEnabled() {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		DELETE FROM slack_link_codes WHERE expires_at < now();
+		DELETE FROM slack_states WHERE expires_at < now();
+		DELETE FROM slack_actions WHERE created_at < now() - interval '7 days';
+		DELETE FROM slack_messages m WHERE NOT EXISTS (
+			SELECT 1 FROM tool_calls c WHERE c.id=m.call_id AND c.tenant_id=m.tenant_id
+		)`)
 	return err
 }
 
 type claimed struct {
-	id         int64
-	tenant     string
-	event      string
-	payload    json.RawMessage
-	attempts   int
-	created    time.Time
-	kind       string
-	name       string
-	target     []byte
-	secret     []byte
-	recipients []string
+	channelID, slackTeam, slackChannel string
+	enabled                            bool
+	id                                 int64
+	tenant                             string
+	event                              string
+	payload                            json.RawMessage
+	attempts                           int
+	created                            time.Time
+	kind                               string
+	name                               string
+	target                             []byte
+	secret                             []byte
+	recipients                         []string
 }
 
 // dispatch claims due rows (only that row when only > 0) and delivers them.
@@ -143,14 +155,15 @@ func (s *Service) dispatch(ctx context.Context, only int64) (int, error) {
 			notification_channels ch
 		WHERE o.id = due.id AND ch.id = o.channel_id
 		RETURNING o.id, o.tenant_id, o.event, o.payload, o.attempts, o.created_at, ch.kind, ch.name,
-			ch.target_sealed, ch.secret_sealed, ch.recipients`, args...)
+			ch.target_sealed, ch.secret_sealed, ch.recipients, ch.id::text,
+			coalesce(ch.slack_team, ''), coalesce(ch.slack_channel, ''), ch.enabled`, args...)
 	if err != nil {
 		return 0, fmt.Errorf("claim notifications: %w", err)
 	}
 	batch, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (claimed, error) {
 		var c claimed
 		err := r.Scan(&c.id, &c.tenant, &c.event, &c.payload, &c.attempts, &c.created, &c.kind, &c.name,
-			&c.target, &c.secret, &c.recipients)
+			&c.target, &c.secret, &c.recipients, &c.channelID, &c.slackTeam, &c.slackChannel, &c.enabled)
 		return c, err
 	})
 	if err != nil {
@@ -223,6 +236,8 @@ func (s *Service) deliver(ctx context.Context, c claimed) result {
 	switch c.kind {
 	case KindWebhook:
 		return s.sendWebhook(ctx, c)
+	case KindSlackApp:
+		return s.sendSlackApp(ctx, c, p)
 	case KindSlack:
 		return s.sendSlack(ctx, c, p)
 	case KindEmail:

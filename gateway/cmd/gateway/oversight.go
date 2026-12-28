@@ -29,6 +29,7 @@ func startOversight(ctx context.Context, cfg config.Config, st *store.Store, api
 	notes := notify.New(st.Pool(), box, notify.Config{
 		WebURL: o.WebURL, ResendAPIKey: o.ResendAPIKey, EmailFrom: o.EmailFrom, EmailLogOnly: o.EmailLogOnly,
 		AllowPrivate: o.AllowPrivate,
+		Slack:        notify.SlackConfig{ClientID: o.SlackClientID, ClientSecret: o.SlackClientSecret, SigningSecret: o.SlackSigningSecret},
 	}, log)
 	policies := approvals.NewPolicies(st.Pool(), approvals.DefaultPolicyCacheTTL)
 	gov.Approvals.SetNotifier(notes)
@@ -40,6 +41,9 @@ func startOversight(ctx context.Context, cfg config.Config, st *store.Store, api
 
 	go gov.Approvals.Run(ctx, o.Interval, o.UnknownAfter)
 	go notes.Run(ctx, o.NotifyInterval)
+	if notes.SlackEnabled() {
+		go notes.RunSlack(ctx, api.DecideSlack)
+	}
 	if gov.Upstreams != nil {
 		catalog := gov.Registry
 		gov.Upstreams.Changed = func(tenant string) {

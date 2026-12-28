@@ -124,9 +124,10 @@ var (
 // Decider is the person deciding a call: the human token's subject, and the
 // name and email from its claims, stored for display.
 type Decider struct {
-	ID    string
-	Name  string
-	Email string
+	ViaSlack bool
+	ID       string
+	Name     string
+	Email    string
 	// Person is who the decider acts for when that isn't ID: the creator of
 	// the admin API key deciding (auth.Principal.Person). The self-approval
 	// check compares it with the agent's creator.
@@ -682,6 +683,9 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 		return Call{}, fmt.Errorf("decide: %w", err)
 	}
 	decisionReason := status + " by " + by.Label()
+	if by.ViaSlack {
+		decisionReason += " via Slack"
+	}
 	if reason != "" {
 		decisionReason += ": " + reason
 	}
@@ -1003,6 +1007,9 @@ func (c Call) notification() notify.Call {
 		ID: c.ID, Tenant: c.tenant, AgentID: c.AgentID, Tool: c.Tool, Status: c.Status,
 		Args: audit.Redact(c.Args), RequestedAt: c.RequestedAt, ExpiresAt: c.ExpiresAt, DecidedAt: c.DecidedAt,
 		Caller: c.Caller, Executed: c.ExecutedAt != nil,
+	}
+	if c.Status == StatusPending {
+		n.SlackHash = notify.ApprovalArgsHash(c.Args, n.Args)
 	}
 	if c.AgentName != nil {
 		n.AgentName = *c.AgentName

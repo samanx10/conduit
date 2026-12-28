@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerConfig(rt)
 	s.registerUpstreams(rt)
 	s.registerCLI(rt)
+	s.registerSlack(rt)
 	s.routes = rt.rules
 	// Outside in: CORS answers preflights, every request gets an id, the
 	// request line is logged (with what handlers learned about it), and a
@@ -193,7 +194,7 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 			level = slog.LevelError
 		}
 		s.log.LogAttrs(r.Context(), level, "request",
-			slog.String("method", r.Method), slog.String("path", r.URL.Path), slog.String("route", route),
+			slog.String("method", r.Method), slog.String("path", requestPathForLog(r, route)), slog.String("route", route),
 			slog.Int("status", rec.status), slog.Int64("ms", took.Milliseconds()))
 	})
 }
@@ -259,4 +260,11 @@ func nilIfEmpty(v string) any {
 		return nil
 	}
 	return v
+}
+
+func requestPathForLog(r *http.Request, route string) string {
+	if r.PathValue("code") != "" {
+		return route
+	}
+	return r.URL.Path
 }
