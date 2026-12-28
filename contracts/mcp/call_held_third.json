@@ -39,17 +39,19 @@
         },
         "content": [
           {
-            "text": "{\"audit_id\":8,\"call_id\":\"00000000-0000-4000-8000-000000000004\",\"code\":\"PENDING_APPROVAL\",\"expires_at\":\"2026-01-01T00:00:00Z\",\"message\":\"held for human approval\",\"status\":\"pending\"}",
+            "text": "{\"approval_url\":\"http://web.test/app/approvals?call=00000000-0000-4000-8000-000000000004\",\"audit_id\":8,\"call_id\":\"00000000-0000-4000-8000-000000000004\",\"code\":\"PENDING_APPROVAL\",\"expires_at\":\"2026-01-01T00:00:00Z\",\"message\":\"held for human approval\",\"next\":\"Ask the user to approve this at approval_url, then call get_call_status.\",\"status\":\"pending\"}",
             "type": "text"
           }
         ],
         "isError": true,
         "structuredContent": {
+          "approval_url": "http://web.test/app/approvals?call=00000000-0000-4000-8000-000000000004",
           "audit_id": 8,
           "call_id": "00000000-0000-4000-8000-000000000004",
           "code": "PENDING_APPROVAL",
           "expires_at": "2026-01-01T00:00:00Z",
           "message": "held for human approval",
+          "next": "Ask the user to approve this at approval_url, then call get_call_status.",
           "status": "pending"
         }
       }

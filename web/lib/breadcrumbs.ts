@@ -12,6 +12,9 @@ export type NavEntry = { href: string; label: string; exact?: boolean; external?
 /** Segments after a known page that are ids or sub-pages get a plain label. */
 const SUB_PAGE_LABELS: Record<string, string> = { new: "New", edit: "Edit" };
 
+/** Pages reached by a link from outside the app, so not in the sidebar. */
+const UNLISTED_LABELS: Record<string, string> = { "/app/cli": "CLI sign-in" };
+
 export function breadcrumbsFor(pathname: string, nav: readonly NavEntry[]): Crumb[] {
   const path = pathname.replace(/\/+$/, "") || "/";
   const pages = nav.filter((n) => !n.external && n.href.startsWith("/app"));
@@ -19,6 +22,7 @@ export function breadcrumbsFor(pathname: string, nav: readonly NavEntry[]): Crum
   const match = pages
     .filter((n) => (n.exact ? path === n.href : path === n.href || path.startsWith(`${n.href}/`)))
     .sort((a, b) => b.href.length - a.href.length)[0];
+  if (UNLISTED_LABELS[path]) return [{ label: UNLISTED_LABELS[path], href: null }];
   if (!match) return [{ label: "Overview", href: null }];
   if (path === match.href) return [{ label: match.label, href: null }];
   const rest = path.slice(match.href.length + 1).split("/").filter(Boolean);

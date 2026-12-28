@@ -103,6 +103,9 @@ type Principal struct {
 	// CreatedBy is who made the key, for KindAPIKey principals: the person
 	// it acts for (Person), or a tool such as mint-dev-token.
 	CreatedBy string
+	// CLIKey marks the short-lived key `conduit init` signs in with, which
+	// can do less than other admin keys.
+	CLIKey bool
 }
 
 // Person is who the caller acts for: the subject for a person, the key's

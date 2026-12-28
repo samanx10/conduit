@@ -363,7 +363,7 @@ The old foreign key cascaded deletes to grants. Now the code that deletes a tool
 - **Metrics:** `conduit_upstream_circuit_opened_total` (a counter) replaces the `circuit_open` gauge, which would go stale.
 - **Passed-through results carry `_meta["conduit/upstream"]: true`.** Any client that reads Conduit's codes out of a result (C3's `conduit mcp`) must not read them out of one with this mark.
 - **Tracebase** needed the same change in `client.py` as in `holds.py`: without it, a server's error reached the model as an empty message and its JSON could pose as a hold.
-- **K-5 (`approval_url`, `next`) is not built.** C3 needs it.
+- **K-5 (`approval_url`, `next`) was built with C3.**
 
 Supports Streamable HTTP servers with no auth or a static header. OAuth is C6. Local stdio is C5. The old HTTP+SSE transport is not supported; say so in the error.
 
@@ -543,6 +543,16 @@ Build one fake upstream in Go for the tests. It can delay, drop, page, change a 
 ### C3. `conduit init` and `conduit mcp`
 
 **Depends on:** C2. **Outcome:** one command connects a developer's existing setup.
+
+**Built 2026-12-28.** Guide: `docs/CLI.md`. Open items: `LEFTOVERS.md`. Where it differs from the text below:
+
+- **The CLI key has an allow list, not a deny list.** Only the writes `init` needs are open to `origin='cli'`; a new route is refused until someone adds it.
+- **A loopback server moves when the gateway is on the same machine.** It counts as local only for a remote gateway.
+- **Two entries for one URL with different credentials:** the first moves, the others stay. The gateway keeps one credential per server.
+- **Shared project files are left alone unless the person says yes.** There is no move to private scope.
+- **The default profile is `default`, the agent is `cli-<user>-<host>`.**
+- **`conduit status` needs `CONDUIT_API_KEY`** to list servers and held calls: an MCP key can't read them.
+- The rewrite prints the files and server names it changed, not a diff: entries hold credentials.
 
 #### Login without pasting a key
 

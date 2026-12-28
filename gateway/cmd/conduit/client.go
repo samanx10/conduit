@@ -53,15 +53,20 @@ func newClient(e *env, r remoteFlags) (*client, error) {
 	if u.Scheme == "http" && !isLoopback(u.Hostname()) {
 		fmt.Fprintf(e.stderr, "Warning: %s is plain http, so the API key crosses the network unencrypted. Use https outside a laptop.\n", u.Host)
 	}
+	return newAPI(u.String(), key), nil
+}
+
+// newAPI is a client for a checked gateway URL. An empty key sends none.
+func newAPI(base, key string) *client {
 	return &client{
-		base: strings.TrimRight(u.String(), "/"),
+		base: strings.TrimRight(base, "/"),
 		key:  key,
 		http: &http.Client{
 			Timeout: 2 * time.Minute,
 			// The key is a bearer token: never follow a redirect with it.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-	}, nil
+	}
 }
 
 func isLoopback(host string) bool {
@@ -116,7 +121,9 @@ func (c *client) call(ctx context.Context, method, path string, query url.Values
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.key)
+	if c.key != "" {
+		req.Header.Set("Authorization", "Bearer "+c.key)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent())
 	if body != nil {
@@ -143,12 +150,12 @@ func (c *client) call(ctx context.Context, method, path string, query url.Values
 	if err != nil {
 		return failErr("reading the gateway's answer: %v", err)
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode/100 != 2 {
 		ae := &apiError{Status: resp.StatusCode, RequestID: resp.Header.Get("X-Request-Id")}
 		_ = json.Unmarshal(raw, ae)
 		return ae
 	}
-	if out == nil {
+	if out == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 	if rawOut, ok := out.(*json.RawMessage); ok {

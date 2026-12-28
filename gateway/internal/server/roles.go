@@ -49,7 +49,7 @@ func (rt *router) handle(pattern string, min auth.Role, h HumanHandler) {
 		panic("route " + pattern + ": unknown role " + string(min))
 	}
 	rt.rules = append(rt.rules, RouteRule{Pattern: pattern, MinRole: min})
-	rt.mux.HandleFunc(pattern, rt.s.requireHuman(rt.s.requireOpen(rt.s.requireRole(min, h))))
+	rt.mux.HandleFunc(pattern, rt.s.requireHuman(rt.s.requireOpen(rt.s.requireRole(min, rt.s.limitCLIKey(pattern, h)))))
 }
 
 // public registers a route with no human token. Each one is listed in

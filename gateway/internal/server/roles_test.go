@@ -35,6 +35,9 @@ var wantRoles = map[string]auth.Role{
 	// W2: MCP for static-key clients and the discovery documents.
 	"/mcp/key":                 "",
 	"GET /.well-known/conduit": "",
+	// Signing the CLI in (routes_cli.go): no credential exists yet.
+	"POST /v1/cli/logins":                               "",
+	"POST /v1/cli/token":                                "",
 	"GET /.well-known/oauth-protected-resource/mcp":     "",
 	"GET /.well-known/oauth-authorization-server/oauth": "",
 
@@ -130,14 +133,17 @@ var wantRoles = map[string]auth.Role{
 	"DELETE /v1/policies/{id}/managed": auth.RoleAdmin,
 
 	// MCP servers (Phase 11, routes_upstreams.go).
-	"GET /v1/upstreams":                 auth.RoleDemo,
-	"POST /v1/upstreams":                auth.RoleAdmin,
-	"GET /v1/upstreams/{id}":            auth.RoleDemo,
-	"PATCH /v1/upstreams/{id}":          auth.RoleAdmin,
-	"DELETE /v1/upstreams/{id}":         auth.RoleAdmin,
-	"POST /v1/upstreams/{id}/sync":      auth.RoleAdmin,
-	"POST /v1/upstreams/{id}/review":    auth.RoleAdmin,
-	"DELETE /v1/upstreams/{id}/managed": auth.RoleAdmin,
+	"GET /v1/upstreams":                  auth.RoleDemo,
+	"POST /v1/upstreams":                 auth.RoleAdmin,
+	"GET /v1/cli/logins/{code}":          auth.RoleAdmin,
+	"POST /v1/cli/logins/{code}/approve": auth.RoleAdmin,
+	"POST /v1/cli/logins/{code}/deny":    auth.RoleAdmin,
+	"GET /v1/upstreams/{id}":             auth.RoleDemo,
+	"PATCH /v1/upstreams/{id}":           auth.RoleAdmin,
+	"DELETE /v1/upstreams/{id}":          auth.RoleAdmin,
+	"POST /v1/upstreams/{id}/sync":       auth.RoleAdmin,
+	"POST /v1/upstreams/{id}/review":     auth.RoleAdmin,
+	"DELETE /v1/upstreams/{id}/managed":  auth.RoleAdmin,
 }
 
 // The table is read from the mux the gateway really builds, not from a list
@@ -165,7 +171,8 @@ func TestRouteRoleTable(t *testing.T) {
 		if r.MinRole != want {
 			t.Errorf("%s: least role %q, want %q", r.Pattern, r.MinRole, want)
 		}
-		if r.MinRole == "" && (strings.Contains(r.Pattern, "/v1/") || strings.HasSuffix(r.Pattern, " /me")) {
+		if r.MinRole == "" && !strings.HasPrefix(r.Pattern, "POST /v1/cli/") &&
+			(strings.Contains(r.Pattern, "/v1/") || strings.HasSuffix(r.Pattern, " /me")) {
 			t.Errorf("%s is a human route registered as public", r.Pattern)
 		}
 	}

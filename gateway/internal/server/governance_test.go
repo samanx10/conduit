@@ -181,6 +181,7 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	pipe.SetClock(func() time.Time { return started })
 	e.activity = st.NewActivity(time.Minute, log)
 	handler := mcp.New(pipeline.Authenticator{Tokens: e.tokens, Agents: st, Keys: st, Seen: e.activity}, st, registry, pipe, log)
+	handler.SetWebURL("http://web.test")
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	e.human = priv

@@ -222,14 +222,20 @@ func (s *Service) Enqueue(ctx context.Context, tx pgx.Tx, event string, c Call) 
 	return nil
 }
 
+// ApprovalURL is where a person sees a held call: in the inbox while it
+// waits, in the history once it is decided.
+func ApprovalURL(webURL, callID string, decided bool) string {
+	view := ""
+	if decided {
+		view = "view=history&"
+	}
+	return webURL + "/app/approvals?" + view + "call=" + url.QueryEscape(callID)
+}
+
 func (s *Service) payload(event string, c Call) Payload {
 	p := Payload{Type: event, Workspace: c.Tenant, Call: &c}
 	if c.ID != "" && s.cfg.WebURL != "" {
-		view := ""
-		if event != EventHeld {
-			view = "view=history&"
-		}
-		p.Links.Approval = s.cfg.WebURL + "/app/approvals?" + view + "call=" + url.QueryEscape(c.ID)
+		p.Links.Approval = ApprovalURL(s.cfg.WebURL, c.ID, event != EventHeld)
 		p.Links.Audit = s.cfg.WebURL + "/app/audit?call_id=" + url.QueryEscape(c.ID)
 	}
 	p.Links.Run = c.TraceURL

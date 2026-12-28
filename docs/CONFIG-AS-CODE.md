@@ -39,6 +39,8 @@ cd gateway && go build -o conduit ./cmd/conduit
 `@main` works too for a quick try on a laptop. `go install` checks what it downloads
 against the Go checksum database. In CI, pin a full commit sha (see [In CI](#in-ci)).
 
+To connect Claude Code, Cursor or Claude Desktop with the same binary, see [CLI.md](CLI.md).
+
 Release binaries come later: once a `v*` tag is pushed, `release.yml` attaches
 `conduit_<os>_<arch>.tar.gz` (Linux and macOS, amd64 and arm64),
 `conduit_windows_<arch>.zip` and a `SHA256SUMS` file to that GitHub release. No release

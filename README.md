@@ -229,6 +229,8 @@ claude mcp add --transport http conduit https://conduit.samanp.xyz/mcp/key \
 
 Desktop clients connect to `/mcp/key` with the key; scripts trade the client secret at `/oauth/token` for a short-lived token and call `/mcp`. Either way the agent only sees the tools it was granted.
 
+Or let the CLI move the MCP servers you already have behind the gateway: `conduit init` reads Claude Code, Cursor and Claude Desktop configs, and `conduit mcp` waits for approvals so a held call still returns its result. Guide: [docs/CLI.md](docs/CLI.md).
+
 ### Config as Code
 
 Agents and approval policies can live in a `conduit.yaml` in your own repository instead of being clicked together in the dashboard, so changes go through pull requests and every workspace (staging, production) gets the same setup:
@@ -261,7 +263,7 @@ conduit/
 │   └── lib/                   # auth.ts, session.ts, api.ts (JWT bridge), email.ts
 ├── gateway/                   # Go: everything an agent or the admin UI calls
 │   ├── cmd/gateway/           # main: config, wiring, graceful shutdown
-│   ├── cmd/conduit/           # the conduit CLI: validate, plan, apply, export (config as code)
+│   ├── cmd/conduit/           # the conduit CLI: init, mcp, and config as code
 │   ├── internal/auth/         # human JWT (web JWKS), agent JWT (client credentials), /me
 │   ├── internal/pipeline/     # the eight stages, one file each, run in order
 │   ├── internal/mcp/          # MCP server, tools/list filtering, _meta trace propagation

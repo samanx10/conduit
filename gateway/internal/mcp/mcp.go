@@ -26,6 +26,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/notify"
 	"github.com/samanx10/conduit/gateway/internal/obs"
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/tools"
@@ -49,7 +50,11 @@ type Handler struct {
 	// resourceMetadata is the RFC 9728 metadata URL sent in a 401's
 	// WWW-Authenticate (SetResourceMetadata); empty sends none.
 	resourceMetadata string
+	webURL           string
 }
+
+// SetWebURL is the web app's public address, for the link on a held call.
+func (h *Handler) SetWebURL(url string) { h.webURL = url }
 
 // SetResourceMetadata makes every 401 on this handler point at the
 // protected-resource metadata document (RFC 9728 section 5.1), so a client
@@ -217,7 +222,7 @@ func (h *Handler) intercept(e edge) sdk.Middleware {
 			}
 			e.notes.Add(slog.String("tool", call.Tool), slog.String("trace_id", call.TraceID))
 			call.TraceURL, call.Caller, call.IdempotencyKey = CallerMeta(ctr.Params.Meta)
-			return toResult(h.pipe.Run(obs.Attach(ctx, e.notes), call)), nil
+			return h.toResult(h.pipe.Run(obs.Attach(ctx, e.notes), call)), nil
 		}
 	}
 }
@@ -234,8 +239,9 @@ const (
 // to poll with get_call_status, in the body and in _meta:
 //
 //	{"code":"PENDING_APPROVAL","message":"held for human approval","audit_id":42,
-//	 "call_id":"<uuid>","status":"pending","expires_at":"<RFC 3339>"}
-func toResult(out pipeline.Outcome) *sdk.CallToolResult {
+//	 "call_id":"<uuid>","status":"pending","expires_at":"<RFC 3339>",
+//	 "approval_url":"<web app>/app/approvals?call=<uuid>","next":"..."}
+func (h *Handler) toResult(out pipeline.Outcome) *sdk.CallToolResult {
 	meta := sdk.Meta{"conduit/decision": string(out.Code), "conduit/audit_id": out.AuditID}
 	if out.Summarised {
 		// A repeated refusal has no row of its own: audit_id is the first
@@ -284,6 +290,10 @@ func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 		}
 		payload["expires_at"] = out.Hold.ExpiresAt.UTC().Format(time.RFC3339)
 		meta["conduit/call_id"] = out.Hold.CallID
+		if h.webURL != "" && payload["status"] == "pending" {
+			payload["approval_url"] = notify.ApprovalURL(h.webURL, out.Hold.CallID, false)
+			payload["next"] = "Ask the user to approve this at approval_url, then call get_call_status."
+		}
 	}
 	body, _ := json.Marshal(payload)
 	return &sdk.CallToolResult{

@@ -494,9 +494,9 @@ func (s *Store) APIKey(ctx context.Context, id string) (auth.APIKeyRecord, error
 	// so a demoted or removed admin's keys lose what they lost.
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, tenant_id, name, scope, secret_hash, created_by, coalesce(api_key_creator_role(tenant_id, created_by), ''),
-		       expires_at, revoked_at
+		       expires_at, revoked_at, origin = 'cli'
 		FROM admin_api_keys WHERE id = $1`, id).Scan(&r.ID, &r.Tenant, &r.Name, &scope, &r.SecretHash, &r.CreatedBy, &r.CreatorRole,
-		&r.ExpiresAt, &r.RevokedAt)
+		&r.ExpiresAt, &r.RevokedAt, &r.CLI)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.APIKeyRecord{}, auth.ErrAPIKeyNotFound
 	}

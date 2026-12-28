@@ -47,6 +47,8 @@ const (
 	MemberRemove    = "member.remove"
 	APIKeyCreate    = "apikey.create"
 	APIKeyRevoke    = "apikey.revoke"
+	CLILoginApprove = "cli.login.approve"
+	CLILoginDeny    = "cli.login.deny"
 	PolicySet       = "policy.set"
 	ChannelCreate   = "channel.create"
 	ChannelUpdate   = "channel.update"

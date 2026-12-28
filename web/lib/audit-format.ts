@@ -261,6 +261,8 @@ const ACTIONS: Record<string, string> = {
   "tool.update": "Changed a tool",
   "tool.disable": "Disabled a tool",
   "tool.review": "Reviewed an MCP server's tools",
+  "cli.login.approve": "Approved a CLI sign-in",
+  "cli.login.deny": "Refused a CLI sign-in",
   "upstream.create": "Added an MCP server",
   "upstream.update": "Changed an MCP server",
   "upstream.delete": "Removed an MCP server",

@@ -129,6 +129,7 @@ type APIKeyRecord struct {
 	// and "" when it doesn't apply (the creator is not a person, such as
 	// mint-dev-token, or the workspace has no Better Auth organization).
 	CreatorRole string
+	CLI         bool
 	ExpiresAt   *time.Time
 	RevokedAt   *time.Time
 }
@@ -242,6 +243,7 @@ func (v *APIKeyVerifier) Verify(ctx context.Context, token string) (Principal, e
 		Name:      clip(rec.Name),
 		KeyID:     id,
 		CreatedBy: rec.CreatedBy,
+		CLIKey:    rec.CLI,
 	}, nil
 }
 

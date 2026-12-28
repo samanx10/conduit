@@ -109,6 +109,7 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	gov.TrustProxy = cfg.TrustProxy
 	handler := mcp.New(authn, st, registry, pipe, log)
 	handler.SetResourceMetadata(cfg.Agents.PublicURL + "/.well-known/oauth-protected-resource/mcp")
+	handler.SetWebURL(cfg.Oversight.WebURL)
 	gov.MCP = http.Handler(handler)
 	gov.StaticMCP = handler.StaticKeys()
 	log.Info("governed tool path ready", "tools", registry.Names(), "agent_kid", key.KeyID(),

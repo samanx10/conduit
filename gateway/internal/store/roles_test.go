@@ -35,6 +35,7 @@ const betterAuth = "DELETE INSERT SELECT UPDATE"
 // public that is missing, and on any grant that differs.
 var expectedGrants = map[string]relGrants{
 	"admin_api_keys":      {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_used_at,revoked_at)"}},
+	"cli_logins":          {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE(approver,approver_name,last_polled_at,status,tenant_id)"}},
 	"admin_events":        {grants: map[string]string{"conduit_gateway": "INSERT SELECT", "conduit_web": "INSERT"}},
 	"admin_events_id_seq": {grants: map[string]string{"conduit_gateway": "USAGE", "conduit_web": "USAGE"}},
 	"agent_mcp_keys":      {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_used_at,revoked_at)"}},

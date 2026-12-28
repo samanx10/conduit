@@ -1,6 +1,8 @@
-// Command conduit keeps a workspace's agents and approval policies in a file
-// in your own repository (config as code, Phase 10, ADR-011).
+// Command conduit connects a developer's MCP clients to Conduit (init, mcp;
+// Phase 11, C3, docs/CLI.md) and keeps a workspace's agents and approval
+// policies in a file in your own repository (config as code, ADR-011).
 //
+//	conduit init | mcp | status | open
 //	conduit validate [-f conduit.yaml]           check the file, offline
 //	conduit plan     [-f conduit.yaml] [--prune] what applying would change
 //	conduit apply    [-f conduit.yaml] [--prune] [--yes] [--credentials-out FILE]
@@ -102,9 +104,13 @@ type silent int
 
 func (s silent) Error() string { return fmt.Sprintf("exit %d", int(s)) }
 
-const usage = `conduit keeps a Conduit workspace's agents and approval policies in a file.
+const usage = `conduit connects your MCP clients to Conduit and keeps a workspace in a file.
 
 Usage:
+  conduit init     [--dry-run] [--undo]             put your MCP servers behind Conduit
+  conduit mcp      [--profile NAME]                 the MCP server your client starts
+  conduit status   [--profile NAME]                 check this machine's setup
+  conduit open     CALL_ID                          decide a held call in the browser
   conduit validate [-f conduit.yaml]                check the file without calling the gateway
   conduit plan     [-f conduit.yaml] [--prune]      show what apply would change
   conduit apply    [-f conduit.yaml] [--prune] [--yes] [--credentials-out FILE]
@@ -121,7 +127,8 @@ Environment:
 Exit codes: 0 done or no changes, 1 error, 2 bad usage or invalid file,
 3 plan --detailed-exitcode found changes.
 
-Run conduit <command> -h for a command's flags. Guide: docs/CONFIG-AS-CODE.md
+Run conduit <command> -h for a command's flags.
+Guides: docs/CLI.md (clients), docs/CONFIG-AS-CODE.md (workspace files).
 `
 
 // commands maps a command's name to what runs it.
@@ -131,6 +138,10 @@ var commands = map[string]func(context.Context, *env, []string) error{
 	"apply":    cmdApply,
 	"export":   cmdExport,
 	"server":   cmdServer,
+	"init":     cmdInit,
+	"mcp":      cmdMCP,
+	"status":   cmdStatus,
+	"open":     cmdOpen,
 	"version":  cmdVersion,
 }
 

@@ -27,3 +27,7 @@ test("exact links don't swallow their children, and unknown paths fall back", ()
   assert.equal(breadcrumbsFor("/app/unknown", nav)[0].label, "Overview");
   assert.equal(breadcrumbsFor("/elsewhere", nav)[0].label, "Overview");
 });
+
+test("a page outside the sidebar still has its own name", () => {
+  assert.equal(breadcrumbsFor("/app/cli", nav)[0].label, "CLI sign-in");
+});
