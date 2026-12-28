@@ -9,7 +9,7 @@ import { AuthChoice, Field } from "@/components/app/tools/ConnectionFields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
-import { SLUG_PATTERN, suggestSlug } from "@/lib/upstreams";
+import { type AuthKind, SLUG_PATTERN, suggestSlug } from "@/lib/upstreams";
 
 export function AddServerButton({ hint = true }: { hint?: boolean }) {
   const [open, setOpen] = useState(false);
@@ -35,7 +35,7 @@ function AddServerForm({ onCancel }: { onCancel: () => void }) {
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [typedSlug, setSlug] = useState<string | null>(null);
-  const [kind, setKind] = useState<"none" | "header">("none");
+  const [kind, setKind] = useState<AuthKind>("none");
   const [header, setHeader] = useState("Authorization");
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -50,7 +50,7 @@ function AddServerForm({ onCancel }: { onCancel: () => void }) {
         url: url.trim(),
         name: name.trim(),
         slug,
-        auth: kind === "none" ? { kind } : { kind, header: header.trim(), value: value.trim() },
+        auth: kind === "header" ? { kind, header: header.trim(), value: value.trim() } : { kind },
       });
       // Success redirects to the new server.
       if (res && !res.ok) setError(res.error);
@@ -77,7 +77,7 @@ function AddServerForm({ onCancel }: { onCancel: () => void }) {
         title="Lowercase letters and digits, starting with a letter"
         hint={`Starts its tools' names, as in ${slug || "github"}__create_issue. It can't be changed later.`}
       />
-      <AuthChoice value={kind} onChange={setKind} />
+      <AuthChoice value={kind} onChange={setKind} options={["none", "header", "oauth"]} />
       {kind === "header" ? (
         <>
           <Field label="Header" required value={header} onChange={(e) => setHeader(e.target.value)} />
@@ -91,6 +91,7 @@ function AddServerForm({ onCancel }: { onCancel: () => void }) {
           />
         </>
       ) : null}
+      {kind === "oauth" ? <p className="text-xs text-muted">Connect an account after you add the server.</p> : null}
       <p role="alert" className="text-13 text-fail empty:hidden">
         {error}
       </p>
@@ -100,7 +101,7 @@ function AddServerForm({ onCancel }: { onCancel: () => void }) {
         </Button>
         <Button type="submit" variant="primary" disabled={pending}>
           {pending ? <Spinner aria-hidden="true" /> : null}
-          {pending ? "Reading tools…" : "Add server"}
+          {pending ? (kind === "oauth" ? "Adding server…" : "Reading tools…") : "Add server"}
         </Button>
       </DialogFooter>
     </form>

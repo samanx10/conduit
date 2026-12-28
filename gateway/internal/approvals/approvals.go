@@ -110,7 +110,8 @@ var (
 	// withdrawn, or past that).
 	ErrDecided = errors.New("held call already decided")
 	// ErrUnavailable: approving would run a tool the agent no longer holds.
-	ErrUnavailable = errors.New("tool no longer granted or available")
+	ErrUnavailable   = errors.New("tool no longer granted or available")
+	ErrRunnerOffline = errors.New("the local runner is offline")
 	// ErrSelfApproval: the policy for this tool needs someone other than the
 	// person who created the agent.
 	ErrSelfApproval = errors.New("the agent's creator may not approve this call")
@@ -201,13 +202,14 @@ type Notifier interface {
 }
 
 type Service struct {
-	pool     *pgxpool.Pool
-	catalog  tools.Catalog
-	grants   pipeline.GrantChecker
-	ttl      time.Duration
-	log      *slog.Logger
-	notifier Notifier
-	policies *Policies
+	CheckAvailable func(context.Context, string, string, string) (bool, error)
+	pool           *pgxpool.Pool
+	catalog        tools.Catalog
+	grants         pipeline.GrantChecker
+	ttl            time.Duration
+	log            *slog.Logger
+	notifier       Notifier
+	policies       *Policies
 	// beforeExecute runs between the decision's commit and the execution's
 	// check (tests use it to commit a revoke in exactly that gap).
 	beforeExecute func()
@@ -607,6 +609,15 @@ func (s *Service) Decide(ctx context.Context, tenant, id string, approve bool, b
 		return current, ErrDecided
 	}
 	if approve {
+		if s.CheckAvailable != nil {
+			online, err := s.CheckAvailable(ctx, tenant, current.AgentID, current.Tool)
+			if err != nil {
+				return current, err
+			}
+			if !online {
+				return current, ErrRunnerOffline
+			}
+		}
 		// Approving runs the tool as the agent. If the agent has since lost
 		// the grant (or the tool is gone), refuse; the person can reject.
 		// This is the quick answer; the check that holds is repeated, with

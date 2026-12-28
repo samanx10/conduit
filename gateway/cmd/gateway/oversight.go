@@ -46,6 +46,7 @@ func startOversight(ctx context.Context, cfg config.Config, st *store.Store, api
 	}
 	if gov.Upstreams != nil {
 		catalog := gov.Registry
+		gov.Upstreams.OAuthFailed = notes.UpstreamAuthFailed
 		gov.Upstreams.Changed = func(tenant string) {
 			catalog.Invalidate(tenant)
 			policies.Invalidate(tenant)

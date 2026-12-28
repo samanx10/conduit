@@ -10,6 +10,7 @@ import (
 // The admin routes `conduit init` uses, all of them open to its sign-in.
 
 type upstreamDoc struct {
+	AuthKind      string  `json:"auth_kind"`
 	ID            string  `json:"id"`
 	Slug          string  `json:"slug"`
 	URL           string  `json:"url"`

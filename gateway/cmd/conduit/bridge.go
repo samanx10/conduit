@@ -87,6 +87,8 @@ func newBridge(remote *sdk.ClientSession, wait time.Duration) *bridge {
 // refresh mirrors the gateway's tool list. The server tells the client when it
 // changes.
 func (b *bridge) refresh(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	listed := map[string]*sdk.Tool{}
 	for t, err := range b.remote.Tools(ctx, nil) {
 		if err != nil {
@@ -94,8 +96,6 @@ func (b *bridge) refresh(ctx context.Context) error {
 		}
 		listed[t.Name] = t
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	var gone []string
 	for name := range b.tools {
 		if listed[name] == nil {
@@ -256,6 +256,27 @@ func cmdMCP(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 	defer remote.Close() //nolint:errcheck // the process is ending
+	b := newBridge(remote, *wait)
+	runners, err := readLocalRunners(e)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var finished chan struct{}
+	if r := runners[*name]; r.ID != "" && r.Gateway == p.Gateway && r.Agent == p.AgentID {
+		local := newLocalRunner(p, r, e.stderr)
+		finished = make(chan struct{})
+		go func() {
+			defer close(finished)
+			local.run(ctx, func() { _ = b.refresh(ctx) })
+		}()
+	}
+	defer func() {
+		cancel()
+		if finished != nil {
+			<-finished
+		}
+	}()
 	// Only protocol messages go to stdout.
-	return newBridge(remote, *wait).serve(ctx, io.NopCloser(e.stdin), nopWriteCloser{e.stdout}, e.stderr)
+	return b.serve(ctx, io.NopCloser(e.stdin), nopWriteCloser{e.stdout}, e.stderr)
 }

@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
+	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/netguard"
 	"github.com/samanx10/conduit/gateway/internal/obs"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/runner"
 	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
@@ -46,13 +50,18 @@ const (
 // Service is a workspace's MCP servers: their rows, their syncs and, through
 // Bind, their tools.
 type Service struct {
-	pool       *pgxpool.Pool
-	box        *secrets.Box
-	guard      netguard.Policy
-	client     *Client
-	interval   time.Duration
-	maxServers int
-	log        *slog.Logger
+	oauthGuard    netguard.Policy
+	oauthHTTP     *http.Client
+	oauthRedirect string
+	OAuthFailed   func(context.Context, pgx.Tx, string, string, string) error
+	RunnerQueue   *runner.Queue
+	pool          *pgxpool.Pool
+	box           *secrets.Box
+	guard         netguard.Policy
+	client        *Client
+	interval      time.Duration
+	maxServers    int
+	log           *slog.Logger
 
 	// Changed drops what this gateway caches about a workspace's tools and
 	// policies. CloseCalls ends the held calls of tools that are gone.
@@ -62,6 +71,7 @@ type Service struct {
 
 // Options configure New.
 type Options struct {
+	WebURL      string
 	Guard       netguard.Policy
 	Version     string
 	CallTimeout time.Duration
@@ -71,7 +81,17 @@ type Options struct {
 
 // New wires the service. A nil box refuses servers with a credential.
 func New(pool *pgxpool.Pool, box *secrets.Box, o Options, log *slog.Logger) *Service {
-	return &Service{pool: pool, box: box, guard: o.Guard, client: NewClient(o.Guard, o.Version, o.CallTimeout, log),
+	redirect := ""
+	if o.WebURL != "" {
+		redirect = strings.TrimRight(o.WebURL, "/") + "/oauth/upstream/callback"
+	}
+	oauthGuard := o.Guard
+	if o.Guard.AllowAll {
+		oauthGuard.AllowAll = false
+		oauthGuard.Private = append(slices.Clone(oauthGuard.Private),
+			netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128"))
+	}
+	return &Service{oauthGuard: oauthGuard, oauthHTTP: oauthGuard.Client(4, oauthTimeout), oauthRedirect: redirect, pool: pool, box: box, guard: o.Guard, client: NewClient(o.Guard, o.Version, o.CallTimeout, log),
 		interval: o.Interval, maxServers: o.MaxServers, log: log}
 }
 
@@ -116,15 +136,21 @@ func (s *Service) call(ctx context.Context, tenant string, t store.Tool, args js
 	if err != nil {
 		return nil, err
 	}
-	return s.client.Call(ctx, target, t.UpstreamName, args)
+	if target.RunnerID != "" {
+		return s.callRunner(ctx, tenant, target.RunnerID, t, args)
+	}
+	out, err := s.client.Call(ctx, target, t.UpstreamName, args)
+	s.recordOAuthReject(ctx, tenant, t.UpstreamID, target, err)
+	return out, err
 }
 
 func (s *Service) target(ctx context.Context, tenant, id string) (t Target, enabled bool, version time.Time, err error) {
 	var header *string
+	var kind string
 	var sealed []byte
 	err = s.pool.QueryRow(ctx, `
-		SELECT url, auth_header, credential_sealed, enabled, updated_at FROM mcp_upstreams
-		WHERE id = $1::uuid AND tenant_id = $2`, id, tenant).Scan(&t.URL, &header, &sealed, &enabled, &version)
+		SELECT COALESCE(url, ''), auth_header, credential_sealed, enabled, updated_at, COALESCE(runner_id::text, ''), auth_kind FROM mcp_upstreams
+		WHERE id = $1::uuid AND tenant_id = $2`, id, tenant).Scan(&t.URL, &header, &sealed, &enabled, &version, &t.RunnerID, &kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, false, version, store.ErrNotFound
 	}
@@ -132,6 +158,14 @@ func (s *Service) target(ctx context.Context, tenant, id string) (t Target, enab
 		return t, false, version, fmt.Errorf("read server: %w", err)
 	}
 	t.ID = id
+	if !enabled {
+		return t, enabled, version, nil
+	}
+	if kind == AuthOAuth {
+		value, err := s.oauthAccess(ctx, tenant, id, t.URL)
+		t.Header, t.Value, t.OAuth = "Authorization", "Bearer "+value, true
+		return t, enabled, version, err
+	}
 	if header != nil {
 		// The key this gateway has is not the one that sealed it: only a
 		// person can fix that, by sending the credential again.
@@ -299,6 +333,9 @@ func (s *Service) Add(ctx context.Context, tenant string, in Input, by adminlog.
 	if err != nil {
 		return "", Synced{}, err
 	}
+	if in.Auth.Kind == AuthOAuth {
+		return id, Synced{Skipped: []Skipped{}}, nil
+	}
 	out, err := s.sync(ctx, tenant, id)
 	return id, out, err
 }
@@ -333,7 +370,13 @@ func (s *Service) SyncNow(ctx context.Context, tenant, id string) (Synced, error
 // the difference in one. The server's own failure ends up in its status, and
 // is returned too.
 func (s *Service) sync(ctx context.Context, tenant, id string) (Synced, error) {
-	target, _, version, listErr := s.target(ctx, tenant, id)
+	target, enabled, version, listErr := s.target(ctx, tenant, id)
+	if target.RunnerID != "" {
+		return s.syncRunnerNow(ctx, tenant, target.RunnerID, id)
+	}
+	if listErr == nil && !enabled {
+		return Synced{}, invalid("Enable this server before syncing it.")
+	}
 	var e *Error
 	if listErr != nil && !errors.As(listErr, &e) {
 		return Synced{}, listErr
@@ -341,6 +384,7 @@ func (s *Service) sync(ctx context.Context, tenant, id string) (Synced, error) {
 	found := listing{skipped: []Skipped{}}
 	if listErr == nil {
 		found, listErr = s.client.list(ctx, target)
+		s.recordOAuthReject(ctx, tenant, id, target, listErr)
 	}
 	// The person who asked may be gone; what was read still counts.
 	ctx = context.WithoutCancel(ctx)
@@ -491,7 +535,17 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, tenant, id, slug string,
 func (s *Service) Run(ctx context.Context) {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
+	var pruned time.Time
 	for {
+		if time.Since(pruned) >= time.Hour {
+			if _, err := s.pool.Exec(ctx, `DELETE FROM upstream_oauth_states WHERE expires_at < now()`); err != nil && ctx.Err() == nil {
+				s.log.Warn("could not prune OAuth sign-ins")
+			}
+			if _, err := s.pool.Exec(ctx, `DELETE FROM runner_claims WHERE claimed_at < now()-interval '1 day'`); err != nil && ctx.Err() == nil {
+				s.log.Warn("could not prune runner claims")
+			}
+			pruned = time.Now()
+		}
 		if err := s.SyncDue(ctx); err != nil && ctx.Err() == nil {
 			s.log.Error("sync MCP servers", "error", err)
 		}
@@ -510,7 +564,9 @@ func (s *Service) SyncDue(ctx context.Context) error {
 		rows, err := s.pool.Query(ctx, `
 			UPDATE mcp_upstreams u SET lease_until = now() + make_interval(secs => $1)
 			FROM (SELECT id FROM mcp_upstreams
-				WHERE enabled AND next_sync_at <= now() AND (lease_until IS NULL OR lease_until < now())
+				WHERE enabled AND transport='http'
+					AND (auth_kind <> 'oauth' OR EXISTS (SELECT 1 FROM upstream_oauth o WHERE o.upstream_id=mcp_upstreams.id AND NOT o.failed))
+					AND next_sync_at <= now() AND (lease_until IS NULL OR lease_until < now())
 				ORDER BY next_sync_at LIMIT $2 FOR UPDATE SKIP LOCKED) due
 			WHERE u.id = due.id RETURNING u.id::text, u.tenant_id`, syncLease.Seconds(), syncBatch)
 		if err != nil {

@@ -70,6 +70,7 @@ type CodedError interface {
 
 // Codes of failed calls to MCP servers.
 const (
+	CodeRunnerOffline       = "RUNNER_OFFLINE"
 	CodeUpstreamUnavailable = "UPSTREAM_UNAVAILABLE"
 	CodeUpstreamAuth        = "UPSTREAM_AUTH"
 	CodeUpstreamTimeout     = "UPSTREAM_TIMEOUT"
@@ -78,6 +79,7 @@ const (
 
 // CodeDetails is what each code means, in words for the agent.
 var CodeDetails = map[string]string{
+	CodeRunnerOffline:       "the machine hosting this tool is offline; the tool did not run",
 	CodeUpstreamUnavailable: "the server behind this tool can't be reached right now; the tool did not run",
 	CodeUpstreamAuth:        "the server behind this tool refused Conduit's credential; the tool did not run. A workspace admin has to fix it",
 	CodeUpstreamTimeout:     "the server behind this tool didn't answer in time; the tool may have run, so check before calling it again",

@@ -16,6 +16,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/audit"
 	"github.com/samanx10/conduit/gateway/internal/auth"
+	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
@@ -26,11 +27,12 @@ import (
 // no agent signing key is configured: the admin API still works, but no agent
 // can get a token and /mcp answers 503.
 type Governance struct {
-	Tokens   *auth.AgentTokens
-	Key      *auth.AgentKey
-	MCP      http.Handler
-	Audit    *audit.Log
-	Registry *tools.TenantCatalog
+	RunnerAuth *pipeline.Authenticator
+	Tokens     *auth.AgentTokens
+	Key        *auth.AgentKey
+	MCP        http.Handler
+	Audit      *audit.Log
+	Registry   *tools.TenantCatalog
 	// Upstreams are workspaces' own MCP servers; nil when switched off.
 	Upstreams *upstream.Service
 	// Approvals holds high-risk calls; humans decide them on /v1/approvals.

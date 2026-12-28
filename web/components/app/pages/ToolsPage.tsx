@@ -1,4 +1,4 @@
-import { Wrench } from "lucide-react";
+import { OctagonX, Wrench } from "lucide-react";
 import Link from "next/link";
 import { Suspense } from "react";
 
@@ -12,7 +12,14 @@ import { formatTimestamp, plural } from "@/lib/format";
 import { listUpstreams } from "@/lib/governance";
 import { serverStatus } from "@/lib/upstreams";
 
-export function ToolsPage({ user }: { user: WorkspaceUser }) {
+const OAUTH_STATUS: Record<string, { title: string; body: string; error?: boolean }> = {
+  cancelled: { title: "Account sign-in cancelled", body: "Open the server to start sign-in again." },
+  expired: { title: "Sign-in session expired", body: "Open the server to connect or reconnect your account.", error: true },
+  failed: { title: "Could not connect the account", body: "Open the server and check its sign-in settings.", error: true },
+};
+
+export function ToolsPage({ user, oauthStatus }: { user: WorkspaceUser; oauthStatus?: string }) {
+  const notice = oauthStatus && Object.hasOwn(OAUTH_STATUS, oauthStatus) ? OAUTH_STATUS[oauthStatus] : null;
   return (
     <>
       <PageHeader
@@ -21,6 +28,18 @@ export function ToolsPage({ user }: { user: WorkspaceUser }) {
         description="Connect your own MCP servers. Their tools get the same grants, approval rules and audit log as the built-in ones."
         actions={<AddServerButton />}
       />
+      {notice ? (
+        <div
+          role={notice.error ? "alert" : "status"}
+          className={notice.error ? "mb-4 flex gap-3 rounded-md border border-fail/30 bg-fail-soft p-3 text-sm" : "mb-4 text-sm"}
+        >
+          {notice.error ? <OctagonX aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-fail" /> : null}
+          <div>
+            <h2 className="font-medium text-fg">{notice.title}</h2>
+            <p className="mt-1 text-muted">{notice.body}</p>
+          </div>
+        </div>
+      ) : null}
       <Suspense fallback={<Skeleton className="h-48 w-full" />}>
         <ServerList />
       </Suspense>
@@ -60,14 +79,14 @@ async function ServerList() {
     );
   }
   return (
-    <ul className="divide-y divide-line border-y border-line">
+    <ul className="@container divide-y divide-line border-y border-line">
       {upstreams.map((u) => {
         const status = serverStatus(u);
         return (
           <li key={u.id}>
             <Link
               href={`/app/tools/${u.id}`}
-              className="grid gap-x-6 gap-y-2 py-4 hover:bg-raised focus-visible:outline-2 focus-visible:outline-accent sm:grid-cols-[minmax(0,1fr)_10rem_12rem] sm:items-center sm:px-2"
+              className="grid gap-x-6 gap-y-2 py-4 hover:bg-raised focus-visible:outline-2 focus-visible:outline-accent @2xl:grid-cols-[minmax(0,1fr)_10rem_12rem] @2xl:items-center @2xl:px-2"
             >
               <span className="min-w-0">
                 <span className="flex flex-wrap items-center gap-2">
@@ -77,8 +96,8 @@ async function ServerList() {
                   ) : null}
                   {u.managed ? <Tag>managed in code</Tag> : null}
                 </span>
-                <span className="mt-1 block font-mono text-xs break-all text-muted">
-                  {u.slug} · {u.host}
+                <span className="mt-1 block font-mono text-xs wrap-anywhere text-muted">
+                  {u.slug} · {u.transport === "runner" ? "Local runner" : u.host}
                 </span>
               </span>
               <span className="flex flex-col gap-1">

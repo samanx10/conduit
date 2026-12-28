@@ -16,6 +16,7 @@ import (
 
 // cliWrites are the changes a CLI key may make.
 var cliWrites = map[string]bool{
+	"POST /v1/runners":               true,
 	"POST /v1/upstreams":             true,
 	"PATCH /v1/upstreams/{id}":       true,
 	"POST /v1/upstreams/{id}/sync":   true,

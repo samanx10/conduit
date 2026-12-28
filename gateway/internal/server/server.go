@@ -80,8 +80,10 @@ func (s *Server) Handler() http.Handler {
 	s.registerEmbeddings(rt)
 	s.registerConfig(rt)
 	s.registerUpstreams(rt)
+	s.registerUpstreamOAuth(rt)
 	s.registerCLI(rt)
 	s.registerSlack(rt)
+	s.registerRunner(rt)
 	s.routes = rt.rules
 	// Outside in: CORS answers preflights, every request gets an id, the
 	// request line is logged (with what handlers learned about it), and a

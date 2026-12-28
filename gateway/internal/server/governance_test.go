@@ -180,7 +180,8 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	started := time.Now()
 	pipe.SetClock(func() time.Time { return started })
 	e.activity = st.NewActivity(time.Minute, log)
-	handler := mcp.New(pipeline.Authenticator{Tokens: e.tokens, Agents: st, Keys: st, Seen: e.activity}, st, registry, pipe, log)
+	authn := pipeline.Authenticator{Tokens: e.tokens, Agents: st, Keys: st, Seen: e.activity}
+	handler := mcp.New(authn, st, registry, pipe, log)
 	handler.SetWebURL("http://web.test")
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -196,7 +197,7 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	api := server.New(st, verifier, repo, log, nil)
 	srv := httptest.NewUnstartedServer(nil)
 	e.url = "http://" + srv.Listener.Addr().String()
-	gov := &server.Governance{Tokens: e.tokens, Key: key, MCP: handler, StaticMCP: handler.StaticKeys(), Audit: auditLog,
+	gov := &server.Governance{RunnerAuth: &authn, Tokens: e.tokens, Key: key, MCP: handler, StaticMCP: handler.StaticKeys(), Audit: auditLog,
 		Registry: registry, Upstreams: e.servers, Approvals: held, TokenLimiter: ratelimit.NewMemory(),
 		TokenLimit: ratelimit.Limit{PerMinute: 6000, Burst: 1000},
 		Agents:     server.AgentSettings{PublicURL: e.url, WebURL: "http://web.test", RotateOverlap: 10 * time.Minute, MaxAgents: 100}}

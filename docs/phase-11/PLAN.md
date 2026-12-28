@@ -719,6 +719,8 @@ Use a fake Slack server.
 
 **Depends on:** C3. **Outcome:** servers started with `npx` or `docker` also go through the pipeline.
 
+The [CLI guide](../CLI.md#local-stdio-servers) covers setup and recovery. Postgres records a durable claim so a Redis restart cannot replay a dispatched call.
+
 Most local MCP servers are stdio, and the gateway can't start them. The bridge can, because the client already keeps it running.
 
 ```text
@@ -762,6 +764,8 @@ The call goes up to the gateway to be decided and comes back down to run. The br
 ### C6. OAuth upstreams
 
 **Depends on:** C2. **Outcome:** servers that need sign-in can be connected.
+
+See [OAuth accounts](../MCP-SERVERS.md#oauth-accounts) for connection and recovery. The callback runs on the signed-in web app and completes the exchange through the gateway.
 
 - Migration `00270_upstream_oauth.sql`: `auth_kind` gains `oauth`; a table for client registration, sealed access and refresh tokens, expiry and scopes; and a table for pending sign-ins (state hash, sealed PKCE verifier, user, expiry).
 - Follow the MCP authorization spec: protected-resource metadata, authorization-server metadata, PKCE S256, and the `resource` parameter. VERIFY against the current revision; the SDK includes an `OAuthHandler` worth evaluating first.

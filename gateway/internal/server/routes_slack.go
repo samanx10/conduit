@@ -130,6 +130,8 @@ func (s *Server) DecideSlack(ctx context.Context, d notify.SlackDecision) (strin
 		return "This call is already " + statusWords(call.Status) + ".", nil
 	case errors.Is(err, approvals.ErrSelfApproval):
 		return "Another workspace admin needs to approve this call.", nil
+	case errors.Is(err, approvals.ErrRunnerOffline):
+		return "The local runner is offline. Open its MCP client and try again.", nil
 	case errors.Is(err, approvals.ErrNotFound), errors.Is(err, approvals.ErrUnavailable), errors.Is(err, approvals.ErrToolChanged):
 		return "This call could not be decided. Open it in Conduit for details.", nil
 	default:

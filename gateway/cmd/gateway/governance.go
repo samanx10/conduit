@@ -18,6 +18,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/runner"
 	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/server"
 	"github.com/samanx10/conduit/gateway/internal/store"
@@ -103,6 +104,11 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	authn := pipeline.Authenticator{Tokens: tokens, Agents: st, Keys: st, Seen: activity}
 
 	gov.Tokens, gov.Key = tokens, key
+	gov.RunnerAuth = &authn
+	if servers != nil {
+		servers.RunnerQueue = &runner.Queue{Redis: rdb}
+		held.CheckAvailable = servers.CanApprove
+	}
 	gov.TokenLimiter = ratelimit.NewRedis(rdb)
 	gov.TokenLimit = ratelimit.Limit{PerMinute: cfg.OAuthRatePerMinute, Burst: cfg.OAuthRateBurst}
 	gov.TokenIPLimit = ratelimit.Limit{PerMinute: cfg.Agents.OAuthIPRatePerMinute, Burst: cfg.Agents.OAuthIPRateBurst}
@@ -135,6 +141,7 @@ func upstreams(cfg config.Config, st *store.Store, log *slog.Logger) (*upstream.
 	}
 	log.Info("MCP servers ready", "sync_every", u.SyncInterval, "private_ranges", len(u.Private), "any_address", cfg.Dev)
 	return upstream.New(st.Pool(), box, upstream.Options{
+		WebURL:  cfg.Oversight.WebURL,
 		Guard:   netguard.Policy{Private: u.Private, AllowAll: cfg.Dev},
 		Version: mcp.Version, CallTimeout: u.CallTimeout, Interval: u.SyncInterval, MaxServers: u.MaxServers,
 	}, log), nil

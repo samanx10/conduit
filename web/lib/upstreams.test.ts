@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { manifestToYaml } from "./config-as-code.ts";
-import { groupByServer, groupTools, SLUG_PATTERN, stableJson, suggestSlug, syncSummary, type UpstreamTool } from "./upstreams.ts";
+import { groupByServer, groupTools, serverStatus, SLUG_PATTERN, stableJson, statusFix, suggestSlug, syncSummary, type UpstreamTool } from "./upstreams.ts";
 
 const tool = (name: string, review_state: UpstreamTool["review_state"], read_only_hint = false): UpstreamTool => ({
   name,
@@ -73,4 +73,13 @@ agents: {}
 policies: []
 `,
   );
+});
+
+test("OAuth and runner status show what the operator can do", () => {
+  assert.equal(serverStatus({ auth_kind: "oauth", status: "pending", enabled: true, has_credential: false }).label, "Waiting for sign-in");
+  assert.equal(serverStatus({ auth_kind: "oauth", status: "pending", enabled: true, has_credential: true }).label, "Not read yet");
+  assert.equal(serverStatus({ transport: "runner", runner_online: false, status: "ok", enabled: true }).label, "Runner offline");
+  assert.equal(serverStatus({ transport: "runner", runner_online: false, status: "ok", enabled: false }).label, "Switched off");
+  assert.match(statusFix({ auth_kind: "oauth", has_credential: true, status: "auth_failed" }) ?? "", /Reconnect/);
+  assert.match(statusFix({ transport: "runner", runner_online: false, auth_kind: "none", has_credential: false, status: "ok" }) ?? "", /MCP client/);
 });

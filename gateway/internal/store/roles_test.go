@@ -126,6 +126,10 @@ var expectedGrants = map[string]relGrants{
 	"tools": {grants: map[string]string{
 		"conduit_gateway": "DELETE INSERT SELECT UPDATE(created_at,description,input_schema,pending_spec,read_only_hint,review_state,risk,spec_hash,title,updated_at)",
 	}},
+	"upstream_oauth":        {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT UPDATE(expires_at,failed,scopes,sealed)"}},
+	"upstream_oauth_states": {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT"}},
+	"runner_claims":         {grants: map[string]string{"conduit_gateway": "DELETE INSERT SELECT"}},
+	"runners":               {grants: map[string]string{"conduit_gateway": "INSERT SELECT UPDATE(last_seen,revoked_at)"}},
 	"mcp_upstreams": {grants: map[string]string{
 		"conduit_gateway": "DELETE INSERT SELECT UPDATE(auth_header,auth_kind,credential_sealed,enabled,last_error,last_synced_at,lease_until,managed_by,name,next_sync_at,status,updated_at,url)",
 	}},

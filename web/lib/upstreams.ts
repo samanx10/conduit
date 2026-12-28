@@ -3,6 +3,8 @@
 
 import type { Managed } from "./config-as-code.ts";
 
+export type AuthKind = "none" | "header" | "oauth";
+
 /** `GET /v1/upstreams` (gateway/internal/upstream/store.go). `url` is empty below admin. */
 export type Upstream = {
   id: string;
@@ -10,7 +12,9 @@ export type Upstream = {
   name: string;
   url: string;
   host: string;
-  auth_kind: "none" | "header";
+  auth_kind: AuthKind;
+  transport?: "http" | "runner";
+  runner_online?: boolean;
   auth_header: string | null;
   has_credential: boolean;
   enabled: boolean;
@@ -88,15 +92,27 @@ export const STATUS: Record<Upstream["status"], { dot: "queued" | "pass" | "fail
   invalid: { dot: "fail", label: "Not an MCP server" },
 };
 
-export function serverStatus(u: Pick<Upstream, "status" | "enabled">) {
-  return u.enabled ? STATUS[u.status] : ({ dot: "queued", label: "Switched off" } as const);
+export function serverStatus(u: Pick<Upstream, "status" | "enabled" | "transport" | "runner_online"> &
+  Partial<Pick<Upstream, "auth_kind" | "has_credential">>) {
+  if (!u.enabled) return { dot: "queued", label: "Switched off" } as const;
+  if (u.transport === "runner" && u.runner_online === false) {
+    return { dot: "fail", label: "Runner offline" } as const;
+  }
+  if (u.auth_kind === "oauth" && u.status === "pending" && !u.has_credential) {
+    return { dot: "queued", label: "Waiting for sign-in" } as const;
+  }
+  return STATUS[u.status];
 }
 
 /** What to do about a failed sync. Null while there is nothing to fix. */
-export function statusFix(u: Pick<Upstream, "status" | "auth_kind" | "has_credential">): string | null {
+export function statusFix(u: Pick<Upstream, "status" | "auth_kind" | "has_credential" | "transport" | "runner_online">): string | null {
+  if (u.transport === "runner") {
+    return u.runner_online === false ? "Start the MCP client that runs this server to bring it online." : null;
+  }
   switch (u.status) {
     case "auth_failed":
-      if (u.auth_kind === "none") return "The server asks for sign-in. Edit the connection and add its auth header.";
+      if (u.auth_kind === "oauth") return "Reconnect your account to restore the server's tools.";
+      if (u.auth_kind === "none") return "Edit the connection to add a header. For OAuth, add a server with OAuth sign-in.";
       return u.has_credential ? "Edit the connection and enter a current credential." : "Edit the connection and enter the credential.";
     case "unreachable":
       return "Check that the server is running and reachable from the gateway, then sync again.";

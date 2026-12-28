@@ -68,6 +68,9 @@ func callerLabel(raw json.RawMessage) string {
 
 // Describe is what a payload says.
 func Describe(p Payload) Summary {
+	if p.Type == EventUpstreamAuthFailed {
+		return Summary{Subject: "Reconnect an MCP server", Lines: []string{p.Message}, Action: "Open server settings", Link: p.Links.Server}
+	}
 	if p.Type == EventTest || p.Call == nil {
 		msg := p.Message
 		if msg == "" {

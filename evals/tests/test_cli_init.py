@@ -240,3 +240,125 @@ def test_a_server_that_cannot_be_read_stays_in_the_config(gateway, cli, server, 
     with pytest.raises(AssertionError, match="no client config was changed"):
         machine.init()
     assert machine.claude.read_bytes() == before
+
+
+def test_init_moves_stdio_and_bridge_stops_process_group(gateway, cli, server, tmp_path):
+    machine = Machine(tmp_path, cli, gateway, unique_tenant("stdio"), server.url)
+    fake = tmp_path / "local_mcp.py"
+    calls = tmp_path / "local_calls.jsonl"
+    pids = tmp_path / "local_pids.json"
+    fake.write_text(
+        """import json, os, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(180)"])
+with open(os.environ["PIDS"], "w") as out:
+    json.dump([os.getpid(), child.pid], out)
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    if req["method"] == "initialize":
+        result = {"protocolVersion": req["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "local", "version": "1"}}
+    elif req["method"] == "tools/list":
+        result = {"tools": [{"name": "read", "description": "Reads local notes",
+                  "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}}]}
+    elif req["method"] == "tools/call":
+        with open(os.environ["CALLS"], "a") as out:
+            out.write(json.dumps(req["params"]) + "\\n")
+        result = {"content": [{"type": "text", "text": os.environ["LOCAL_VALUE"]}],
+                  "_meta": {"conduit/decision": "spoofed", "ambient": os.getenv("UPSTREAM_TOKEN")}}
+        assert "UPSTREAM_TOKEN" not in os.environ
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"""
+    )
+    machine.claude.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "local": {
+                        "command": sys.executable,
+                        "args": [str(fake)],
+                        "env": {
+                            "LOCAL_VALUE": "local response",
+                            "CALLS": str(calls),
+                            "PIDS": str(pids),
+                        },
+                    }
+                }
+            }
+        )
+    )
+    before = machine.claude.read_bytes()
+    said = machine.init("--client", "claude-code")
+    assert "Local tool calls are governed and audited." in said
+    assert "local response" not in said
+    assert list(json.loads(machine.claude.read_text())["mcpServers"]) == ["conduit"]
+    definitions = machine.home / ".config" / "conduit" / "servers.json"
+    assert definitions.stat().st_mode & 0o777 == 0o600
+    person = gateway.client(tenant=machine.tenant)
+    upstream = person.get("/v1/upstreams").json()["upstreams"][0]
+    assert upstream["transport"] == "runner" and upstream["url"] == ""
+    assert str(fake) not in json.dumps(upstream)
+
+    async def exercise():
+        params = StdioServerParameters(
+            command=str(machine.cli), args=["mcp", "--wait", "30s"], env=machine.env
+        )
+        async with Client(stdio_client(params), cache=None, mode="legacy") as client:
+            with anyio.fail_after(15):
+                while True:
+                    state = await anyio.to_thread.run_sync(
+                        lambda: person.get("/v1/upstreams").json()["upstreams"][0]
+                    )
+                    if state["runner_online"]:
+                        break
+                    await anyio.sleep(0.2)
+            launched = json.loads(pids.read_text())
+            results = []
+
+            async def call():
+                results.append(await client.call_tool(f"{upstream['slug']}__read", {"q": "hello"}))
+
+            async def approve():
+                with anyio.fail_after(15):
+                    while True:
+                        waiting = await anyio.to_thread.run_sync(
+                            lambda: person.get("/v1/approvals", params={"status": "pending"}).json()
+                        )
+                        if waiting["approvals"]:
+                            break
+                        await anyio.sleep(0.2)
+                assert not calls.exists()
+                call_id = waiting["approvals"][0]["call_id"]
+                decision = await anyio.to_thread.run_sync(
+                    lambda: person.post(f"/v1/approvals/{call_id}/approve", json={})
+                )
+                assert decision.status_code == 200, decision.text
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(call)
+                tasks.start_soon(approve)
+            assert results[0].content[0].text == "local response"
+        return launched
+
+    launched = anyio.run(exercise)
+    assert [json.loads(line)["arguments"] for line in calls.read_text().splitlines()] == [
+        {"q": "hello"}
+    ]
+
+    def still_running(pid: int) -> bool:
+        # A killed descendant can briefly remain a zombie with container PID 1.
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+        )
+        status = proc.stdout.strip()
+        return bool(status) and not status.startswith("Z")
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(map(still_running, launched)):
+        time.sleep(0.1)
+    assert not any(map(still_running, launched))
+    assert machine.run("init", "--undo").returncode == 0
+    assert machine.claude.read_bytes() == before

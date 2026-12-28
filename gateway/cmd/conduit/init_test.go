@@ -140,8 +140,8 @@ func TestDiscover(t *testing.T) {
 func TestClassifyAndExpand(t *testing.T) {
 	for url, want := range map[string]string{
 		"https://mcp.example.com/mcp":     stateReady,
-		"http://localhost:3000/mcp":       stateLocal,
-		"http://127.0.0.1/mcp":            stateLocal,
+		"http://localhost:3000/mcp":       stateLocalHTTP,
+		"http://127.0.0.1/mcp":            stateLocalHTTP,
 		"https://x.example.com/mcp?key=1": stateUnsupported,
 		"https://u:p@x.example.com/mcp":   stateUnsupported,
 		"":                                stateUnsupported,
@@ -181,7 +181,7 @@ func TestCredentials(t *testing.T) {
 			url: "https://x.example.com", headers: map[string]string{"Authorization": token},
 		}
 	}
-	plan, err := credentials(context.Background(), e, []server{at("a", "${A}"), at("b", "one"), at("c", "${B}"), at("d", "${B}")})
+	plan, err := credentials(context.Background(), e, []server{at("a", "${A}"), at("b", "one"), at("c", "${B}"), at("d", "${B}")}, "/tmp")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -143,7 +143,7 @@ func (s *Service) CurrentIn(ctx context.Context, q store.Querier, tenant string)
 	if tenant == "" {
 		return nil, store.ErrNoTenant
 	}
-	rows, err := q.Query(ctx, `SELECT `+serverColumns+` FROM mcp_upstreams u WHERE u.tenant_id = $1 ORDER BY u.slug`, tenant)
+	rows, err := q.Query(ctx, `SELECT `+serverColumns+` FROM mcp_upstreams u WHERE u.tenant_id = $1 AND u.transport = 'http' AND u.auth_kind <> 'oauth' ORDER BY u.slug`, tenant)
 	if err != nil {
 		return nil, fmt.Errorf("list servers: %w", err)
 	}
@@ -206,7 +206,7 @@ func (s *Service) LockTx(ctx context.Context, tx pgx.Tx, tenant string, ids []st
 
 // CreateTx connects a server a file declares. It has no credential yet.
 func (s *Service) CreateTx(ctx context.Context, tx pgx.Tx, tenant, slug string, spec Spec, by adminlog.Actor) (string, error) {
-	id, err := s.insert(ctx, tx, tenant, slug, spec, "", by)
+	id, err := s.insert(ctx, tx, tenant, slug, spec, "", "", by)
 	if err != nil {
 		return "", err
 	}

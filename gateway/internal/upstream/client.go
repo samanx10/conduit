@@ -58,10 +58,12 @@ const (
 
 // Target is where and how to reach one server.
 type Target struct {
-	ID     string
-	URL    string
-	Header string // empty: no credential
-	Value  string
+	OAuth    bool
+	RunnerID string
+	ID       string
+	URL      string
+	Header   string // empty: no credential
+	Value    string
 }
 
 // key identifies the connection: a changed URL or credential is another one.

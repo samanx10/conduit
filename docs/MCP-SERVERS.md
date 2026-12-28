@@ -7,9 +7,9 @@ never sees.
 
 ## What works
 
-Remote servers over **Streamable HTTP**, with no authentication or a static header such as
-`Authorization: Bearer <token>`. Not yet: servers that need an OAuth sign-in, local
-(stdio) servers such as `npx ...`, and the old HTTP+SSE transport.
+Conduit supports **Streamable HTTP** with no authentication, a static header such as
+`Authorization: Bearer <token>`, or OAuth sign-in. Use [`conduit init`](CLI.md#local-stdio-servers)
+to bring local stdio servers through the CLI bridge. Servers using the older HTTP+SSE transport need to switch to Streamable HTTP.
 
 ## Connect one
 
@@ -70,3 +70,18 @@ workspace.
 Credentials need `CONDUIT_SECRETS_KEY`. Public addresses only, unless
 `UPSTREAM_ALLOW_PRIVATE_CIDRS` opens internal ranges. All settings:
 [Deployment](DEPLOYMENT.md).
+
+
+## OAuth accounts
+
+Choose **OAuth sign-in** when adding a protected Streamable HTTP server. On the server page, select **Connect account**. If the issuer needs manual registration, register the following callback URL, then enter the client ID and any client secret in Conduit.
+
+```
+<WEB_PUBLIC_URL>/oauth/upstream/callback
+```
+
+The gateway needs `CONDUIT_SECRETS_KEY` to store the credentials. In production use HTTPS for the web app, the MCP server and the issuer. Conduit discovers the issuer through the server's protected resource metadata, then uses its OAuth or OpenID metadata. The issuer needs PKCE S256. Automatic registration uses Dynamic Client Registration when the issuer offers it. [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+
+The account's access is shared with the workspace. Use a service account whose permissions match the tools you intend to grant. After sign-in, review and grant the imported tools as usual. If the grant is revoked or refresh fails, the gateway stops using the credential, marks the server as needing sign-in and queues a reconnect notice through the workspace's enabled channels. Open the server page to reconnect. Deleting the server removes the stored credentials and requests revocation when the issuer supports it.
+
+OAuth connections and local runners are enrolled interactively. The workspace YAML export includes declarative HTTP servers and excludes these connections.

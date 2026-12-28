@@ -56,13 +56,17 @@ func sources(e *env, cwd string) ([]source, error) {
 
 // server is one entry of a source.
 type server struct {
-	source  source
-	name    string
-	url     string // with variables still in it
-	headers map[string]string
-	command string
-	args    []string
-	kind    string // the entry's "type"
+	source           source
+	name             string
+	url              string // with variables still in it
+	headers          map[string]string
+	command          string
+	dir              string
+	environment      map[string]string
+	unsupportedLocal bool
+	oauth            bool
+	args             []string
+	kind             string // the entry's "type"
 }
 
 // readSource lists a source's servers. A missing file or object is none.
@@ -81,16 +85,31 @@ func readSource(s source) ([]server, error) {
 	var out []server
 	for _, m := range obj.members {
 		var entry struct {
-			Type    string            `json:"type"`
-			URL     string            `json:"url"`
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Headers map[string]string `json:"headers"`
+			Type     string            `json:"type"`
+			URL      string            `json:"url"`
+			Command  string            `json:"command"`
+			Args     []string          `json:"args"`
+			Headers  map[string]string `json:"headers"`
+			Env      map[string]string `json:"env"`
+			CWD      string            `json:"cwd"`
+			Disabled bool              `json:"disabled"`
 		}
-		if json.Unmarshal(m.value, &entry) != nil {
+		if json.Unmarshal(m.value, &entry) != nil || entry.Disabled {
 			continue // not a server entry; left where it is
 		}
-		out = append(out, server{source: s, name: m.key, url: entry.URL, headers: entry.Headers, command: entry.Command, args: entry.Args, kind: entry.Type})
+		unsupported := false
+		if entry.Command != "" {
+			var fields map[string]json.RawMessage
+			_ = json.Unmarshal(m.value, &fields)
+			for key := range fields {
+				switch key {
+				case "command", "args", "env", "cwd", "type", "disabled":
+				default:
+					unsupported = true
+				}
+			}
+		}
+		out = append(out, server{source: s, name: m.key, url: entry.URL, headers: entry.Headers, command: entry.Command, args: entry.Args, kind: entry.Type, dir: entry.CWD, environment: entry.Env, unsupportedLocal: unsupported})
 	}
 	return out, nil
 }
@@ -143,8 +162,9 @@ func (s server) expand(v string, getenv func(string) string, value func(name str
 // Why an entry stays where it is.
 const (
 	stateReady       = "ready"
-	stateLocal       = "runs on this machine, not moved yet"
-	stateSignIn      = "needs sign-in, not moved yet"
+	stateLocal       = "runs on this machine"
+	stateLocalHTTP   = "loopback HTTP server stays on this machine"
+	stateSignIn      = "needs sign-in"
 	stateUnsupported = "not supported yet"
 )
 
@@ -153,8 +173,12 @@ const (
 // only when the gateway is on this machine too.
 func (s server) classify(localGateway bool) (state, why string) {
 	switch {
-	case s.command != "" || s.kind == "stdio":
+	case s.unsupportedLocal:
+		return stateUnsupported, "its stdio options cannot be preserved"
+	case s.command != "" && (s.kind == "" || s.kind == "stdio") && s.url == "":
 		return stateLocal, ""
+	case s.command != "" || s.kind == "stdio":
+		return stateUnsupported, "invalid stdio definition"
 	case s.url == "":
 		return stateUnsupported, "it has no URL"
 	case s.kind == "sse":
@@ -170,7 +194,7 @@ func (s server) classify(localGateway bool) (state, why string) {
 	case u.User != nil || u.RawQuery != "" || u.Fragment != "":
 		return stateUnsupported, "its URL holds a user or a query"
 	case !localGateway && (isLoopback(u.Hostname()) || net.ParseIP(u.Hostname()).IsUnspecified()):
-		return stateLocal, ""
+		return stateLocalHTTP, ""
 	}
 	return stateReady, ""
 }

@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 
 import type { ActionState } from "@/lib/action-state";
 import { apiDelete, apiPatch, apiPost, type ApiResult } from "@/lib/api";
+import { beginConnection } from "@/lib/connection-oauth";
 import type { Synced, UpstreamDetail } from "@/lib/upstreams";
 
 /**
@@ -15,7 +16,7 @@ import type { Synced, UpstreamDetail } from "@/lib/upstreams";
 
 export type Outcome = { ok: true; synced?: Synced } | { ok: false; error: string; code?: string | null };
 
-export type Auth = { kind: "none" } | { kind: "header"; header: string; value: string };
+export type Auth = { kind: "none" | "oauth" } | { kind: "header"; header: string; value: string };
 
 const path = (id: string) => `/v1/upstreams/${encodeURIComponent(id)}`;
 
@@ -75,4 +76,11 @@ export async function unmanageServer(_prev: ActionState, form: FormData): Promis
   if (!result.ok) return { error: failure(result).error };
   revalidate();
   return { error: null };
+}
+
+export async function startUpstreamSignIn(id: string, clientId: string, clientSecret: string): Promise<{ error: string }> {
+  return beginConnection("upstream", `${path(id)}/oauth/start`, {
+    client_id: clientId.trim() || undefined,
+    client_secret: clientSecret || undefined,
+  });
 }

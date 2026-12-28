@@ -174,6 +174,8 @@ func (s *Server) writeDecision(w http.ResponseWriter, p auth.Principal, call app
 		writeJSON(w, http.StatusNotFound, errorBody("No such held call"))
 	case errors.Is(err, approvals.ErrDecided):
 		writeJSON(w, http.StatusConflict, map[string]any{"detail": "This call is already " + statusWords(call.Status), "approval": call})
+	case errors.Is(err, approvals.ErrRunnerOffline):
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": "Open the MCP client on the machine hosting this tool, then approve again.", "code": "RUNNER_OFFLINE", "approval": call})
 	case errors.Is(err, approvals.ErrUnavailable):
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"detail":   "The agent no longer holds a grant for " + call.Tool + ", so it can't run. Reject it instead.",

@@ -7,6 +7,7 @@ import { type Auth, removeServer, syncServer, unmanageServer, updateServer } fro
 import { DemoLock } from "@/components/app/DemoLock";
 import { ManagedBadge, ManagedEditNote, ManagedRemoveNote, UnmanageDialog } from "@/components/app/governance/Managed";
 import { AuthChoice, Field } from "@/components/app/tools/ConnectionFields";
+import { UpstreamSignIn } from "@/components/app/tools/UpstreamSignIn";
 import { useCan } from "@/components/app/WorkspaceProvider";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -21,6 +22,11 @@ export function ServerActions({ server }: { server: Upstream }) {
   const [pending, start] = useTransition();
   const badge = useRef<HTMLButtonElement>(null);
   const close = () => setPanel(null);
+  const oauth = server.auth_kind === "oauth";
+  const runner = server.transport === "runner";
+  const localOrOAuth = runner || oauth;
+  const needsSignIn = oauth && (!server.has_credential || server.status === "auth_failed");
+  const canSync = !runner && !needsSignIn;
 
   function sync() {
     setBusy("sync");
@@ -56,15 +62,18 @@ export function ServerActions({ server }: { server: Upstream }) {
       ) : null}
       <DemoLock min="admin">
         <div className="flex flex-wrap gap-2">
-          <Button onClick={sync} disabled={pending || !server.enabled} title={server.enabled ? undefined : "Switch it on to sync"}>
-            {busy === "sync" ? <Spinner aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
-            Sync now
-          </Button>
+          {oauth && canAdmin && server.enabled ? <UpstreamSignIn id={server.id} reconnect={server.has_credential} /> : null}
+          {canSync ? (
+            <Button onClick={sync} disabled={pending || !server.enabled} title={server.enabled ? undefined : "Switch it on to sync"}>
+              {busy === "sync" ? <Spinner aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
+              Sync now
+            </Button>
+          ) : null}
           <Dialog open={panel === "edit"} onOpenChange={(o) => setPanel(o ? "edit" : null)}>
             <DialogTrigger asChild>
               <Button>
                 <Pencil aria-hidden="true" />
-                Edit connection
+                {localOrOAuth ? "Rename" : "Edit connection"}
               </Button>
             </DialogTrigger>
             <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto">
@@ -112,6 +121,7 @@ function EditForm({ server, onClose }: { server: Upstream; onClose: () => void }
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
+  const nameOnly = server.transport === "runner" || server.auth_kind === "oauth";
   const headerKept = server.has_credential && kind === "header" && header.trim() === server.auth_header;
 
   function submit(event: React.FormEvent) {
@@ -125,7 +135,7 @@ function EditForm({ server, onClose }: { server: Upstream; onClose: () => void }
     }
     start(async () => {
       setError(null);
-      const res = await updateServer(server.id, { name: name.trim(), url: url.trim(), auth });
+      const res = await updateServer(server.id, nameOnly ? { name: name.trim() } : { name: name.trim(), url: url.trim(), auth });
       if (res.ok) onClose();
       else setError(res.error);
     });
@@ -134,32 +144,38 @@ function EditForm({ server, onClose }: { server: Upstream; onClose: () => void }
   return (
     <form onSubmit={submit} className="grid gap-4">
       <DialogHeader>
-        <DialogTitle>Edit connection</DialogTitle>
-        <DialogDescription>Conduit reads the tools again after a change to the URL or sign-in.</DialogDescription>
+        <DialogTitle>{nameOnly ? "Rename server" : "Edit connection"}</DialogTitle>
+        <DialogDescription>
+          {nameOnly ? "The short name and tool names stay the same." : "Conduit reads the tools again after a change to the URL or sign-in."}
+        </DialogDescription>
       </DialogHeader>
       <ManagedEditNote managed={server.managed} />
       <Field label="Name" required value={name} onChange={(e) => setName(e.target.value)} maxLength={80} />
-      <Field
-        label="URL"
-        type="url"
-        required
-        value={url}
-        onChange={(e) => setUrl(e.target.value)}
-        hint={server.has_credential ? "Moving to another host needs the credential again." : undefined}
-      />
-      <AuthChoice value={kind} onChange={setKind} />
-      {kind === "header" ? (
+      {nameOnly ? null : (
         <>
-          <Field label="Header" required value={header} onChange={(e) => setHeader(e.target.value)} />
           <Field
-            label={headerKept ? "New value (optional)" : "Value"}
-            type="password"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            hint={headerKept ? "Leave empty to keep the stored one." : "The whole value, such as Bearer followed by the key."}
+            label="URL"
+            type="url"
+            required
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            hint={server.has_credential ? "Moving to another host needs the credential again." : undefined}
           />
+          <AuthChoice value={kind} onChange={setKind} options={["none", "header"]} />
+          {kind === "header" ? (
+            <>
+              <Field label="Header" required value={header} onChange={(e) => setHeader(e.target.value)} />
+              <Field
+                label={headerKept ? "New value (optional)" : "Value"}
+                type="password"
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                hint={headerKept ? "Leave empty to keep the stored one." : "The whole value, such as Bearer followed by the key."}
+              />
+            </>
+          ) : null}
         </>
-      ) : null}
+      )}
       <p role="alert" className="text-13 text-fail empty:hidden">
         {error}
       </p>
@@ -169,7 +185,7 @@ function EditForm({ server, onClose }: { server: Upstream; onClose: () => void }
         </Button>
         <Button type="submit" variant="primary" disabled={pending}>
           {pending ? <Spinner aria-hidden="true" /> : null}
-          {pending ? "Saving…" : "Save connection"}
+          {pending ? "Saving…" : nameOnly ? "Save name" : "Save connection"}
         </Button>
       </DialogFooter>
     </form>

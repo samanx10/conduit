@@ -128,6 +128,7 @@ type Payload struct {
 }
 
 type Links struct {
+	Server   string `json:"server,omitempty"`
 	Approval string `json:"approval,omitempty"`
 	Audit    string `json:"audit,omitempty"`
 	Run      string `json:"run,omitempty"`

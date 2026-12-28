@@ -31,6 +31,7 @@ const (
 // Auth kinds.
 const (
 	AuthNone   = "none"
+	AuthOAuth  = "oauth"
 	AuthHeader = "header"
 )
 
@@ -53,6 +54,8 @@ func invalid(format string, args ...any) error { return Invalid{fmt.Sprintf(form
 // Server is a connected MCP server as the API shows it. The credential never
 // leaves this package.
 type Server struct {
+	Transport     string     `json:"transport"`
+	RunnerOnline  bool       `json:"runner_online"`
 	ID            string     `json:"id"`
 	Slug          string     `json:"slug"`
 	Name          string     `json:"name"`
@@ -73,11 +76,12 @@ type Server struct {
 	Managed *store.Managed `json:"managed"`
 }
 
-const serverColumns = `u.id::text, u.slug, u.name, u.url, u.auth_kind, u.auth_header, u.credential_sealed IS NOT NULL, u.enabled,
+const serverColumns = `u.id::text, u.slug, u.name, COALESCE(u.url, ''), u.auth_kind, u.auth_header, (u.credential_sealed IS NOT NULL OR EXISTS (SELECT 1 FROM upstream_oauth o WHERE o.upstream_id=u.id)), u.enabled,
 	u.status, u.last_error, u.last_synced_at, u.created_at, u.updated_at,
 	(SELECT count(*) FROM tools t WHERE t.upstream_id = u.id AND t.review_state <> 'removed')::int,
 	(SELECT count(*) FROM tools t WHERE t.upstream_id = u.id AND t.review_state IN ('new', 'changed'))::int,
-	u.managed_by,
+	u.managed_by, u.transport, EXISTS (SELECT 1 FROM runners r JOIN agents a ON a.id=r.agent_id
+	 WHERE r.id=u.runner_id AND r.revoked_at IS NULL AND a.revoked_at IS NULL AND r.last_seen > now() - interval '40 seconds'),
 	(SELECT array_agg(t.upstream_name) FROM tools t WHERE t.upstream_id = u.id AND t.review_state = 'ok' AND t.risk = 'low')`
 
 func scanServer(row pgx.Row) (Server, error) {
@@ -85,7 +89,7 @@ func scanServer(row pgx.Row) (Server, error) {
 	var marker []byte
 	var readOnly []string
 	err := row.Scan(&s.ID, &s.Slug, &s.Name, &s.URL, &s.AuthKind, &s.AuthHeader, &s.HasCredential, &s.Enabled,
-		&s.Status, &s.LastError, &s.LastSyncedAt, &s.CreatedAt, &s.UpdatedAt, &s.Tools, &s.NeedReview, &marker, &readOnly)
+		&s.Status, &s.LastError, &s.LastSyncedAt, &s.CreatedAt, &s.UpdatedAt, &s.Tools, &s.NeedReview, &marker, &s.Transport, &s.RunnerOnline, &readOnly)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, store.ErrNotFound
 	}
@@ -222,9 +226,14 @@ func checkAuth(a Auth) error {
 			return invalid("auth.kind is none, so leave out the header and its value.")
 		}
 		return nil
+	case AuthOAuth:
+		if a.Header != "" || a.Value != "" {
+			return invalid("Connect an OAuth account after adding the server.")
+		}
+		return nil
 	case AuthHeader:
 	default:
-		return invalid("auth.kind must be none or header.")
+		return invalid("auth.kind must be none, header or oauth.")
 	}
 	name := strings.ToLower(a.Header)
 	if !headerPattern.MatchString(a.Header) || slices.Contains(ownHeaders, name) || strings.HasPrefix(name, "mcp-") {
@@ -276,9 +285,17 @@ func (s *Service) create(ctx context.Context, tenant string, in Input, by adminl
 	if err := checkAuth(in.Auth); err != nil {
 		return "", err
 	}
+	if in.Auth.Kind == AuthOAuth {
+		if s.box == nil || s.oauthRedirect == "" {
+			return "", ErrNoSecretsKey
+		}
+		if _, err := s.oauthURL(addr); err != nil {
+			return "", invalid("OAuth requires an HTTPS MCP server URL.")
+		}
+	}
 	var id string
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		id, err = s.insert(ctx, tx, tenant, in.Slug, Spec{Name: name, URL: addr, Auth: SpecAuth{in.Auth.Kind, in.Auth.Header}}, in.Auth.Value, by)
+		id, err = s.insert(ctx, tx, tenant, in.Slug, Spec{Name: name, URL: addr, Auth: SpecAuth{in.Auth.Kind, in.Auth.Header}}, in.Auth.Value, "", by)
 		return err
 	})
 	if err != nil {
@@ -289,7 +306,7 @@ func (s *Service) create(ctx context.Context, tenant string, in Input, by adminl
 
 // insert writes a checked server, claimed for its first sync. value is the
 // header's value, "" when there is none yet.
-func (s *Service) insert(ctx context.Context, tx pgx.Tx, tenant, slug string, spec Spec, value string, by adminlog.Actor) (string, error) {
+func (s *Service) insert(ctx context.Context, tx pgx.Tx, tenant, slug string, spec Spec, value, runnerID string, by adminlog.Actor) (string, error) {
 	if _, err := tx.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING`, tenant); err != nil {
 		return "", err
 	}
@@ -317,9 +334,11 @@ func (s *Service) insert(ctx context.Context, tx pgx.Tx, tenant, slug string, sp
 		}
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO mcp_upstreams (id, tenant_id, slug, name, url, auth_kind, auth_header, credential_sealed, created_by, lease_until)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10))`,
-		id, tenant, slug, spec.Name, spec.URL, spec.Auth.Kind, header, sealed, by.ID, syncLease.Seconds()); err != nil {
+		INSERT INTO mcp_upstreams (id, tenant_id, slug, name, url, auth_kind, auth_header, credential_sealed, created_by, lease_until, transport, runner_id)
+		VALUES ($1::uuid, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9,
+			CASE WHEN $11 = '' AND $6 <> 'oauth' THEN now() + make_interval(secs => $10) END,
+			CASE WHEN $11 = '' THEN 'http' ELSE 'runner' END, nullif($11, '')::uuid)`,
+		id, tenant, slug, spec.Name, spec.URL, spec.Auth.Kind, header, sealed, by.ID, syncLease.Seconds(), runnerID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return "", ErrSlugTaken
@@ -373,18 +392,24 @@ func (s *Service) Update(ctx context.Context, tenant, id string, p Patch, by adm
 		}
 	}
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var name, addr, kind string
+		var name, addr, kind, transport string
 		var header *string
 		var sealed []byte
 		var enabled bool
 		err := tx.QueryRow(ctx, `
-			SELECT name, url, auth_kind, auth_header, credential_sealed, enabled FROM mcp_upstreams
-			WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`, id, tenant).Scan(&name, &addr, &kind, &header, &sealed, &enabled)
+			SELECT name, COALESCE(url, ''), auth_kind, auth_header, credential_sealed, enabled, transport FROM mcp_upstreams
+			WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`, id, tenant).Scan(&name, &addr, &kind, &header, &sealed, &enabled, &transport)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return store.ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if transport == "runner" && (p.URL != nil || p.Auth != nil) {
+			return invalid("A local server's connection is managed on its machine.")
+		}
+		if (kind == AuthOAuth && (p.URL != nil || p.Auth != nil)) || (p.Auth != nil && p.Auth.Kind == AuthOAuth) {
+			return invalid("The OAuth connection is fixed. Reconnect the account or add a different server.")
 		}
 		changed := []string{}
 		if p.Name != nil && *p.Name != name {
@@ -409,7 +434,7 @@ func (s *Service) Update(ctx context.Context, tenant, id string, p Patch, by adm
 			return nil
 		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE mcp_upstreams SET name = $3, url = $4, auth_kind = $5, auth_header = $6, credential_sealed = $7, enabled = $8,
+			UPDATE mcp_upstreams SET name = $3, url = nullif($4, ''), auth_kind = $5, auth_header = $6, credential_sealed = $7, enabled = $8,
 				updated_at = clock_timestamp(), next_sync_at = now(), lease_until = NULL
 			WHERE id = $1::uuid AND tenant_id = $2`, id, tenant, name, addr, kind, header, sealed, enabled); err != nil {
 			return err
@@ -447,8 +472,9 @@ func (s *Service) Delete(ctx context.Context, tenant, id string, by adminlog.Act
 
 // Removed is what a deleted server leaves to clean up once it is committed.
 type Removed struct {
-	ID, Slug string
-	Tools    []string
+	ID, Slug    string
+	Tools       []string
+	oauthSealed []byte
 }
 
 // DeleteTx deletes a server inside tx. Call AfterDelete once it commits.
@@ -459,6 +485,10 @@ func (s *Service) DeleteTx(ctx context.Context, tx pgx.Tx, tenant, id string, by
 		return gone, store.ErrNotFound
 	}
 	if err != nil {
+		return gone, err
+	}
+	err = tx.QueryRow(ctx, `SELECT sealed FROM upstream_oauth WHERE upstream_id=$1::uuid`, id).Scan(&gone.oauthSealed)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return gone, err
 	}
 	// Tools first: deleting them waits for grants being made (FOR KEY
@@ -490,6 +520,7 @@ func (s *Service) DeleteTx(ctx context.Context, tx pgx.Tx, tenant, id string, by
 func (s *Service) AfterDelete(ctx context.Context, tenant string, gone Removed) {
 	s.client.Forget(gone.ID)
 	s.changed(tenant)
+	s.revokeOAuth(ctx, tenant, gone.ID, gone.oauthSealed)
 	if s.CloseCalls != nil && len(gone.Tools) > 0 {
 		if err := s.CloseCalls(context.WithoutCancel(ctx), tenant, gone.Tools, "the MCP server "+gone.Slug+" was removed"); err != nil {
 			// They can't run, and still expire on their own.

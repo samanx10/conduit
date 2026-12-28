@@ -27,6 +27,7 @@ type initOptions struct {
 // move is one server being put behind the gateway, with every entry that
 // points at it.
 type move struct {
+	local   *localDefinition
 	name    string
 	url     string // expanded
 	auth    authDoc
@@ -111,7 +112,7 @@ func cmdInit(ctx context.Context, e *env, args []string) error {
 		fmt.Fprintln(e.stdout, "Nothing changed.")
 		return nil
 	}
-	plan, err := credentials(ctx, e, ready)
+	plan, err := credentials(ctx, e, ready, cwd)
 	if err != nil {
 		return err
 	}
@@ -123,31 +124,58 @@ func cmdInit(ctx context.Context, e *env, args []string) error {
 	if err != nil {
 		return err
 	}
-	plan, err = connectServers(ctx, e, api, plan)
+	remote := slices.DeleteFunc(slices.Clone(plan), func(m *move) bool { return m.local != nil })
+	if len(remote) > 0 {
+		remote, err = connectServers(ctx, e, api, remote)
+		if err != nil {
+			return err
+		}
+	}
+	hasLocal := slices.ContainsFunc(plan, func(m *move) bool { return m.local != nil })
+	if len(remote) == 0 && !hasLocal {
+		return failErr("no server could be connected, so no client config was changed.")
+	}
+	p, grants, err := agentFor(ctx, e, api, gateway, o.profile, remote)
 	if err != nil {
 		return err
 	}
+	var locals []*move
+	var runnerConfig savedRunner
+	if hasLocal {
+		locals, runnerConfig, err = connectLocal(ctx, e, api, p, o.profile, plan)
+		if err != nil {
+			return err
+		}
+	}
+	plan = append(remote, locals...)
 	if len(plan) == 0 {
 		return failErr("no server could be connected, so no client config was changed.")
 	}
 	if err := reviewReadOnly(ctx, e, api, o, plan); err != nil {
 		return err
 	}
-	p, grants, err := agentFor(ctx, e, api, gateway, o.profile, plan)
-	if err != nil {
-		return err
+	if len(locals) > 0 {
+		more, err := addInitialGrants(ctx, api, p, locals)
+		if err != nil {
+			return err
+		}
+		grants = append(grants, more...)
+	}
+	if err := check(ctx, e, p, remote, grants); err != nil {
+		return fmt.Errorf("%w\nNo client config was changed", err)
+	}
+	if len(locals) > 0 {
+		if err := saveLocalRunner(e, o.profile, runnerConfig); err != nil {
+			return err
+		}
 	}
 	if err := saveProfile(e, o.profile, p); err != nil {
 		return err
 	}
-	// Nothing on this machine changes until the new path is seen to work.
-	if err := check(ctx, e, p, plan, grants); err != nil {
-		return fmt.Errorf("%w\nNo client config was changed", err)
-	}
 	if err := rewrite(e, o.profile, plan); err != nil {
 		return err
 	}
-	if held := slices.DeleteFunc(slices.Clone(plan), func(m *move) bool { return m.auth.Kind == "none" }); len(held) > 0 {
+	if held := slices.DeleteFunc(slices.Clone(plan), func(m *move) bool { return m.auth.Kind != "header" }); len(held) > 0 {
 		fmt.Fprintf(e.stdout, "\nRotate the tokens %s had here: the old ones still work directly.\n", names(held, moveName))
 	}
 	return nil
@@ -189,8 +217,9 @@ func report(ctx context.Context, e *env, found []server, localGateway bool) []se
 		state, why := s.classify(localGateway)
 		if state == stateReady && len(s.headers) == 0 && asksForSignIn(ctx, s, e.getenv) {
 			state = stateSignIn
+			s.oauth = true
 		}
-		if state == stateReady {
+		if state == stateReady || state == stateLocal || state == stateSignIn {
 			ready = append(ready, s)
 		}
 		if why != "" {
@@ -253,7 +282,7 @@ func yesByDefault(ctx context.Context, e *env, question string) bool {
 
 // credentials fills each entry's URL and header the way its client would, and
 // groups the entries that reach one server with one credential.
-func credentials(ctx context.Context, e *env, entries []server) ([]*move, error) {
+func credentials(ctx context.Context, e *env, entries []server, cwd string) ([]*move, error) {
 	asked := map[string]string{}
 	ask := func(name string) (string, error) {
 		if v, ok := asked[name]; ok {
@@ -280,11 +309,22 @@ func credentials(ctx context.Context, e *env, entries []server) ([]*move, error)
 	var plan []*move
 	stored := false
 	for _, s := range entries {
+		if s.command != "" {
+			def, err := prepareLocal(s, cwd, e.getenv, ask)
+			if err != nil {
+				return nil, err
+			}
+			plan = append(plan, &move{name: s.name, auth: authDoc{Kind: "none"}, entries: []server{s}, local: &def})
+			continue
+		}
 		address, err := s.expand(s.url, e.getenv, ask)
 		if err != nil {
 			return nil, err
 		}
 		auth := authDoc{Kind: "none"}
+		if s.oauth {
+			auth.Kind = "oauth"
+		}
 		for header, v := range s.headers {
 			value, err := s.expand(v, e.getenv, ask)
 			if err != nil {
@@ -388,6 +428,12 @@ func connectServers(ctx context.Context, e *env, api *client, plan []*move) ([]*
 		if err != nil {
 			return nil, err
 		}
+		if m.auth.Kind == "oauth" && got.Upstream.Status != "ok" && got.Upstream.AuthKind == "oauth" {
+			got, err = waitForUpstreamSignIn(ctx, e, api, m.name, got)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if got.Upstream.Status != "ok" {
 			why := got.Upstream.Status
 			if got.Upstream.LastError != nil {
@@ -404,6 +450,34 @@ func connectServers(ctx context.Context, e *env, api *client, plan []*move) ([]*
 
 // reviewReadOnly asks once about the tools their servers label read-only.
 // Nothing runs without approval unless the person says so.
+func waitForUpstreamSignIn(ctx context.Context, e *env, api *client, name string, got upstreamDetail) (upstreamDetail, error) {
+	web, err := webURL(ctx, api.base)
+	if err != nil {
+		return got, err
+	}
+	id := url.PathEscape(got.Upstream.ID)
+	link := web + "/app/tools/" + id
+	fmt.Fprintf(e.stderr, "Connect %s in your browser to finish moving it.\n  %s\n", name, link)
+	openBrowser(link)
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	deadline := time.NewTimer(2 * time.Minute)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return got, ctx.Err()
+		case <-deadline.C:
+			return got, nil
+		case <-tick.C:
+			got, err = api.upstream(ctx, http.MethodGet, "/"+id, nil)
+			if err != nil || got.Upstream.Status == "ok" {
+				return got, err
+			}
+		}
+	}
+}
+
 func reviewReadOnly(ctx context.Context, e *env, api *client, o initOptions, plan []*move) error {
 	total := 0
 	var hinted []string
