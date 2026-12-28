@@ -82,6 +82,12 @@ const (
 	ConfigApply    = "config.apply"
 	AgentUnmanage  = "agent.unmanage"
 	PolicyUnmanage = "policy.unmanage"
+
+	// MCP servers (Phase 11). A sync is not a person's change and writes none.
+	UpstreamCreate = "upstream.create"
+	UpstreamUpdate = "upstream.update"
+	UpstreamDelete = "upstream.delete"
+	ToolReview     = "tool.review"
 )
 
 // Target types.
@@ -97,6 +103,7 @@ const (
 	TargetWorkspace = "workspace"
 	TargetGroup     = "group"
 	TargetEmbedding = "embedding"
+	TargetUpstream  = "upstream"
 )
 
 // MaxDetailBytes caps an event's detail once encoded.

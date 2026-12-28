@@ -314,6 +314,8 @@ type Tool struct {
 	Kind        string  `json:"kind"`
 	Title       *string `json:"title"`
 	ReviewState string  `json:"review_state"`
+	// UpstreamID is the MCP server it came from; empty for built-ins.
+	UpstreamID string `json:"-"`
 	// UpstreamName is the tool's name on its MCP server; empty for built-ins.
 	UpstreamName string `json:"-"`
 	// LiveHash identifies the newest known definition (ToolLiveHashSQL); empty
@@ -330,8 +332,9 @@ func (t Tool) EffectiveRisk() string {
 	return t.Risk
 }
 
-const toolColumns = `t.name, t.description, t.input_schema, t.risk, t.enabled, t.kind, t.title, t.review_state,
-	COALESCE(t.upstream_name, ''), COALESCE(` + ToolLiveHashSQL + `, '')`
+// A tool of a switched-off server is off too.
+const toolColumns = `t.name, t.description, t.input_schema, t.risk, t.enabled AND COALESCE(u.enabled, true), t.kind, t.title, t.review_state,
+	COALESCE(t.upstream_id::text, ''), COALESCE(t.upstream_name, ''), COALESCE(` + ToolLiveHashSQL + `, '')`
 
 // Tools is every tool a workspace has: the built-in ones and its own. An empty
 // tenant gets the built-in ones only.
@@ -348,7 +351,7 @@ func (s *Store) TenantTools(ctx context.Context, tenant string) ([]Tool, error) 
 }
 
 func (s *Store) tools(ctx context.Context, where, tenant string) ([]Tool, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+toolColumns+` FROM tools t WHERE `+where+` ORDER BY t.name`, tenant)
+	rows, err := s.pool.Query(ctx, `SELECT `+toolColumns+` FROM tools t LEFT JOIN mcp_upstreams u ON u.id = t.upstream_id WHERE `+where+` ORDER BY t.name`, tenant)
 	if err != nil {
 		return nil, fmt.Errorf("tools: %w", err)
 	}
@@ -357,7 +360,7 @@ func (s *Store) tools(ctx context.Context, where, tenant string) ([]Tool, error)
 	for rows.Next() {
 		var t Tool
 		if err := rows.Scan(&t.Name, &t.Description, &t.InputSchema, &t.Risk, &t.Enabled, &t.Kind, &t.Title,
-			&t.ReviewState, &t.UpstreamName, &t.LiveHash); err != nil {
+			&t.ReviewState, &t.UpstreamID, &t.UpstreamName, &t.LiveHash); err != nil {
 			return nil, err
 		}
 		out = append(out, t)

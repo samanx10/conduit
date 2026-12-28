@@ -81,6 +81,10 @@ keys still unavailable") after that. After a deploy, check that `/readyz` shows
 | `ROTATE_OVERLAP` | `10m` | How long the old secret keeps working after a rotation (0 to 24h) |
 | `TENANT_MAX_AGENTS` | `100` | Active agents per workspace; `0` turns the cap off |
 | `MCP_KEY_TTL` | `2160h` (90 days) | Default MCP key lifetime (1h to 8760h) |
+| `UPSTREAMS_ENABLED` | `1` | Workspaces' own [MCP servers](MCP-SERVERS.md). `0`: none is called, synced or offered; what is stored stays |
+| `UPSTREAM_ALLOW_PRIVATE_CIDRS` | none | Internal ranges an MCP server may be on, comma-separated. Every workspace of the gateway can then reach them, so open only what all may see. Plain `http` works only to these. Link-local and metadata addresses stay blocked |
+| `UPSTREAM_SYNC_INTERVAL`, `UPSTREAM_CALL_TIMEOUT` | `15m`, `25s` | How often each server's tools are read again (1m to 24h); the longest one call may take (1s to 28s) |
+| `TENANT_MAX_UPSTREAMS` | `20` | MCP servers per workspace |
 | `OAUTH_IP_RATE_PER_MINUTE`, `OAUTH_IP_RATE_BURST` | `300`, `60` | Per-IP limit on failed `/oauth/token` attempts (successful ones aren't charged) |
 | `RESEND_API_KEY`, `EMAIL_FROM` | none | Email notification channels (the gateway's own; the web app has its own copy for sign-in mail) |
 | `EMAIL_LOG_ONLY` | off; `1` in compose | Email channels print to the log instead of sending |

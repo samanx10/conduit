@@ -74,8 +74,11 @@ func cmdExport(ctx context.Context, e *env, args []string) error {
 		return failErr("writing %s: %v", *out, err)
 	}
 	c := colorsFor(e, e.stdoutTTY)
-	fmt.Fprintf(e.stdout, "%s %s: %s and %s from workspace %s.\n", c.green("Wrote"), *out,
-		plural(len(doc.Agents), "agent"), plural(len(doc.Policies), "policy"), strings.TrimPrefix(workspace, "at "))
+	counts := plural(len(doc.Agents), "agent") + " and " + plural(len(doc.Policies), "policy")
+	if n := len(doc.Servers); n > 0 {
+		counts = plural(n, "server") + ", " + counts
+	}
+	fmt.Fprintf(e.stdout, "%s %s: %s from workspace %s.\n", c.green("Wrote"), *out, counts, strings.TrimPrefix(workspace, "at "))
 	fmt.Fprintf(e.stdout, "Next: conduit plan -f %s. It shows adopt for what the dashboard made or changed, and no other change.\n", *out)
 	return nil
 }
@@ -86,9 +89,10 @@ const exportAdvice = "# Review it, then run conduit plan: it shows adopt for wha
 
 // exportDoc is GET /v1/config/export.
 type exportDoc struct {
-	Version  int                   `json:"version"`
-	Agents   map[string]*fileAgent `json:"agents"`
-	Policies []*filePolicy         `json:"policies"`
+	Version  int                    `json:"version"`
+	Servers  map[string]*fileServer `json:"servers"`
+	Agents   map[string]*fileAgent  `json:"agents"`
+	Policies []*filePolicy          `json:"policies"`
 }
 
 // decodeExport reads the gateway's manifest strictly: a field this CLI
@@ -113,6 +117,10 @@ func decodeExport(raw []byte) (*exportDoc, error) {
 func exportYAML(doc *exportDoc, header []string) ([]byte, error) {
 	root := mapping()
 	add(root, "version", intNode(1))
+
+	if len(doc.Servers) > 0 {
+		add(root, "servers", serversNode(doc.Servers))
+	}
 
 	agents := mapping()
 	for _, key := range sortedKeys(doc.Agents) {
@@ -184,6 +192,35 @@ func exportYAML(doc *exportDoc, header []string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func serversNode(servers map[string]*fileServer) *yaml.Node {
+	out := mapping()
+	for _, key := range sortedKeys(servers) {
+		s := servers[key]
+		if s == nil {
+			continue
+		}
+		node := mapping()
+		if s.Name != nil {
+			add(node, "name", str(*s.Name))
+		}
+		add(node, "url", str(s.URL))
+		if s.Auth != nil {
+			auth := mapping()
+			auth.Style = yaml.FlowStyle
+			add(auth, "kind", str(s.Auth.Kind))
+			if s.Auth.Header != "" {
+				add(auth, "header", str(s.Auth.Header))
+			}
+			add(node, "auth", auth)
+		}
+		if s.ReadOnly != nil {
+			add(node, "read_only", flowList(*s.ReadOnly))
+		}
+		add(out, key, node)
+	}
+	return out
+}
+
 var (
 	topKey   = regexp.MustCompile(`^[a-z_]+:`)
 	agentKey = regexp.MustCompile(`^  [a-z0-9][a-z0-9-]*:`)
@@ -201,8 +238,8 @@ func spaceOut(b []byte) []byte {
 			if i > 0 {
 				out.WriteString("\n")
 			}
-		} else if section == "agents" && agentKey.MatchString(line) {
-			if agents > 0 {
+		} else if (section == "agents" || section == "servers") && agentKey.MatchString(line) {
+			if agents > 0 && !strings.HasSuffix(out.String(), ":\n\n") && !topKey.MatchString(lines[i-1]) {
 				out.WriteString("\n")
 			}
 			agents++

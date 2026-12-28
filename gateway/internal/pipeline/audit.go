@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/samanx10/conduit/gateway/internal/audit"
+	"github.com/samanx10/conduit/gateway/internal/tools"
 )
 
 // Stage 8: audit. Runs for every call that got past authentication (an
@@ -51,6 +52,9 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 	}
 	if out.Err != nil {
 		msg := out.Err.Error()
+		e.Error = &msg
+	} else if r, ok := call.Result.(*tools.MCPResult); ok && r.IsError {
+		msg := tools.UpstreamToolError
 		e.Error = &msg
 	}
 	if call.TraceID != "" {

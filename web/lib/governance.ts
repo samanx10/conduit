@@ -6,6 +6,7 @@ import { type ApiResult, apiGet } from "@/lib/api";
 import type { ConfigManifest, Managed } from "@/lib/config-as-code";
 import { type ConnectUrls, connectUrls, type Snippets } from "@/lib/connect";
 import { type AuditFilters, auditQuery } from "@/lib/governance-format";
+import type { Upstream, UpstreamDetail } from "@/lib/upstreams";
 
 /** `GET /v1/agents` (gateway/internal/store/governance.go). */
 export type AgentRow = {
@@ -35,6 +36,10 @@ export type ToolRow = {
   risk: "low" | "high";
   enabled: boolean;
   available: boolean;
+  /** The MCP server a workspace tool came from; null for a built-in. */
+  server: string | null;
+  /** `risk` as the gateway applies it now: a changed tool is held whatever it was. */
+  effective_risk: "low" | "high";
 };
 
 /** `GET /v1/presets` (gateway/internal/server/presets.go). */
@@ -95,6 +100,14 @@ export function exportConfig(): Promise<ApiResult<ConfigManifest>> {
 
 export function listTools(): Promise<ApiResult<{ tools: ToolRow[] }>> {
   return apiGet("/v1/tools");
+}
+
+export function listUpstreams(): Promise<ApiResult<{ upstreams: Upstream[] }>> {
+  return apiGet("/v1/upstreams");
+}
+
+export function getUpstream(id: string): Promise<ApiResult<UpstreamDetail>> {
+  return apiGet(`/v1/upstreams/${encodeURIComponent(id)}`);
 }
 
 export function listPresets(): Promise<ApiResult<{ presets: PresetRow[] }>> {

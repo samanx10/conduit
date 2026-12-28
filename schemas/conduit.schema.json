@@ -11,6 +11,15 @@
       "description": "The file format's version. Always 1.",
       "const": 1
     },
+    "servers": {
+      "description": "Remote MCP servers by short name. The name starts each of its tools' names (github__create_issue) and can't change. The file never holds a credential: give it with conduit server set-credential NAME. Agents and policies can name a server's tools.",
+      "type": "object",
+      "propertyNames": {
+        "description": "A server's short name: 1 to 16 lowercase letters and digits, starting with a letter.",
+        "pattern": "^[a-z][a-z0-9]{0,15}$"
+      },
+      "additionalProperties": { "$ref": "#/$defs/server" }
+    },
     "agents": {
       "description": "Agents by key. The key is how the file finds an agent again on the next apply; renaming the key creates a new agent. An agent made in the dashboard with the same name (or the id adopt names) is adopted instead of duplicated. At most 100.",
       "type": "object",
@@ -38,6 +47,52 @@
     "oneLine": {
       "type": "string",
       "pattern": "^[^\\x00-\\x1f\\x7f]*\\S[^\\x00-\\x1f\\x7f]*$"
+    },
+    "server": {
+      "description": "One MCP server reached over Streamable HTTP.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "name": {
+          "description": "The name shown in the dashboard. Defaults to the short name.",
+          "$ref": "#/$defs/oneLine",
+          "maxLength": 80
+        },
+        "url": {
+          "description": "The server's URL, like https://mcp.example.com/mcp. No user, query or fragment: a key goes in the auth header.",
+          "type": "string",
+          "pattern": "^https?://[^?#@]+$",
+          "maxLength": 2048
+        },
+        "auth": {
+          "description": "How Conduit authenticates. Leave it out for a server that needs nothing.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "description": "none, or header: a header whose value is set with conduit server set-credential.",
+              "enum": ["none", "header"]
+            },
+            "header": {
+              "description": "The header's name, usually Authorization.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9-]{1,64}$"
+            }
+          },
+          "if": { "properties": { "kind": { "const": "header" } }, "required": ["kind"] },
+          "then": { "required": ["header"] },
+          "else": { "properties": { "header": false } }
+        },
+        "read_only": {
+          "description": "The server's own names of the tools that run without asking. Every other tool waits for approval. A tool that changes after it was reviewed waits again, until someone looks at it on the Tools page. Leave read_only out to manage this in the dashboard instead.",
+          "type": "array",
+          "maxItems": 200,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
     },
     "agent": {
       "description": "One agent. It needs grants, or a preset to take its grants from.",

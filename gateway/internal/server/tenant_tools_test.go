@@ -31,12 +31,18 @@ func (e *env) exec(sql string, args ...any) {
 	if _, err := e.st.Pool().Exec(context.Background(), sql, args...); err != nil {
 		e.t.Fatal(err)
 	}
+	// As a write through the gateway does.
+	e.catalog.Invalidate(e.tenantA)
+	e.catalog.Invalidate(e.tenantB)
 }
 
 func (e *env) addTool(tenant, name, upstream, risk, state string) {
 	e.t.Helper()
-	e.exec(`INSERT INTO tools (tenant_id, kind, name, upstream_name, description, input_schema, risk, spec_hash, review_state)
-		VALUES ($1, 'mcp', $2, $3, 'Search of ' || $1, '{"type":"object"}', $4, repeat('a', 64), $5)`,
+	e.exec(`INSERT INTO mcp_upstreams (tenant_id, slug, name, url, auth_kind, created_by)
+		VALUES ($1, split_part($2, '__', 1), 'x', 'https://x.example', 'none', 't') ON CONFLICT DO NOTHING`, tenant, name)
+	e.exec(`INSERT INTO tools (tenant_id, kind, name, upstream_name, description, input_schema, risk, spec_hash, review_state, upstream_id)
+		SELECT $1, 'mcp', $2, $3, 'Search of ' || $1, '{"type":"object"}', $4, repeat('a', 64), $5, id
+		FROM mcp_upstreams WHERE tenant_id = $1 AND slug = split_part($2, '__', 1)`,
 		tenant, name, upstream, risk, state)
 }
 

@@ -2,7 +2,7 @@
 // "managed" field means in words, and the workspace export as the file the
 // CLI writes. Pure, so it runs under `node --test`.
 
-import { Document, isScalar, isSeq, visit } from "yaml";
+import { Document, isMap, isScalar, isSeq, visit } from "yaml";
 
 /** Where an applied file came from, as the CLI reported it. Every field is optional. */
 export type ManagedSource = {
@@ -28,12 +28,16 @@ export type Managed = {
 export type ConfigManifest = {
   version: number;
   source?: ManagedSource;
+  /** Sent only to someone who may see server URLs, and only when there are servers. */
+  servers?: Record<string, ServerDoc>;
   agents: Record<string, AgentDoc>;
   policies: PolicyDoc[];
 };
 
 /** `adopt` names the dashboard agent a key takes over; the export sets it where agents share a name. */
 type AgentDoc = { adopt?: string; name?: string; description?: string; grants: string[]; groups?: string[] };
+
+type ServerDoc = { name?: string; url: string; auth?: { kind: string; header?: string }; read_only?: string[] };
 
 type PolicyDoc = {
   tool: string;
@@ -147,10 +151,20 @@ export function managedSummary(
  * modeline and, with `exportedOn`, two comment lines first; then version,
  * agents by key and policies, each field in the CLI's order (`adopt` first, where
  * the gateway wrote one for agents that share a name), with a blank line between
- * top-level keys and between agents. Empty optional fields are left out, and so
+ * top-level keys, between servers and between agents. Empty optional fields are left out, and so
  * is `source`: git fills it in on apply.
  */
 export function manifestToYaml(manifest: ConfigManifest, exportedOn?: Date): string {
+  const servers: Record<string, ServerDoc> = {};
+  for (const key of Object.keys(manifest.servers ?? {}).sort()) {
+    const s = manifest.servers![key];
+    servers[key] = {
+      ...(s.name ? { name: s.name } : {}),
+      url: s.url,
+      ...(s.auth ? { auth: { kind: s.auth.kind, ...(s.auth.header ? { header: s.auth.header } : {}) } } : {}),
+      ...(s.read_only ? { read_only: [...s.read_only] } : {}),
+    };
+  }
   const agents: Record<string, AgentDoc> = {};
   for (const key of Object.keys(manifest.agents ?? {}).sort()) {
     const a = manifest.agents[key];
@@ -171,14 +185,20 @@ export function manifestToYaml(manifest: ConfigManifest, exportedOn?: Date): str
       ...(p.require_distinct_from_creator ? { require_distinct_from_creator: true } : {}),
     }),
   );
-  const doc = new Document({ version: manifest.version ?? 1, agents, policies });
+  const doc = new Document({
+    version: manifest.version ?? 1,
+    ...(Object.keys(servers).length ? { servers } : {}),
+    agents,
+    policies,
+  });
   // Lists of names stay on one line ([search_documents, get_passage]), as in
   // the guide.
   visit(doc, {
     Pair(_, pair) {
-      if (isScalar(pair.key) && (pair.key.value === "grants" || pair.key.value === "groups") && isSeq(pair.value)) {
-        pair.value.flow = true;
-      }
+      if (!isScalar(pair.key)) return;
+      const key = pair.key.value;
+      if ((key === "grants" || key === "groups" || key === "read_only") && isSeq(pair.value)) pair.value.flow = true;
+      if (key === "auth" && isMap(pair.value)) pair.value.flow = true;
     },
   });
   const header = [`# yaml-language-server: $schema=${CONDUIT_SCHEMA_URL}`];
@@ -190,23 +210,23 @@ export function manifestToYaml(manifest: ConfigManifest, exportedOn?: Date): str
 }
 
 /**
- * A blank line before each top-level key after the first and between agents,
- * so a file of many agents reads as blocks (the CLI's spaceOut).
+ * A blank line before each top-level key after the first, and between servers
+ * and between agents, so a long file reads as blocks (the CLI's spaceOut).
  */
 function spaceOut(text: string): string {
   let section = "";
-  let agents = 0;
+  let previous = "";
   return text
     .split("\n")
     .map((line, i) => {
+      const first = /^[a-z_]+:/.test(previous);
+      previous = line;
       if (/^[a-z_]+:/.test(line)) {
         section = line.slice(0, line.indexOf(":"));
         return i > 0 ? `\n${line}` : line;
       }
-      if (section === "agents" && /^ {2}[a-z0-9][a-z0-9-]*:/.test(line)) {
-        return agents++ > 0 ? `\n${line}` : line;
-      }
-      return line;
+      const entry = (section === "agents" || section === "servers") && /^ {2}[a-z0-9][a-z0-9-]*:/.test(line);
+      return entry && !first ? `\n${line}` : line;
     })
     .join("\n");
 }

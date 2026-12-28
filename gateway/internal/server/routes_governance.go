@@ -19,6 +19,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 // Governance is what the governed tool path needs. Tokens and MCP are nil when
@@ -30,6 +31,8 @@ type Governance struct {
 	MCP      http.Handler
 	Audit    *audit.Log
 	Registry *tools.TenantCatalog
+	// Upstreams are workspaces' own MCP servers; nil when switched off.
+	Upstreams *upstream.Service
 	// Approvals holds high-risk calls; humans decide them on /v1/approvals.
 	Approvals *approvals.Service
 
@@ -59,6 +62,7 @@ type Governance struct {
 
 func (s *Server) SetGovernance(g *Governance) {
 	s.gov = g
+	s.upstreams = g.Upstreams
 	n := g.HashSlots
 	if n <= 0 {
 		n = 2 * runtime.GOMAXPROCS(0)

@@ -116,7 +116,12 @@ var expectedGrants = map[string]relGrants{
 		"conduit_gateway": "INSERT SELECT UPDATE(decided_at,decided_by,decided_by_email,decided_by_name,error,executed_at,execution_started_at,reason,requested_audit_id,result,status)",
 	}},
 	"tool_calls_seq_seq": {grants: map[string]string{"conduit_gateway": "USAGE"}},
-	"tools":              {grants: map[string]string{"conduit_gateway": "SELECT UPDATE(created_at)"}},
+	"tools": {grants: map[string]string{
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(created_at,description,input_schema,pending_spec,read_only_hint,review_state,risk,spec_hash,title,updated_at)",
+	}},
+	"mcp_upstreams": {grants: map[string]string{
+		"conduit_gateway": "DELETE INSERT SELECT UPDATE(auth_header,auth_kind,credential_sealed,enabled,last_error,last_synced_at,lease_until,managed_by,name,next_sync_at,status,updated_at,url)",
+	}},
 	"workspace_settings": {grants: map[string]string{
 		"conduit_gateway": "INSERT SELECT UPDATE(allow_self_approval,audit_retention_days,closed_at,closed_by,updated_at,updated_by)",
 	}},

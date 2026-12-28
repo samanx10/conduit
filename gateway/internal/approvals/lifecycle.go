@@ -76,7 +76,7 @@ func (s *Service) Run(ctx context.Context, every, unknownAfter time.Duration) {
 func (s *Service) ExpireDue(ctx context.Context) (int, error) {
 	total := 0
 	for {
-		n, err := s.expire(ctx, "")
+		n, err := s.expire(ctx, overdue, nobodyDecided)
 		total += n
 		if err != nil || n < sweepBatch {
 			return total, err
@@ -84,10 +84,26 @@ func (s *Service) ExpireDue(ctx context.Context) (int, error) {
 	}
 }
 
-// expire marks up to sweepBatch overdue pending calls matching cond (an extra
-// "AND ..." over tool_calls, with args) expired, each with its EXPIRED audit
-// row and notifications, in one transaction.
-func (s *Service) expire(ctx context.Context, cond string, args ...any) (int, error) {
+const (
+	overdue       = `expires_at <= now()`
+	nobodyDecided = "nobody decided before it expired"
+)
+
+// CloseTools ends the pending calls of tools the workspace no longer has:
+// they could never run, so nobody should be asked about them.
+func (s *Service) CloseTools(ctx context.Context, tenant string, names []string, why string) error {
+	for {
+		n, err := s.expire(ctx, `tenant_id = $1 AND tool_name = ANY($2)`, why, tenant, names)
+		if err != nil || n < sweepBatch {
+			return err
+		}
+	}
+}
+
+// expire marks up to sweepBatch pending calls matching cond (over tool_calls,
+// with args) expired, each with its EXPIRED audit row, giving why, and its
+// notifications, in one transaction.
+func (s *Service) expire(ctx context.Context, cond, why string, args ...any) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -96,12 +112,13 @@ func (s *Service) expire(ctx context.Context, cond string, args ...any) (int, er
 	rows, err := tx.Query(ctx, `
 		WITH due AS (
 			SELECT id FROM tool_calls
-			WHERE status = 'pending' AND expires_at <= now()`+cond+`
+			WHERE status = 'pending' AND `+cond+`
 			ORDER BY expires_at LIMIT `+strconv.Itoa(sweepBatch)+`
 			FOR UPDATE SKIP LOCKED)
-		UPDATE tool_calls c SET status = 'expired', decided_at = now()
+		UPDATE tool_calls c SET status = 'expired', decided_at = now(),
+			reason = CASE WHEN c.expires_at > now() THEN $`+strconv.Itoa(len(args)+1)+`::text END
 		FROM due WHERE c.id = due.id
-		RETURNING c.id::text, c.tenant_id`, args...)
+		RETURNING c.id::text, c.tenant_id`, append(args, why)...)
 	if err != nil {
 		return 0, err
 	}
@@ -118,7 +135,7 @@ func (s *Service) expire(ctx context.Context, cond string, args ...any) (int, er
 		if err != nil {
 			return 0, err
 		}
-		ev := s.event(c, "EXPIRED", "approval", "nobody decided before it expired", "", "")
+		ev := s.event(c, "EXPIRED", "approval", why, "", "")
 		if _, err := audit.WriteWith(ctx, tx, ev); err != nil {
 			return 0, err
 		}
@@ -385,6 +402,8 @@ func (s *Service) statusView(ctx context.Context, tenant, agent, callID string) 
 	}
 	if v.Error != nil {
 		if d, ok := errorDetails[*v.Error]; ok {
+			v.ErrorDetail = &d
+		} else if d, ok := tools.CodeDetails[*v.Error]; ok {
 			v.ErrorDetail = &d
 		}
 	}

@@ -88,8 +88,12 @@ func cmdValidate(ctx context.Context, e *env, args []string) error {
 		return printJSON(e.stdout, l.manifest)
 	}
 	c := colorsFor(e, e.stdoutTTY)
-	fmt.Fprintf(e.stdout, "%s %s: %s, %s. The gateway checks the tools, presets and agents it knows when you run conduit plan.\n",
-		c.green("Valid:"), l.path, plural(len(l.manifest.Agents), "agent"), plural(len(l.manifest.Policies), "policy"))
+	what := ""
+	if n := len(l.manifest.Servers); n > 0 {
+		what = plural(n, "server") + ", "
+	}
+	fmt.Fprintf(e.stdout, "%s %s: %s%s, %s. The gateway checks the tools, presets and agents it knows when you run conduit plan.\n",
+		c.green("Valid:"), l.path, what, plural(len(l.manifest.Agents), "agent"), plural(len(l.manifest.Policies), "policy"))
 	return nil
 }
 
@@ -210,15 +214,24 @@ func cmdApply(ctx context.Context, e *env, args []string) error {
 		if n == 1 {
 			changes = "change"
 		}
-		fmt.Fprintf(e.stderr, "Apply %d %s to workspace %s? [y/N] ", n, changes, workspace)
-		switch strings.ToLower(strings.TrimSpace(readAnswer(ctx, e.stdin))) {
-		case "y", "yes":
-		default:
-			if ctx.Err() != nil {
-				fmt.Fprintln(e.stderr)
-			}
+		if !confirm(ctx, e, fmt.Sprintf("Apply %d %s to workspace %s?", n, changes, workspace)) {
 			fmt.Fprintln(e.stderr, "Apply cancelled. Nothing changed.")
 			return silent(exitError)
+		}
+	}
+
+	if needsServersFirst(l.manifest, plan) {
+		// Agents and read_only name tools the gateway only knows once it has
+		// read the server, which it does when the server is applied.
+		if plan, err = applyServers(ctx, e, cl, l, pf, *yes); err != nil {
+			return err
+		}
+		if plan.Summary.changed() == 0 {
+			if pf.json {
+				return printJSON(e.stdout, map[string]any{"applied": true, "summary": plan.Summary, "changes": plan.Changes})
+			}
+			fmt.Fprintf(e.stdout, "%s\n", out.green("Applied."))
+			return nil
 		}
 	}
 
@@ -282,6 +295,67 @@ func cmdApply(ctx context.Context, e *env, args []string) error {
 		writeCredentials(e.stderr, errOut, result.Credentials)
 	}
 	return nil
+}
+
+// confirm asks a yes or no question on stderr.
+func confirm(ctx context.Context, e *env, question string) bool {
+	fmt.Fprintf(e.stderr, "%s [y/N] ", question)
+	switch strings.ToLower(strings.TrimSpace(readAnswer(ctx, e.stdin))) {
+	case "y", "yes":
+		return true
+	}
+	if ctx.Err() != nil {
+		fmt.Fprintln(e.stderr)
+	}
+	return false
+}
+
+// needsServersFirst: the plan connects or moves a server.
+func needsServersFirst(m *manifestDoc, p *planDoc) bool {
+	if len(m.Servers) == 0 {
+		return false
+	}
+	for _, c := range p.Changes {
+		if c.Kind != "server" {
+			continue
+		}
+		if c.Action == "create" {
+			return true
+		}
+		for _, f := range c.Fields {
+			if c.Action != "delete" && (f.Field == "url" || f.Field == "auth") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// applyServers applies the file's servers alone, then plans the whole file
+// again, now that their tools are known, and asks before the rest.
+func applyServers(ctx context.Context, e *env, cl *client, l *loaded, pf planFlags, yes bool) (*planDoc, error) {
+	only := *l.manifest
+	only.Agents, only.Policies = map[string]*fileAgent{}, []*filePolicy{}
+	first, _, err := cl.plan(ctx, &only, false)
+	if err != nil {
+		return nil, reportAPIError(e, err, l, "plan")
+	}
+	if _, _, err := cl.apply(ctx, &only, false, first.PlanID); err != nil {
+		return nil, reportAPIError(e, err, l, "apply")
+	}
+	fmt.Fprintln(e.stderr, "Connected the servers and read their tools.")
+	plan, _, err := cl.plan(ctx, l.manifest, pf.prune)
+	if err != nil {
+		return nil, reportAPIError(e, err, l, "plan")
+	}
+	if plan.Summary.changed() > 0 {
+		writePlan(e.stderr, colorsFor(e, e.stderrTTY), plan, l.path)
+		if !yes && !confirm(ctx, e, "Apply the rest?") {
+			fmt.Fprintln(e.stderr, "Stopped. The servers are connected; nothing else changed.")
+			return nil, silent(exitError)
+		}
+	}
+	return plan, nil
 }
 
 // readAnswer reads one line from stdin, or "" when the person presses Ctrl-C

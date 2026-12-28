@@ -43,6 +43,16 @@ var (
 	// could not be embedded (embedder down, slow or refused; ADR-009).
 	SearchDegraded = newCounter("conduit_search_degraded_total",
 		"Searches that ran without their vector channel because the query could not be embedded.")
+	// UpstreamCalls and UpstreamSyncs are calls to and listings of workspaces'
+	// MCP servers: "ok", "tool_error", or the code (UPSTREAM_TIMEOUT, ...).
+	UpstreamCalls = newCounter("conduit_upstream_calls_total", "Tool calls sent to MCP servers by outcome.", "outcome")
+	UpstreamSyncs = newCounter("conduit_upstream_sync_total", "Tool listings read from MCP servers by outcome.", "outcome")
+	// UpstreamCircuitOpened counts servers left alone for a while after
+	// failing to connect several times in a row.
+	UpstreamCircuitOpened = newCounter("conduit_upstream_circuit_opened_total", "Times an MCP server stopped being tried for a while.")
+	// UpstreamSeconds is how long an MCP server took to answer a call.
+	UpstreamSeconds = newHistogram("conduit_upstream_call_seconds",
+		"Time spent waiting for MCP servers.", latencyBuckets)
 )
 
 // From 0.5 ms (a Redis round trip) to 10 s (past every timeout).

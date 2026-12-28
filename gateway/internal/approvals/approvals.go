@@ -77,6 +77,8 @@ const (
 	// CodeToolChanged: approved, but before it ran the tool's definition
 	// changed, so what was approved is not what would run. It did not run.
 	CodeToolChanged = "TOOL_CHANGED"
+	// codeToolError: the tool ran and says it failed; result has what it said.
+	codeToolError = "TOOL_ERROR"
 	// CodeExecutionUnknown is the audit error of a run that never recorded
 	// its result.
 	CodeExecutionUnknown = "EXECUTION_UNKNOWN"
@@ -91,6 +93,7 @@ var errorDetails = map[string]string{
 		"it did not run",
 	CodeToolChanged: "the tool's definition changed after the approval and before the call ran; it did not run. " +
 		"Call it again to ask about the new definition",
+	codeToolError: "the tool ran and reported an error; see result",
 }
 
 // statusDetails explain the states an agent can't read from the fields alone.
@@ -288,8 +291,8 @@ func (s *Service) Hold(ctx context.Context, r pipeline.HoldRequest) (pipeline.Ho
 		}
 		// An expired twin must not block a fresh hold: expire it now, with
 		// its audit row, rather than wait for the expirer.
-		if _, err := s.expire(ctx, ` AND tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4`,
-			r.Tenant, r.AgentID, r.Tool, hash); err != nil {
+		if _, err := s.expire(ctx, overdue+` AND tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4`,
+			nobodyDecided, r.Tenant, r.AgentID, r.Tool, hash); err != nil {
 			return pipeline.Hold{}, fmt.Errorf("hold: expire: %w", err)
 		}
 		h := pipeline.Hold{Created: true, Status: StatusPending}
@@ -767,6 +770,7 @@ func (s *Service) execute(ctx context.Context, c Call, by Decider) error {
 		result  json.RawMessage
 		errCode *string
 		runErr  error
+		coded   tools.CodedError
 		code    = pipeline.Allowed
 		reason  = "executed after approval by " + by.Label()
 	)
@@ -788,11 +792,20 @@ func (s *Service) execute(ctx context.Context, c Call, by Decider) error {
 		case errors.Is(err, tools.ErrNotFound):
 			e := codeNotFound
 			errCode, runErr, reason = &e, err, "executed after approval by "+by.Label()+": not found"
+		case errors.As(err, &coded) && coded.MayHaveRun():
+			return s.settleUnknown(ctx, c, coded.ToolCode()+" while the tool ran (approved by "+by.Label()+")", err)
+		case errors.As(err, &coded):
+			e := coded.ToolCode()
+			errCode, runErr, code, reason = &e, err, pipeline.Error, "could not run after approval: "+e
 		case err != nil:
 			e := codeInternal
 			errCode, runErr, code, reason = &e, err, pipeline.Error, "tool failed after approval"
 		default:
 			result = capResult(out)
+			if r, ok := out.(*tools.MCPResult); ok && r.IsError {
+				e := codeToolError
+				errCode, runErr = &e, errors.New(tools.UpstreamToolError)
+			}
 		}
 	}
 	us := time.Since(start).Microseconds()
@@ -1018,6 +1031,9 @@ func (c Call) notification() notify.Call {
 }
 
 func capResult(v any) json.RawMessage {
+	if r, ok := v.(*tools.MCPResult); ok {
+		v = r.Fit(maxResultBytes)
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return json.RawMessage(`{"_unencodable":true}`)

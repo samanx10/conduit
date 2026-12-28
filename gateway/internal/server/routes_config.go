@@ -7,15 +7,17 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/connect"
 	"github.com/samanx10/conduit/gateway/internal/manifest"
 	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 // Config as code (Phase 10, ADR-011): plan, apply and export a workspace's
-// agents and approval policies as one manifest, and stop managing a resource
+// MCP servers, agents and approval policies as one manifest, and stop managing a resource
 // in code. The CLI (gateway/cmd/conduit) turns conduit.yaml into the
 // manifest; the gateway never sees YAML.
 //
@@ -58,7 +60,20 @@ func (s *Server) manifestRules(ctx context.Context, tenant string) (manifest.Rul
 		}
 	}
 	a := s.agentSettings()
+	var servers *manifest.ServerRules
+	if s.upstreams != nil {
+		list, err := s.upstreams.List(ctx, tenant)
+		if err != nil {
+			return manifest.Rules{}, err
+		}
+		imported := map[string]bool{}
+		for _, srv := range list {
+			imported[srv.Slug] = srv.Tools > 0
+		}
+		servers = &manifest.ServerRules{Check: s.upstreams.CheckSpec, Imported: imported, Max: s.upstreams.Max()}
+	}
 	return manifest.Rules{
+		Servers:   servers,
 		CleanText: cleanText, CleanGroups: cleanGroups, CleanTools: cleanTools,
 		Preset: func(slug string) ([]string, bool) {
 			p, ok := presetBySlug(slug)
@@ -69,7 +84,7 @@ func (s *Server) manifestRules(ctx context.Context, tenant string) (manifest.Rul
 }
 
 func (s *Server) applier() *manifest.Applier {
-	return &manifest.Applier{Store: s.store, Policies: s.ov.Policies, NewSecret: s.newSecret}
+	return &manifest.Applier{Store: s.store, Policies: s.ov.Policies, Servers: s.upstreams, NewSecret: s.newSecret}
 }
 
 // configProblem writes one config-as-code error.
@@ -139,6 +154,7 @@ func (s *Server) configPlan(w http.ResponseWriter, r *http.Request, p auth.Princ
 		s.configError(w, err, p, "plan the manifest")
 		return
 	}
+	hideURLs(plan, p)
 	writeJSON(w, http.StatusOK, plan)
 }
 
@@ -168,6 +184,7 @@ func (s *Server) configApply(w http.ResponseWriter, r *http.Request, p auth.Prin
 		s.configError(w, err, p, "apply the manifest")
 		return
 	}
+	s.afterApply(r.Context(), p, res)
 	urls := s.connectURLs()
 	creds := map[string]any{}
 	for _, c := range res.Created {
@@ -182,6 +199,44 @@ func (s *Server) configApply(w http.ResponseWriter, r *http.Request, p auth.Prin
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, applyResponse{Plan: res.Plan, Applied: true, Credentials: creds})
+}
+
+// afterApply is the network part of an apply: read the servers it connected
+// or changed, so their tools are there for whatever comes next.
+func (s *Server) afterApply(ctx context.Context, p auth.Principal, res *manifest.Result) {
+	ctx = context.WithoutCancel(ctx)
+	for _, gone := range res.Removed {
+		s.upstreams.AfterDelete(ctx, p.Tenant, gone)
+	}
+	var wg sync.WaitGroup
+	for _, id := range res.Sync {
+		wg.Go(func() {
+			// A server that can't be read says why in its status.
+			_, err := s.upstreams.SyncNow(ctx, p.Tenant, id)
+			s.logSync(err, p)
+		})
+	}
+	wg.Wait()
+}
+
+// hideURLs applies shown's rule to a plan: people who can't change a server
+// don't see the URL it has now.
+func hideURLs(plan *manifest.Plan, p auth.Principal) {
+	if seesServerURLs(p) {
+		return
+	}
+	for _, c := range plan.Changes {
+		for i := range c.Fields {
+			if c.Kind == manifest.KindServer && c.Fields[i].Field == "url" && c.Fields[i].From != nil {
+				c.Fields[i].From = "(hidden)"
+			}
+		}
+	}
+}
+
+// seesServerURLs: admins, and API keys, which exist to run config as code.
+func seesServerURLs(p auth.Principal) bool {
+	return p.Role.AtLeast(auth.RoleAdmin) || p.Kind == auth.KindAPIKey
 }
 
 // ifMatch is the plan_id in If-Match, quoted or not ("" when absent).
@@ -207,7 +262,14 @@ func (s *Server) configExport(w http.ResponseWriter, r *http.Request, p auth.Pri
 		s.internalError(w, "export the workspace", err, p)
 		return
 	}
-	writeJSON(w, http.StatusOK, manifest.Export(manifest.State{Agents: agents, Policies: pols}))
+	var servers []upstream.Current
+	if s.upstreams != nil && seesServerURLs(p) {
+		if servers, err = s.upstreams.CurrentIn(r.Context(), s.store.Pool(), p.Tenant); err != nil {
+			s.internalError(w, "export the workspace", err, p)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, manifest.Export(manifest.State{Servers: servers, Agents: agents, Policies: pols}))
 }
 
 // unmanageAgent is DELETE /v1/agents/{id}/managed ("Stop managing in code"):

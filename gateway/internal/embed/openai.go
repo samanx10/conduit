@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/samanx10/conduit/gateway/internal/netguard"
 )
 
 // OpenAI talks to anything that speaks OpenAI's POST /v1/embeddings: the local
@@ -126,7 +128,7 @@ func postJSON(ctx context.Context, client *http.Client, url string, headers map[
 	resp, err := client.Do(req)
 	if err != nil {
 		switch {
-		case errors.Is(err, errBlockedAddr):
+		case errors.Is(err, netguard.ErrBlocked):
 			return errors.New("provider address is on an internal network")
 		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return errors.New("provider timed out")

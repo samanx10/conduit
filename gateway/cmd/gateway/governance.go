@@ -14,12 +14,15 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/config"
 	"github.com/samanx10/conduit/gateway/internal/mcp"
+	"github.com/samanx10/conduit/gateway/internal/netguard"
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
+	"github.com/samanx10/conduit/gateway/internal/secrets"
 	"github.com/samanx10/conduit/gateway/internal/server"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 // governance wires the governed tool path: tool registry (built-in schemas
@@ -33,8 +36,19 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	if err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)
 	}
-	registry := tools.NewCatalog(builtins, st, nil, tools.DefaultCatalogTTL, log)
+	servers, err := upstreams(cfg, st, log)
+	if err != nil {
+		return nil, nil, err
+	}
+	var bind tools.Binder
+	if servers != nil {
+		bind = servers.Bind
+	}
+	registry := tools.NewCatalog(builtins, st, bind, tools.DefaultCatalogTTL, log)
 	held := approvals.New(st.Pool(), registry, st, cfg.ApprovalTTL, log)
+	if servers != nil {
+		servers.CloseCalls = held.CloseTools
+	}
 	if err := registry.AddSystem(approvals.StatusToolDef, held.StatusTool()); err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)
 	}
@@ -42,7 +56,7 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 	if err != nil {
 		return nil, nil, err
 	}
-	gov := &server.Governance{Audit: audit.New(st.Pool()), Registry: registry, Approvals: held, Hasher: hasher,
+	gov := &server.Governance{Upstreams: servers, Audit: audit.New(st.Pool()), Registry: registry, Approvals: held, Hasher: hasher,
 		Agents: server.AgentSettings{
 			PublicURL: cfg.Agents.PublicURL, WebURL: cfg.Agents.WebURL, RotateOverlap: cfg.Agents.RotateOverlap,
 			MaxAgents: cfg.Agents.MaxAgents, MCPKeyTTL: cfg.Agents.MCPKeyTTL,
@@ -101,4 +115,26 @@ func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *r
 		"rate_per_minute", cfg.RateLimitPerMinute, "burst", cfg.RateLimitBurst,
 		"agent_rate_per_minute", cfg.AgentRatePerMinute, "agent_burst", cfg.AgentRateBurst, "approval_ttl", cfg.ApprovalTTL)
 	return gov, func() { activity.Wait(); _ = rdb.Close() }, nil
+}
+
+// upstreams is the service for workspaces' own MCP servers, nil when switched
+// off. startOversight starts its syncs.
+func upstreams(cfg config.Config, st *store.Store, log *slog.Logger) (*upstream.Service, error) {
+	u := cfg.Upstreams
+	if !u.Enabled {
+		log.Warn("workspaces' MCP servers are switched off (UPSTREAMS_ENABLED=0)")
+		return nil, nil
+	}
+	box, err := secrets.FromEnv(cfg.SecretsKey, cfg.Dev)
+	if err != nil {
+		return nil, err
+	}
+	if box == nil {
+		log.Warn("MCP servers that need a credential are refused: CONDUIT_SECRETS_KEY is not set")
+	}
+	log.Info("MCP servers ready", "sync_every", u.SyncInterval, "private_ranges", len(u.Private), "any_address", cfg.Dev)
+	return upstream.New(st.Pool(), box, upstream.Options{
+		Guard:   netguard.Policy{Private: u.Private, AllowAll: cfg.Dev},
+		Version: mcp.Version, CallTimeout: u.CallTimeout, Interval: u.SyncInterval, MaxServers: u.MaxServers,
+	}, log), nil
 }

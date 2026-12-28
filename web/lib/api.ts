@@ -72,8 +72,7 @@ async function request<T>(
       },
       body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
       cache: "no-store",
-      // Uploads and BYOK answers can take longer than a list or a search.
-      signal: AbortSignal.timeout(body instanceof FormData || path === "/v1/answer" ? 90_000 : 10_000),
+      signal: AbortSignal.timeout(timeoutMs(method, path, body)),
     });
     if (!res.ok) {
       const { detail, code } = await errorDetail(res);
@@ -85,6 +84,13 @@ async function request<T>(
     const reason = err instanceof Error && err.name === "TimeoutError" ? "timed out" : "unreachable";
     return { ok: false, status: null, error: `API ${reason}`, requestId };
   }
+}
+
+/** Uploads and BYOK answers take long; adding or syncing an MCP server waits on that server. */
+function timeoutMs(method: string, path: string, body: unknown): number {
+  if (body instanceof FormData || path === "/v1/answer") return 90_000;
+  if (method !== "GET" && path.startsWith("/v1/upstreams")) return 45_000;
+  return 10_000;
 }
 
 /** The gateway puts a human-readable reason in `detail` and a machine one in `code`. */

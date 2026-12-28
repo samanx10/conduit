@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/samanx10/conduit/main/schemas/conduit.schema.json
+#
+# An MCP server behind Conduit, and an agent that uses its tools. DeepWiki is a
+# public server that needs no credential, so one conduit apply does it all.
+# For a server that needs one, see docs/CONFIG-AS-CODE.md, "MCP servers".
+version: 1
+
+servers:
+  deepwiki:
+    name: DeepWiki
+    url: https://mcp.deepwiki.com/mcp
+    # These only read. Anything else the server offers waits for approval.
+    read_only: [read_wiki_structure, read_wiki_contents, ask_wiki_question]
+
+agents:
+  repo-reader:
+    name: Repository reader
+    grants: [search_documents, deepwiki__read_wiki_structure]

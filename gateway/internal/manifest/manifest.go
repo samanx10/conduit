@@ -1,5 +1,5 @@
-// Package manifest is config as code (Phase 10, ADR-011): a workspace's
-// agents and approval policies as one JSON manifest, which the CLI makes from
+// Package manifest is config as code (Phase 10, ADR-011): a workspace's MCP
+// servers, agents and approval policies as one JSON manifest, which the CLI makes from
 // conduit.yaml.
 //
 // Decode checks a manifest strictly (unknown fields are errors, every problem
@@ -51,6 +51,8 @@ type Rules struct {
 	// how long an MCP key lasts when mcp_key.days is not set.
 	MaxAgents int
 	MCPKeyTTL time.Duration
+	// Servers checks the file's MCP servers; nil when they are switched off.
+	Servers *ServerRules
 }
 
 // Tool is what a manifest may do with a tool.
@@ -65,6 +67,7 @@ type Tool struct {
 // Desired is a decoded, checked manifest in canonical form.
 type Desired struct {
 	Source   *store.Source
+	Servers  []ServerWant // by key
 	Agents   []AgentWant  // by key
 	Policies []PolicyWant // by key (policyKey)
 }

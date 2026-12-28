@@ -352,6 +352,19 @@ The old foreign key cascaded deletes to grants. Now the code that deletes a tool
 
 **Depends on:** C1. **Outcome:** an admin adds a remote MCP server, reviews its tools, grants them, and an agent calls them through the pipeline.
 
+**Built 2026-12-28.** Where it differs from the text below, and what C3 and C6 have to know:
+
+- **The web page is two routes**, a server list at `/app/tools` and one server at `/app/tools/{id}`. Tools nobody has reviewed show their whole description, so an instruction can't hide past a cut. It was browser-checked by its author, not independently reviewed.
+- **A header-auth server may have no credential yet**, so a file can declare it. The database allows it, `has_credential` says so, and syncing it ends `auth_failed` with no connection made.
+- **`read_only` reviews only tools nobody has reviewed** (and sets the risk of reviewed ones). It never accepts a changed definition. Leaving it out leaves every tool's risk to the dashboard.
+- **A file that changes a server's origin or auth drops the stored credential.**
+- **Plan accepts tool names of a server with no tools read** (`pending_servers`); apply refuses them (409 `sync_first`). The CLI applies the servers alone first, then plans and asks again.
+- **A sync writes no admin event.** It is not a change a person makes; what a person accepts from it is `tool.review`.
+- **Metrics:** `conduit_upstream_circuit_opened_total` (a counter) replaces the `circuit_open` gauge, which would go stale.
+- **Passed-through results carry `_meta["conduit/upstream"]: true`.** Any client that reads Conduit's codes out of a result (C3's `conduit mcp`) must not read them out of one with this mark.
+- **Tracebase** needed the same change in `client.py` as in `holds.py`: without it, a server's error reached the model as an empty message and its JSON could pose as a hold.
+- **K-5 (`approval_url`, `next`) is not built.** C3 needs it.
+
 Supports Streamable HTTP servers with no auth or a static header. OAuth is C6. Local stdio is C5. The old HTTP+SSE transport is not supported; say so in the error.
 
 #### Migration `00230_mcp_upstreams.sql`

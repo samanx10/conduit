@@ -104,6 +104,12 @@ func compile(name string, raw json.RawMessage) (*jsonschema.Schema, error) {
 	return c.Compile(url)
 }
 
+// CheckSchema reports why a tool with this input schema couldn't be called.
+func CheckSchema(raw json.RawMessage) error {
+	_, err := compile("check", raw)
+	return err
+}
+
 // noLoader refuses every reference outside the schema itself: a definition
 // can't make the gateway read a file or a URL. The JSON Schema drafts are
 // built into the compiler and don't come through here.

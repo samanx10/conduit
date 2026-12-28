@@ -9,16 +9,20 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/testdb"
 )
 
-// Granting a workspace's own tool needs only the runtime grants, and the
-// gateway can't write the tools table itself (migration 00220).
+// Importing and granting a workspace's own tool needs only the runtime
+// grants, and the gateway still can't touch a built-in one (migration 00230).
 func TestGrantWorkspaceToolsAsTheGatewayLogin(t *testing.T) {
 	owner := testdb.Open(t)
 	gw := &Store{pool: loginPool(t, owner, "conduit_gateway")}
 	ctx := context.Background()
 	mine, other := testdb.Tenant(t, owner, "tools_a"), testdb.Tenant(t, owner, "tools_b")
 	for tenant, name := range map[string]string{mine: "gh__mine", other: "gh__other"} {
-		if _, err := owner.Exec(ctx, `INSERT INTO tools (tenant_id, kind, name, upstream_name, description, input_schema, risk, spec_hash)
-			VALUES ($1, 'mcp', $2, 'x', 'd', '{}', 'low', repeat('a', 64))`, tenant, name); err != nil {
+		// As the gateway: it imports workspaces' tools itself.
+		if _, err := gw.pool.Exec(ctx, `WITH u AS (
+				INSERT INTO mcp_upstreams (tenant_id, slug, name, url, auth_kind, created_by)
+				VALUES ($1, 'gh', 'x', 'https://x.example', 'none', 't') RETURNING id)
+			INSERT INTO tools (tenant_id, kind, name, upstream_name, description, input_schema, risk, spec_hash, upstream_id)
+			SELECT $1, 'mcp', $2, 'x', 'd', '{}', 'low', repeat('a', 64), id FROM u`, tenant, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -42,5 +46,9 @@ func TestGrantWorkspaceToolsAsTheGatewayLogin(t *testing.T) {
 	}
 	wantDenied(t, gw.pool, "INSERT tools", `INSERT INTO tools (name, description, input_schema, risk) VALUES ('x', 'd', '{}', 'low')`)
 	wantDenied(t, gw.pool, "lower a tool's risk", `UPDATE tools SET risk = 'low' WHERE name = 'reset_password'`)
-	wantDenied(t, gw.pool, "DELETE tools", `DELETE FROM tools WHERE tenant_id = $1`, mine)
+	wantDenied(t, gw.pool, "DELETE a built-in tool", `DELETE FROM tools WHERE name = 'reset_password'`)
+	wantDenied(t, gw.pool, "move a server to another workspace", `UPDATE mcp_upstreams SET tenant_id = $1`, other)
+	if _, err := gw.pool.Exec(ctx, `UPDATE tools SET risk = 'high' WHERE tenant_id = $1`, mine); err != nil {
+		t.Fatalf("change a workspace's tool: %v", err)
+	}
 }

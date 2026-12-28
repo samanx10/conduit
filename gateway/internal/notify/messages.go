@@ -106,6 +106,9 @@ func Describe(p Payload) Summary {
 		s.Subject = fmt.Sprintf("Expired: %s by %s", c.Tool, agent)
 		s.Lines = []string{fmt.Sprintf("Nobody decided on %s's call to %s before it expired at %s. It never ran.",
 			agent, c.Tool, when(c.ExpiresAt))}
+		if c.Reason != "" {
+			s.Lines = []string{fmt.Sprintf("%s's call to %s was closed before anyone decided: %s. It never ran.", agent, c.Tool, c.Reason)}
+		}
 		s.Action = "See the call"
 	case EventWithdrawn:
 		s.Subject = fmt.Sprintf("Withdrawn: %s by %s", c.Tool, agent)

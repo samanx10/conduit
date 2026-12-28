@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,6 +38,36 @@ var (
 	idPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
+var serverPattern = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
+
+// checkServer checks what can be known offline; the gateway checks where the
+// URL leads.
+func checkServer(key string, s *fileServer, bad func(string, string, ...any)) {
+	path := "servers." + key
+	if !serverPattern.MatchString(key) {
+		bad(path, "is not a server's short name: use 1 to 16 lowercase letters and digits, starting with a letter. It starts its tools' names (github__create_issue).")
+	}
+	if s == nil {
+		bad(path, "is empty. A server needs a url.")
+		return
+	}
+	if u, err := url.Parse(s.URL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		bad(path+".url", "must be the server's full URL, such as https://mcp.example.com/mcp.")
+	} else if u.User != nil || u.RawQuery != "" {
+		bad(path+".url", "can't hold a user or a query. Declare the header in auth and run conduit server set-credential.")
+	}
+	if a := s.Auth; a != nil {
+		switch {
+		case a.Kind != "none" && a.Kind != "header":
+			bad(path+".auth.kind", "must be none or header.")
+		case a.Kind == "header" && a.Header == "":
+			bad(path+".auth.header", "is required with kind header. Most servers use Authorization.")
+		case a.Kind == "none" && a.Header != "":
+			bad(path+".auth.header", "can't be set with kind none.")
+		}
+	}
+}
+
 const keyRule = "use 1 to 63 lowercase letters, digits and dashes, starting with a letter or digit"
 
 // checkDoc checks a decoded file. Problems stop the command; warnings are
@@ -54,6 +85,10 @@ func checkDoc(doc *fileDoc, ix *nodeIndex) (problems, warnings []problem) {
 		bad("version", "version is required. Add version: 1 at the top of the file.")
 	case *doc.Version != 1:
 		bad("version", "this CLI reads version 1 files, not version %d. Update the CLI or the file.", *doc.Version)
+	}
+
+	for _, key := range sortedKeys(doc.Servers) {
+		checkServer(key, doc.Servers[key], bad)
 	}
 
 	if n := len(doc.Agents); n > maxAgents {

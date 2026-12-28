@@ -13,6 +13,7 @@ import (
 
 	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 // Actions a plan can hold.
@@ -26,6 +27,7 @@ const (
 
 // Kinds of resource a manifest manages.
 const (
+	KindServer = "server"
 	KindAgent  = "agent"
 	KindPolicy = "policy"
 )
@@ -38,6 +40,7 @@ const (
 // with: an adopt whose agent its key managed until a revoke is done, not
 // wrong.
 type State struct {
+	Servers       []upstream.Current
 	Agents        []store.Agent
 	Policies      []approvals.Policy
 	Revoked       map[string]time.Time
@@ -81,17 +84,23 @@ type Plan struct {
 	Changes  []Change `json:"changes"`
 	Summary  Summary  `json:"summary"`
 	Warnings []string `json:"warnings"`
+	// PendingServers are the file's servers whose tools haven't been read, so
+	// their names in grants and policies are not checked yet.
+	PendingServers []string `json:"pending_servers,omitempty"`
 
 	steps []step
 }
 
 // step is one change and what Apply needs to make it.
 type step struct {
-	change int
-	agent  *AgentWant        // agent create, update, adopt, noop
-	cur    *store.Agent      // agent update, adopt, noop, delete
-	policy *PolicyWant       // policy create, update, adopt, noop
-	pol    *approvals.Policy // policy update, adopt, noop, delete
+	change  int
+	server  *ServerWant       // server create, update, adopt, noop
+	srv     *upstream.Current // server update, adopt, noop, delete
+	reviews []upstream.Review // server: what read_only changes
+	agent   *AgentWant        // agent create, update, adopt, noop
+	cur     *store.Agent      // agent update, adopt, noop, delete
+	policy  *PolicyWant       // policy create, update, adopt, noop
+	pol     *approvals.Policy // policy update, adopt, noop, delete
 	// A policy's agent: an existing agent's id, or the key of one this apply
 	// creates. Both empty: every agent.
 	agentID, newAgent string
@@ -122,7 +131,28 @@ func Compute(d *Desired, st State, prune bool, rules Rules) (*Plan, error) {
 			byName[a.Name] = append(byName[a.Name], a)
 		}
 	}
-	policies := livePolicies(st)
+	var entries []entry
+	warnings := []string{}
+	gone := planServers(d, st, prune, &entries, &warnings)
+	policies := slices.DeleteFunc(livePolicies(st), func(p *approvals.Policy) bool { return gone[serverOf(p.Tool)] })
+	var removed []Problem
+	for _, a := range d.Agents {
+		for _, t := range a.Spec.Grants {
+			if gone[serverOf(t)] {
+				removed = append(removed, Problem{Code: "unknown_tool", Path: "agents." + a.Key + ".grants", Detail: fmt.Sprintf(
+					"Server %s is not in the file, so prune removes it and %s with it. Remove the grant, or put the server back.", serverOf(t), t)})
+			}
+		}
+	}
+	for _, p := range d.Policies {
+		if gone[serverOf(p.Spec.Tool)] {
+			removed = append(removed, Problem{Code: "unknown_tool", Path: p.Path + ".tool", Detail: fmt.Sprintf(
+				"Server %s is not in the file, so prune removes it and %s with it. Remove this policy, or put the server back.", serverOf(p.Spec.Tool), p.Spec.Tool)})
+		}
+	}
+	if len(removed) > 0 {
+		return nil, invalid(removed, 0)
+	}
 
 	// adopt names the dashboard agent a key takes over, so these are settled
 	// before any name is matched: an agent adopt names is no one else's.
@@ -136,7 +166,6 @@ func Compute(d *Desired, st State, prune bool, rules Rules) (*Plan, error) {
 		claimed[a.ID], named[a.ID] = key, true
 	}
 
-	var entries []entry
 	inFile := map[string]bool{}
 	agentIDs := map[string]string{} // key -> id of the agent it matches
 	var again []string              // keys of revoked agents the file creates again
@@ -206,7 +235,6 @@ func Compute(d *Desired, st State, prune bool, rules Rules) (*Plan, error) {
 		}
 	}
 
-	warnings := []string{}
 	if len(again) > 0 {
 		warnings = append(warnings, fmt.Sprintf(
 			"%s %s revoked in this workspace, and the file still lists %s, so apply creates %s again with new credentials. Remove %s from the file to keep %s revoked.",
@@ -320,9 +348,9 @@ func Compute(d *Desired, st State, prune bool, rules Rules) (*Plan, error) {
 	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
 		if a.Kind != b.Kind {
-			return a.Kind == KindAgent
+			return kindOrder[a.Kind] < kindOrder[b.Kind]
 		}
-		if a.Kind == KindAgent {
+		if a.Kind != KindPolicy {
 			return a.Key < b.Key
 		}
 		if a.tool != b.tool {
@@ -333,7 +361,7 @@ func Compute(d *Desired, st State, prune bool, rules Rules) (*Plan, error) {
 		}
 		return a.agentKey < b.agentKey
 	})
-	p := &Plan{Changes: make([]Change, 0, len(entries)), Warnings: warnings}
+	p := &Plan{Changes: make([]Change, 0, len(entries)), Warnings: warnings, PendingServers: pendingServers(d.Servers, rules)}
 	for i, e := range entries {
 		e.step.change = i
 		p.Changes = append(p.Changes, e.Change)
@@ -371,6 +399,8 @@ func Compute(d *Desired, st State, prune bool, rules Rules) (*Plan, error) {
 	p.PlanID = planID(d, prune, p)
 	return p, nil
 }
+
+var kindOrder = map[string]int{KindServer: 0, KindAgent: 1, KindPolicy: 2}
 
 func identity(tool, agentID string) string { return tool + "\x00" + agentID }
 
@@ -764,10 +794,11 @@ func planID(d *Desired, prune bool, p *Plan) string {
 	doc := struct {
 		Version   int                    `json:"version"`
 		Prune     bool                   `json:"prune"`
+		Servers   []ServerWant           `json:"servers,omitempty"`
 		Agents    []agentDoc             `json:"agents"`
 		Policies  []approvals.PolicySpec `json:"policies"`
 		Resources []resource             `json:"resources"`
-	}{Version: Version, Prune: prune, Agents: []agentDoc{}, Policies: []approvals.PolicySpec{}, Resources: []resource{}}
+	}{Version: Version, Prune: prune, Servers: d.Servers, Agents: []agentDoc{}, Policies: []approvals.PolicySpec{}, Resources: []resource{}}
 	for _, a := range d.Agents {
 		doc.Agents = append(doc.Agents, agentDoc{a.Key, a.Spec, a.Preset, a.SamplePeople, a.MCPKey})
 	}
@@ -778,6 +809,9 @@ func planID(d *Desired, prune bool, p *Plan) string {
 		r := resource{Kind: c.Kind, Key: c.Key, Action: c.Action, ID: c.ID}
 		s := p.steps[i]
 		switch {
+		case s.srv != nil:
+			// With its tools' definitions: an apply never reviews one the plan didn't see.
+			r.Current, r.Marker = []any{s.srv.Spec, s.srv.HasCredential, s.srv.Tools}, s.srv.Marker
 		case s.cur != nil:
 			r.Current, r.Marker = s.cur.Spec(), s.cur.Marker
 		case s.pol != nil:

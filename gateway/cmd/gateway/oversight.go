@@ -40,6 +40,14 @@ func startOversight(ctx context.Context, cfg config.Config, st *store.Store, api
 
 	go gov.Approvals.Run(ctx, o.Interval, o.UnknownAfter)
 	go notes.Run(ctx, o.NotifyInterval)
+	if gov.Upstreams != nil {
+		catalog := gov.Registry
+		gov.Upstreams.Changed = func(tenant string) {
+			catalog.Invalidate(tenant)
+			policies.Invalidate(tenant)
+		}
+		go gov.Upstreams.Run(ctx)
+	}
 
 	email := "resend"
 	switch {

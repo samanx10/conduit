@@ -366,7 +366,7 @@ Semantic search needs the embedder sidecar (`cd embedder && uv run python -m emb
 
 The Phase 6 [implementation audit](docs/AUDIT.md) found 41 issues and the Phase 8 [product audit](docs/phase-8/AUDIT.md) 173; what was done about each is in [progress](docs/AUDIT-PROGRESS.md), and what is left in [leftovers](docs/phase-8/LEFTOVERS.md). Next:
 
-- **Your own tools.** Workspaces can't register their own HTTP tools or MCP servers yet; the catalog is the four built-in tools.
+- **More of your own tools.** Workspaces can connect [remote MCP servers](docs/MCP-SERVERS.md) with no auth or a static header. Not yet: servers that need OAuth, local (stdio) servers and plain HTTP APIs.
 - **Fewer false refusals.** Local semantic embeddings found every answerable passage in the eval, but the evidence gate still refuses about half the answerable questions to refuse every unanswerable one.
 - **Production hosting.** A VPS runbook with Caddy, compose, backups and GHCR images is ready (docs/VPS.md) and was tested end to end on a laptop; it has not run on a real server yet. Any container host works (docs/DEPLOYMENT.md); the Google Cloud scripts have never been run.
 

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/embed"
 	"github.com/samanx10/conduit/gateway/internal/mcp"
+	"github.com/samanx10/conduit/gateway/internal/netguard"
 	"github.com/samanx10/conduit/gateway/internal/notify"
 	"github.com/samanx10/conduit/gateway/internal/pipeline"
 	"github.com/samanx10/conduit/gateway/internal/ratelimit"
@@ -41,6 +43,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/server"
 	"github.com/samanx10/conduit/gateway/internal/store"
 	"github.com/samanx10/conduit/gateway/internal/tools"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 const (
@@ -70,6 +73,11 @@ type env struct {
 	// webKeys is the web app's JWKS as the gateway sees it; a test can take
 	// it down.
 	webKeys *webKeys
+
+	catalog *tools.TenantCatalog
+	servers *upstream.Service
+	// realServers runs workspace tools through servers rather than bindTestTool.
+	realServers atomic.Bool
 }
 
 func newEnv(t *testing.T, limit ratelimit.Limit) *env {
@@ -135,7 +143,18 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry := tools.NewCatalog(builtins, st, bindTestTool, time.Millisecond, log)
+	box, _ := secrets.FromEnv("", true)
+	e.servers = upstream.New(st.Pool(), box, upstream.Options{Guard: netguard.Policy{AllowAll: true}, Version: "test",
+		CallTimeout: time.Second, Interval: time.Hour, MaxServers: 5}, log)
+	bind := func(t store.Tool) tools.Func {
+		if e.realServers.Load() {
+			return e.servers.Bind(t)
+		}
+		return bindTestTool(t)
+	}
+	registry := tools.NewCatalog(builtins, st, bind, time.Hour, log)
+	e.servers.Changed = registry.Invalidate
+	e.catalog = registry
 	key, err := auth.GenerateAgentKey()
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +169,7 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	if err := registry.AddSystem(approvals.WithdrawToolDef, held.WithdrawTool()); err != nil {
 		t.Fatal(err)
 	}
-	box, _ := secrets.FromEnv("", true)
+	e.servers.CloseCalls = held.CloseTools
 	e.notify = notify.New(st.Pool(), box, notify.Config{WebURL: "http://web.test", AllowPrivate: true, EmailLogOnly: true}, log)
 	e.policies = approvals.NewPolicies(st.Pool(), 0)
 	held.SetNotifier(e.notify)
@@ -177,7 +196,7 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	srv := httptest.NewUnstartedServer(nil)
 	e.url = "http://" + srv.Listener.Addr().String()
 	gov := &server.Governance{Tokens: e.tokens, Key: key, MCP: handler, StaticMCP: handler.StaticKeys(), Audit: auditLog,
-		Registry: registry, Approvals: held, TokenLimiter: ratelimit.NewMemory(),
+		Registry: registry, Upstreams: e.servers, Approvals: held, TokenLimiter: ratelimit.NewMemory(),
 		TokenLimit: ratelimit.Limit{PerMinute: 6000, Burst: 1000},
 		Agents:     server.AgentSettings{PublicURL: e.url, WebURL: "http://web.test", RotateOverlap: 10 * time.Minute, MaxAgents: 100}}
 	handler.SetResourceMetadata(e.url + "/.well-known/oauth-protected-resource/mcp")

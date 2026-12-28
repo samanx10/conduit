@@ -29,9 +29,10 @@ const maxRefBytes = 64 << 10
 // (schemas/conduit.schema.json) plus description_file. The CLI fills source
 // from git; the file can't set it.
 type fileDoc struct {
-	Version  *int                  `yaml:"version"`
-	Agents   map[string]*fileAgent `yaml:"agents"`
-	Policies []*filePolicy         `yaml:"policies"`
+	Version  *int                   `yaml:"version"`
+	Servers  map[string]*fileServer `yaml:"servers"`
+	Agents   map[string]*fileAgent  `yaml:"agents"`
+	Policies []*filePolicy          `yaml:"policies"`
 }
 
 // fileAgent is one agent in the file, and in the manifest: nil fields are
@@ -66,12 +67,27 @@ type filePolicy struct {
 	RequireDistinct *bool   `yaml:"require_distinct_from_creator,omitempty" json:"require_distinct_from_creator,omitempty"`
 }
 
+// fileServer is one MCP server. It never holds the credential.
+type fileServer struct {
+	Name     *string   `yaml:"name,omitempty" json:"name,omitempty"`
+	URL      string    `yaml:"url" json:"url"`
+	Auth     *fileAuth `yaml:"auth,omitempty" json:"auth,omitempty"`
+	ReadOnly *[]string `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+}
+
+// fileAuth is which header carries the credential.
+type fileAuth struct {
+	Kind   string `yaml:"kind" json:"kind"`
+	Header string `yaml:"header,omitempty" json:"header,omitempty"`
+}
+
 // manifestDoc is what the gateway reads (POST /v1/config/plan and apply).
 type manifestDoc struct {
-	Version  int                   `json:"version"`
-	Source   *sourceDoc            `json:"source,omitempty"`
-	Agents   map[string]*fileAgent `json:"agents"`
-	Policies []*filePolicy         `json:"policies"`
+	Version  int                    `json:"version"`
+	Source   *sourceDoc             `json:"source,omitempty"`
+	Servers  map[string]*fileServer `json:"servers,omitempty"`
+	Agents   map[string]*fileAgent  `json:"agents"`
+	Policies []*filePolicy          `json:"policies"`
 }
 
 // problem is one thing wrong with a file, at a JSON path (the same path the
@@ -418,7 +434,7 @@ func (ix *nodeIndex) valueAt(line int, tag, value string) string {
 // decoder's errors use (main.fileAgent).
 var fieldsOf = func() map[string][]string {
 	out := map[string][]string{}
-	for _, v := range []any{fileDoc{}, fileAgent{}, fileMCPKey{}, filePolicy{}} {
+	for _, v := range []any{fileDoc{}, fileServer{}, fileAuth{}, fileAgent{}, fileMCPKey{}, filePolicy{}} {
 		t := reflect.TypeOf(v)
 		var names []string
 		for i := range t.NumField() {
@@ -458,6 +474,12 @@ func typeDetail(tag, value, into, path string) string {
 			return "must be a list of group names, like [it, support]."
 		}
 		return "must be a list of names, like [search_documents, get_passage]."
+	case "main.fileServer":
+		return "must be a mapping of the server's url, name, auth and read_only."
+	case "main.fileAuth":
+		return "must be a mapping, like {kind: header, header: Authorization}."
+	case "map[string]*main.fileServer":
+		return "must be a mapping of servers by short name."
 	case "main.fileAgent":
 		return "must be a mapping of the agent's fields (name, grants, groups ...)."
 	case "main.fileMCPKey":
@@ -585,7 +607,7 @@ func within(dir, path string) bool {
 
 // toManifest is the checked file as the gateway reads it.
 func (l *loaded) toManifest() *manifestDoc {
-	m := &manifestDoc{Version: 1, Agents: map[string]*fileAgent{}, Policies: []*filePolicy{}}
+	m := &manifestDoc{Version: 1, Servers: l.doc.Servers, Agents: map[string]*fileAgent{}, Policies: []*filePolicy{}}
 	for key, a := range l.doc.Agents {
 		copied := *a
 		copied.DescriptionFile = nil

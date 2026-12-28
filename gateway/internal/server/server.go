@@ -20,6 +20,7 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/obs"
 	"github.com/samanx10/conduit/gateway/internal/retrieval"
 	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 type Server struct {
@@ -43,8 +44,9 @@ type Server struct {
 	readyState   sync.Map // check name -> last state, to log changes only
 	metricsToken string
 	metricsOpen  bool
-	ov           *Oversight      // set by SetOversight (routes_oversight.go)
-	emb          *embed.Settings // routes_embeddings.go
+	ov           *Oversight        // set by SetOversight (routes_oversight.go)
+	emb          *embed.Settings   // routes_embeddings.go
+	upstreams    *upstream.Service // set by SetGovernance (routes_upstreams.go)
 }
 
 func New(st *store.Store, verifier *auth.HumanVerifier, repo *retrieval.Repository, log *slog.Logger, origins []string) *Server {
@@ -77,6 +79,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerOversight(rt)
 	s.registerEmbeddings(rt)
 	s.registerConfig(rt)
+	s.registerUpstreams(rt)
 	s.routes = rt.rules
 	// Outside in: CORS answers preflights, every request gets an id, the
 	// request line is logged (with what handlers learned about it), and a

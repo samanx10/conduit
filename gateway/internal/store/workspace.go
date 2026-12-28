@@ -307,6 +307,15 @@ func (s *Store) CloseWorkspace(ctx context.Context, tenant string, by adminlog.A
 	}
 	c.KeysRevoked = int(tag.RowsAffected())
 
+	// Its MCP servers go with their credentials, tools and grants.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM grants g USING tools t WHERE t.tenant_id = $1 AND g.tenant_id = $1 AND g.tool_name = t.name`, tenant); err != nil {
+		return Closed{}, fmt.Errorf("close workspace grants: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM mcp_upstreams WHERE tenant_id = $1`, tenant); err != nil {
+		return Closed{}, fmt.Errorf("close workspace servers: %w", err)
+	}
+
 	// Running jobs hold their document's row; lock them like a single delete.
 	if _, err := tx.Exec(ctx, `
 		SELECT j.id FROM ingest_jobs j JOIN documents d ON d.id = j.document_id

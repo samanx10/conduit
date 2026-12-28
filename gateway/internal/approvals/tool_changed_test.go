@@ -31,8 +31,9 @@ func TestToolChangedBetweenApprovalAndRun(t *testing.T) {
 	}
 	exec(`INSERT INTO tenants (id, name) VALUES ($1, $1)`)
 	t.Cleanup(func() { _, _ = f.pool.Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, f.tenant) })
-	exec(`INSERT INTO tools (tenant_id, kind, name, upstream_name, description, input_schema, risk, spec_hash)
-		VALUES ($1, 'mcp', 'gh__write', 'write', 'd', '{}', 'high', repeat('a', 64))`)
+	exec(`INSERT INTO mcp_upstreams (tenant_id, slug, name, url, auth_kind, created_by) VALUES ($1, 'gh', 'x', 'https://x.example', 'none', 't')`)
+	exec(`INSERT INTO tools (tenant_id, kind, name, upstream_name, description, input_schema, risk, spec_hash, upstream_id)
+		SELECT $1, 'mcp', 'gh__write', 'write', 'd', '{}', 'high', repeat('a', 64), id FROM mcp_upstreams WHERE tenant_id = $1`)
 	if _, err := f.pool.Exec(ctx, `INSERT INTO grants (tenant_id, agent_id, tool_name, created_by)
 		VALUES ($1, $2, 'gh__write', 'test')`, f.tenant, f.agent); err != nil {
 		t.Fatal(err)

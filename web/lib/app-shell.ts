@@ -9,6 +9,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Wrench,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
@@ -46,6 +47,7 @@ export const appNav: AppNavGroup[] = [
     title: "Governance",
     items: [
       { href: "/app/agents", label: "Agents", icon: Bot },
+      { href: "/app/tools", label: "Tools", icon: Wrench },
       { href: "/app/grants", label: "Grants", icon: KeyRound },
       { href: "/app/approvals", label: "Approvals", icon: ShieldCheck },
       { href: "/app/audit", label: "Audit", icon: ScrollText },

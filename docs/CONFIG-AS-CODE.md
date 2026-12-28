@@ -145,6 +145,7 @@ conduit validate                     # check the file; no network
 conduit plan                         # what apply would change
 conduit apply                        # show the plan, ask, apply it
 conduit export -o conduit.yaml       # the workspace as a file
+conduit server set-credential NAME   # give an MCP server its credential (below)
 conduit version
 ```
 
@@ -228,6 +229,46 @@ id and action, so you can tell when a file adopted an agent), the source and the
 id. An apply with nothing to change does not call the gateway's apply at all (a read key
 is enough) and writes nothing. While an apply runs, only the agents and policies it
 changes are locked; every other agent keeps serving tokens and calls.
+
+## MCP servers
+
+A file can also connect the workspace's [MCP servers](MCP-SERVERS.md) and grant their
+tools ([full example](../examples/config/mcp-servers.yaml)):
+
+```yaml
+version: 1
+servers:
+  github:
+    url: https://api.githubcopilot.com/mcp/
+    auth: {kind: header, header: Authorization}
+    read_only: [search_code, get_issue] # the server's own names; the rest wait for approval
+agents:
+  coder:
+    grants: [search_documents, github__search_code, github__create_issue]
+```
+
+The file never holds a credential. The first `conduit apply` connects the server and
+stops; give it its value, then apply again:
+
+```bash
+conduit apply
+conduit server set-credential github                       # asks, without echoing
+conduit server set-credential github --from-env GH_HEADER  # CI
+conduit apply
+```
+
+The value is the header's whole value, usually `Bearer <token>`. A server that needs no
+credential takes one `apply`, which connects it, reads its tools and applies the rest.
+
+- `plan` accepts tool names of a server whose tools haven't been read yet, and lists it
+  under `pending_servers`. `apply` refuses grants or policies on them (409 `sync_first`).
+- `read_only` reviews a tool nobody has looked at yet. A tool whose definition **changed**
+  stays held, whatever the file says, until someone looks at it in the dashboard:
+  otherwise every apply on merge would approve it unseen. Leave `read_only` out to manage
+  reviews only in the dashboard.
+- Moving a server to another origin removes its stored credential.
+- `--prune` removes a server the file managed and no longer lists, with its tools, their
+  grants and their policies.
 
 ## Start from the workspace you have
 
@@ -381,7 +422,8 @@ the workspace no longer matches the file).
 
 ## What is not managed in code yet
 
-Agents (name, description, grants, groups) and approval policies. Not yet: documents and
+MCP servers (without their credentials), agents (name, description, grants, groups) and
+approval policies. Not yet: documents and
 their access groups, notification channels, audit retention, model keys, embedding
 spaces, members and groups, API keys, agent secret rotation and MCP keys of agents that
 already exist. Manage those in the dashboard; a file never touches them.
@@ -394,8 +436,8 @@ The CLI is a thin client; anything that can send JSON can do the same.
 | --- | --- | --- |
 | `POST /v1/config/plan[?prune=true]` | any member, the demo, read keys | Manifest in, plan out |
 | `POST /v1/config/apply[?prune=true]` | admin | Manifest in, plan with `"applied": true`, ids and `credentials` out. `If-Match: <plan_id>` refuses a stale plan (409 `plan_stale`, with the fresh plan) |
-| `GET /v1/config/export` | any member, the demo, read keys | The workspace as a manifest |
-| `DELETE /v1/agents/{id}/managed`, `DELETE /v1/policies/{id}/managed` | admin | Stop managing in code |
+| `GET /v1/config/export` | any member, the demo, read keys | The workspace as a manifest. Members and the demo get it without `servers`, whose URLs can hold a key |
+| `DELETE /v1/agents/{id}/managed`, `DELETE /v1/policies/{id}/managed`, `DELETE /v1/upstreams/{id}/managed` | admin | Stop managing in code |
 
 The manifest is the file's shape with `description_file` resolved, plus `source`. Errors
 are `{"code", "detail", "path"}`; an invalid manifest is 400 `invalid_manifest` with its

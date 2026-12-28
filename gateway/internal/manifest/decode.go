@@ -51,10 +51,18 @@ func Decode(body []byte, rules Rules) (*Desired, error) {
 
 	d := &decoder{rules: rules}
 	d.duplicates(body)
-	d.known(top, "", "version", "source", "agents", "policies")
+	d.known(top, "", "version", "source", "servers", "agents", "policies")
 	out := &Desired{Agents: []AgentWant{}, Policies: []PolicyWant{}}
 	if raw, ok := present(top, "source"); ok {
 		out.Source = d.source(raw)
+	}
+	// Servers first: agents and policies may name tools a new one will offer.
+	if raw, ok := present(top, "servers"); ok {
+		out.Servers = d.servers(raw)
+		d.pending = map[string]bool{}
+		for _, slug := range pendingServers(out.Servers, rules) {
+			d.pending[slug] = true
+		}
 	}
 	if raw, ok := present(top, "agents"); ok {
 		out.Agents = d.agents(raw)
@@ -120,6 +128,17 @@ type decoder struct {
 	problems []Problem
 	// more counts the problems past maxProblems, which are not listed.
 	more int
+	// pending is the file's servers whose tools aren't known yet.
+	pending map[string]bool
+}
+
+// tool is what the file may do with a tool.
+func (d *decoder) tool(name string) (Tool, bool) {
+	t, ok := d.rules.Tools[name]
+	if !ok && d.pending[serverOf(name)] {
+		return Tool{Policy: true}, true
+	}
+	return t, ok
 }
 
 func (d *decoder) add(code, path, format string, args ...any) {
@@ -444,7 +463,7 @@ func (d *decoder) grants(list []string, path string) []string {
 		return nil
 	}
 	for i, t := range list {
-		tool, ok := d.rules.Tools[t]
+		tool, ok := d.tool(t)
 		at := path
 		if strings.HasSuffix(path, ".grants") {
 			at = fmt.Sprintf("%s[%d]", path, i)
@@ -542,7 +561,7 @@ func (d *decoder) policy(raw json.RawMessage, path string) (PolicyWant, bool) {
 		d.add("required", path+".tool", "tool is required.")
 	} else if name, ok := d.str(raw, path+".tool"); ok {
 		w.Spec.Tool = name
-		tool, known := d.rules.Tools[name]
+		tool, known := d.tool(name)
 		switch {
 		case !known:
 			d.add("unknown_tool", path+".tool", "No tool named %s.", quoted(name))

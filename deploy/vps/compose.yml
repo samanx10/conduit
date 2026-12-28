@@ -269,6 +269,8 @@ services:
       WEB_PUBLIC_URL: https://${CONDUIT_WEB_HOST}
       CONDUIT_SECRET_PEPPER: ${CONDUIT_SECRET_PEPPER:?run init-env.sh}
       CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:?run init-env.sh}
+      UPSTREAMS_ENABLED: ${UPSTREAMS_ENABLED:-1}
+      UPSTREAM_ALLOW_PRIVATE_CIDRS: ${UPSTREAM_ALLOW_PRIVATE_CIDRS:-}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       # Behind exactly one proxy (Caddy), which sets X-Forwarded-For itself.
       TRUST_PROXY: "1"

@@ -184,8 +184,13 @@ func ToolSpec(entry *tools.Entry) *sdk.Tool {
 		destructive := true
 		ann.DestructiveHint = &destructive
 	}
+	title := ""
+	if entry.Title != nil {
+		title = *entry.Title
+	}
 	return &sdk.Tool{
 		Name:        entry.Name,
+		Title:       title,
 		Description: desc,
 		InputSchema: json.RawMessage(entry.InputSchema),
 		Annotations: ann,
@@ -237,6 +242,9 @@ func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 		// refusal of its kind this minute, whose suppressed_count counts it.
 		meta["conduit/audit_summarised"] = true
 	}
+	if r, ok := out.Result.(*tools.MCPResult); ok && out.Code == pipeline.Allowed && out.Err == nil {
+		return passThrough(r, meta)
+	}
 	if out.Code == pipeline.Allowed && out.Err == nil {
 		body, err := json.Marshal(out.Result)
 		if err != nil {
@@ -250,9 +258,12 @@ func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 	}
 
 	code, message := string(out.Code), out.Reason
+	var coded tools.CodedError
 	switch {
 	case out.Code == pipeline.Allowed: // the tool ran and found nothing
 		code, message = codeNotFound, "not found"
+	case out.Code == pipeline.Error && errors.As(out.Err, &coded):
+		code, message = coded.ToolCode(), tools.CodeDetails[coded.ToolCode()]
 	case out.Code == pipeline.Error:
 		code, message = codeInternal, "the gateway could not complete this call"
 	}
@@ -281,6 +292,25 @@ func toResult(out pipeline.Outcome) *sdk.CallToolResult {
 		Content:           []sdk.Content{&sdk.TextContent{Text: string(body)}},
 		StructuredContent: payload,
 	}
+}
+
+// passThrough is an MCP server's own answer with Conduit's _meta on it.
+func passThrough(r *tools.MCPResult, meta sdk.Meta) *sdk.CallToolResult {
+	out := &sdk.CallToolResult{}
+	b, err := json.Marshal(r)
+	if err == nil {
+		err = json.Unmarshal(b, out)
+	}
+	if err != nil {
+		// The upstream client checked every block, so this is a bug here.
+		out = &sdk.CallToolResult{IsError: true,
+			Content: []sdk.Content{&sdk.TextContent{Text: `{"code":"` + tools.CodeUpstreamProtocol + `"}`}}}
+	}
+	// Everything in here is the server's own words. A client that reads
+	// Conduit's codes out of a result must not read them out of this one.
+	meta["conduit/upstream"] = true
+	out.Meta = meta
+	return out
 }
 
 // Limits on the caller's _meta (contract K3).

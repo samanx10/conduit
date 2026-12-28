@@ -23,6 +23,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { NEXT_APPLY } from "@/lib/config-as-code";
 import { exampleCall, grantBlockedReason, SAMPLE_TOOLS, schemaFields } from "@/lib/governance-format";
 import type { AgentRow, ToolRow } from "@/lib/governance";
+import { groupByServer } from "@/lib/upstreams";
 import { cn } from "@/lib/utils";
 
 /**
@@ -31,7 +32,9 @@ import { cn } from "@/lib/utils";
  * all-or-nothing request. A cell that can't change says why. Agents a config
  * file manages can still change here; the change shows as drift.
  */
-export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: ToolRow[] }) {
+export function GrantMatrix({ agents, tools: registry }: { agents: AgentRow[]; tools: ToolRow[] }) {
+  // Columns of one server sit together, after the built-in tools.
+  const tools = groupByServer(registry).flatMap(([, rows]) => rows);
   const canAdmin = useCan("admin");
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -107,13 +110,14 @@ export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: Tool
             <TableHead className="sticky left-0 z-[2] min-w-48 border-b border-line-strong bg-bg">Agent</TableHead>
             {tools.map((tool) => (
               <TableHead key={tool.name} className="border-b border-line-strong align-bottom whitespace-normal">
+                {tool.server ? <div className="font-mono text-2xs font-normal text-muted">{tool.server}</div> : null}
                 <div className="flex items-start gap-1">
-                  <span className="font-mono text-xs text-fg">{tool.name}</span>
+                  <span className={cn("font-mono text-xs text-fg", tool.server ? "wrap-anywhere" : "whitespace-nowrap")}>{tool.server ? tool.name.slice(tool.server.length + 2) : tool.name}</span>
                   <ToolDetails tool={tool} />
                 </div>
-                <div className="mt-1 max-w-56 text-2xs leading-snug font-normal text-muted">{tool.description}</div>
+                <div className="mt-1 line-clamp-4 max-w-56 wrap-anywhere text-2xs leading-snug font-normal text-muted">{tool.description}</div>
                 <div className="mt-1 flex flex-wrap gap-1 pb-1">
-                  {tool.risk === "high" ? <Tag className="border-accent-line text-accent">needs approval</Tag> : <Tag>low risk</Tag>}
+                  {tool.effective_risk === "high" ? <Tag className="border-accent-line text-accent">needs approval</Tag> : <Tag>low risk</Tag>}
                   {SAMPLE_TOOLS.includes(tool.name) ? <Tag>mock data</Tag> : null}
                   {!grantable(tool) ? <Tag>unavailable</Tag> : null}
                 </div>
@@ -124,7 +128,7 @@ export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: Tool
                     removeCount={columnChanges(tool, false).length}
                     busy={busy === `col:${tool.name}`}
                     onGrant={() => {
-                      if (tool.risk === "high" && !confirmHighRisk(tool.name, columnChanges(tool, true).length)) return;
+                      if (tool.effective_risk === "high" && !confirmHighRisk(tool.name, columnChanges(tool, true).length)) return;
                       apply(`col:${tool.name}`, columnChanges(tool, true));
                     }}
                     onRemove={() => apply(`col:${tool.name}`, columnChanges(tool, false))}
@@ -153,7 +157,7 @@ export function GrantMatrix({ agents, tools }: { agents: AgentRow[]; tools: Tool
                       busy={busy === `row:${agent.id}`}
                       onGrant={() => {
                         const changes = rowChanges(agent, true);
-                        const high = changes.filter((c) => tools.find((t) => t.name === c.tool)?.risk === "high");
+                        const high = changes.filter((c) => tools.find((t) => t.name === c.tool)?.effective_risk === "high");
                         if (high.length && !confirmHighRisk(high.map((c) => c.tool).join(", "), 1)) return;
                         apply(`row:${agent.id}`, changes);
                       }}
@@ -224,7 +228,7 @@ function GrantCell({
       aria-label={label}
       aria-describedby={reason ? reasonId : undefined}
       disabled={busy || reason !== null}
-      onClick={tool.risk === "high" && !granted ? undefined : () => onChange(!granted)}
+      onClick={tool.effective_risk === "high" && !granted ? undefined : () => onChange(!granted)}
       className={cn(
         "min-w-28 justify-start font-mono text-xs",
         granted ? "text-fg" : "border border-dashed border-line-strong text-muted",
@@ -238,7 +242,7 @@ function GrantCell({
 
   return (
     <div className="flex flex-col items-start gap-1">
-      {tool.risk === "high" && !granted && reason === null ? (
+      {tool.effective_risk === "high" && !granted && reason === null ? (
         <Popover open={confirming} onOpenChange={setConfirming}>
           <PopoverTrigger asChild>{button}</PopoverTrigger>
           <PopoverContent align="start" aria-label={`Grant ${tool.name}?`} className="grid gap-3">

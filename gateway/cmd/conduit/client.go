@@ -205,6 +205,38 @@ func (c *client) apply(ctx context.Context, m *manifestDoc, prune bool, planID s
 	return p, raw, err
 }
 
+// serverDoc is what the CLI reads of a connected MCP server.
+type serverDoc struct {
+	ID         string  `json:"id"`
+	Slug       string  `json:"slug"`
+	AuthKind   string  `json:"auth_kind"`
+	AuthHeader *string `json:"auth_header"`
+	Status     string  `json:"status"`
+	LastError  *string `json:"last_error"`
+	Tools      int     `json:"tools"`
+	NeedReview int     `json:"tools_need_review"`
+}
+
+// servers is GET /v1/upstreams.
+func (c *client) servers(ctx context.Context) ([]serverDoc, error) {
+	var out struct {
+		Upstreams []serverDoc `json:"upstreams"`
+	}
+	err := c.call(ctx, http.MethodGet, "/v1/upstreams", nil, nil, nil, &out)
+	return out.Upstreams, err
+}
+
+// setCredential is PATCH /v1/upstreams/{id} with a new header value; the
+// gateway then reads the server's tools.
+func (c *client) setCredential(ctx context.Context, id, header, value string) (serverDoc, error) {
+	body := map[string]any{"auth": map[string]string{"kind": "header", "header": header, "value": value}}
+	var out struct {
+		Upstream serverDoc `json:"upstream"`
+	}
+	err := c.call(ctx, http.MethodPatch, "/v1/upstreams/"+url.PathEscape(id), nil, body, nil, &out)
+	return out.Upstream, err
+}
+
 // export is GET /v1/config/export.
 func (c *client) export(ctx context.Context) (json.RawMessage, error) {
 	var raw json.RawMessage
@@ -214,12 +246,14 @@ func (c *client) export(ctx context.Context) (json.RawMessage, error) {
 
 // planDoc is a plan or an apply result.
 type planDoc struct {
-	PlanID      string                     `json:"plan_id"`
-	Changes     []changeDoc                `json:"changes"`
-	Summary     summaryDoc                 `json:"summary"`
-	Warnings    []string                   `json:"warnings"`
-	Applied     bool                       `json:"applied"`
-	Credentials map[string]json.RawMessage `json:"credentials"`
+	PlanID   string      `json:"plan_id"`
+	Changes  []changeDoc `json:"changes"`
+	Summary  summaryDoc  `json:"summary"`
+	Warnings []string    `json:"warnings"`
+	// PendingServers are servers whose tools the gateway hasn't read yet.
+	PendingServers []string                   `json:"pending_servers"`
+	Applied        bool                       `json:"applied"`
+	Credentials    map[string]json.RawMessage `json:"credentials"`
 }
 
 type changeDoc struct {

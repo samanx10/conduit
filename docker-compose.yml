@@ -190,6 +190,9 @@ services:
       EMAIL_FROM: ${EMAIL_FROM:-}
       # Seals workspaces' model keys (BYOK). Unset: answers use the offline fake.
       CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:-}
+      # Workspaces' own MCP servers (docs/MCP-SERVERS.md).
+      UPSTREAMS_ENABLED: ${UPSTREAMS_ENABLED:-1}
+      UPSTREAM_ALLOW_PRIVATE_CIDRS: ${UPSTREAM_ALLOW_PRIVATE_CIDRS:-}
       # Query embeddings (ADR-009). The gateway starts without the embedder and
       # searches keyword-only until it answers.
       EMBEDDER_URL: ${EMBEDDER_URL:-http://embedder:8090}

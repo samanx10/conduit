@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,12 +15,15 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/approvals"
 	"github.com/samanx10/conduit/gateway/internal/auth"
 	"github.com/samanx10/conduit/gateway/internal/store"
+	"github.com/samanx10/conduit/gateway/internal/upstream"
 )
 
 // Applier plans and applies manifests in a workspace.
 type Applier struct {
 	Store    *store.Store
 	Policies *approvals.Policies
+	// Servers is nil when MCP servers are switched off.
+	Servers *upstream.Service
 	// NewSecret mints a client id and secret and hashes the secret, exactly
 	// as POST /v1/agents does (the server's hasher and its concurrency cap).
 	NewSecret func(ctx context.Context) (clientID, secret, hash, alg string, err error)
@@ -51,6 +55,10 @@ type Created struct {
 type Result struct {
 	*Plan
 	Created []Created
+	// Sync is the servers to read and Removed the ones to clean up after,
+	// now that the apply has committed: it makes no network calls itself.
+	Sync    []string
+	Removed []upstream.Removed
 }
 
 // Plan reads the workspace and plans d against it. Nothing is locked or written.
@@ -87,7 +95,13 @@ func (ap *Applier) state(ctx context.Context, q store.Querier, tenant string, d 
 	if err != nil {
 		return State{}, err
 	}
-	return State{Agents: agents, Policies: pols, Revoked: revoked, RevokedAdopts: adopts}, nil
+	var servers []upstream.Current
+	if ap.Servers != nil {
+		if servers, err = ap.Servers.CurrentIn(ctx, q, tenant); err != nil {
+			return State{}, err
+		}
+	}
+	return State{Servers: servers, Agents: agents, Policies: pols, Revoked: revoked, RevokedAdopts: adopts}, nil
 }
 
 // lockAttempts bounds how often Apply plans again when dashboard edits keep
@@ -122,6 +136,9 @@ func (ap *Applier) Apply(ctx context.Context, tenant string, d *Desired, o Optio
 	}
 	if o.IfMatch != "" && o.IfMatch != draft.PlanID {
 		return nil, stale(draft, "The workspace changed since that plan. Review the new plan in this response and apply it instead.")
+	}
+	if err := unimported(d, o.Rules); err != nil {
+		return nil, err
 	}
 	if draft.Summary.Changed() == 0 {
 		return &Result{Plan: draft, Created: []Created{}}, nil
@@ -163,6 +180,10 @@ func (ap *Applier) Apply(ctx context.Context, tenant string, d *Desired, o Optio
 	mark := func(key string, spec any) (store.Marker, error) {
 		raw, err := json.Marshal(spec)
 		return store.Marker{Key: key, Source: d.Source, AppliedAt: at, AppliedBy: o.By.ID, Spec: raw}, err
+	}
+
+	if err := ap.applyServers(ctx, tx, tenant, plan, res, o, mark); err != nil {
+		return nil, err
 	}
 
 	// Agents: revoke what prune removes first, so it frees room under the
@@ -267,7 +288,69 @@ func (ap *Applier) Apply(ctx context.Context, tenant string, d *Desired, o Optio
 		return nil, fmt.Errorf("config apply: %w", err)
 	}
 	ap.Policies.Invalidate(tenant)
+	if ap.Servers != nil && ap.Servers.Changed != nil {
+		ap.Servers.Changed(tenant)
+	}
 	return res, nil
+}
+
+// applyServers removes, connects and changes the plan's servers, and makes
+// the reviews read_only asks for.
+func (ap *Applier) applyServers(ctx context.Context, tx pgx.Tx, tenant string, plan *Plan, res *Result, o Options, mark markFunc) error {
+	for _, s := range plan.steps {
+		c := &plan.Changes[s.change]
+		if c.Kind == KindServer && c.Action == ActionDelete {
+			gone, err := ap.Servers.DeleteTx(ctx, tx, tenant, s.srv.ID, o.By)
+			if err != nil {
+				return err
+			}
+			res.Removed = append(res.Removed, gone)
+		}
+	}
+	for _, s := range plan.steps {
+		c := &plan.Changes[s.change]
+		if c.Kind != KindServer || c.Action == ActionDelete || c.Action == ActionNoop {
+			continue
+		}
+		var id string
+		if c.Action == ActionCreate {
+			var err error
+			if id, err = ap.Servers.CreateTx(ctx, tx, tenant, s.server.Key, s.server.Spec, o.By); err != nil {
+				return applyError(err, "servers."+s.server.Key)
+			}
+			c.ID = &id
+			res.Sync = append(res.Sync, id)
+		} else {
+			id = s.srv.ID
+			var fields []string
+			for _, f := range c.Fields {
+				if f.Field != "read_only" {
+					fields = append(fields, f.Field)
+				}
+			}
+			if len(fields) > 0 {
+				if err := ap.Servers.UpdateTx(ctx, tx, tenant, *s.srv, s.server.Spec, fields, o.By); err != nil {
+					return applyError(err, "servers."+s.server.Key)
+				}
+				if slices.Contains(fields, "url") || slices.Contains(fields, "auth") {
+					res.Sync = append(res.Sync, id)
+				}
+			}
+			if len(s.reviews) > 0 {
+				if err := ap.Servers.ReviewTx(ctx, tx, tenant, id, s.reviews, o.By); err != nil {
+					return applyError(err, "servers."+s.server.Key+".read_only")
+				}
+			}
+		}
+		m, err := mark(c.Key, s.server.Spec)
+		if err != nil {
+			return err
+		}
+		if err := ap.Servers.MarkTx(ctx, tx, tenant, id, m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // lockedPlan plans d inside tx and locks the agent and policy rows the plan
@@ -284,16 +367,24 @@ func (ap *Applier) lockedPlan(ctx context.Context, tx pgx.Tx, tenant string, d *
 		if err != nil {
 			return nil, err
 		}
-		var agents, pols []string
+		var servers, agents, pols []string
 		for _, s := range first.steps {
 			if first.Changes[s.change].Action == ActionNoop {
 				continue
+			}
+			if s.srv != nil {
+				servers = append(servers, s.srv.ID)
 			}
 			if s.cur != nil {
 				agents = append(agents, s.cur.ID)
 			}
 			if s.pol != nil {
 				pols = append(pols, s.pol.ID)
+			}
+		}
+		if len(servers) > 0 {
+			if err := ap.Servers.LockTx(ctx, tx, tenant, servers); err != nil {
+				return nil, err
 			}
 		}
 		if err := ap.Store.LockAgentsTx(ctx, tx, tenant, agents); err != nil {
@@ -422,6 +513,9 @@ func applyError(err error, path string) error {
 			"This workspace already has as many active agents as it can have. Revoke some first, or apply with prune.")
 	case errors.As(err, &unknown):
 		return refuse(http.StatusBadRequest, "unknown_tool", path, fmt.Sprintf("No tool named %s.", quoted(unknown.Tool)))
+	case errors.Is(err, upstream.ErrLimit):
+		return refuse(http.StatusConflict, "server_limit", path,
+			"This workspace already has as many MCP servers as it may. Remove one first.")
 	case errors.Is(err, approvals.ErrBadPolicy):
 		return refuse(http.StatusBadRequest, "invalid_value", path, err.Error())
 	}

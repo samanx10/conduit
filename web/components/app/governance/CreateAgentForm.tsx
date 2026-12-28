@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { parseGroups, SAMPLE_TOOLS } from "@/lib/governance-format";
 import type { PresetRow, ToolRow } from "@/lib/governance";
+import { groupByServer } from "@/lib/upstreams";
 import { cn } from "@/lib/utils";
 
 /**
@@ -148,31 +149,36 @@ export function CreateAgentForm({
           </fieldset>
 
           {isCustom ? (
-            <fieldset className="grid gap-2">
+            <fieldset className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
               <legend className="mb-2 text-xs font-medium text-muted">Tools</legend>
               {usable.length === 0 ? <p className="text-13 text-muted">No tools are available on this gateway.</p> : null}
-              {usable.map((t) => {
-                const id = `custom-${t.name}`;
-                const on = custom.includes(t.name);
-                return (
-                  <div key={t.name} className="flex items-start gap-2.5">
-                    <Checkbox
-                      id={id}
-                      checked={on}
-                      onCheckedChange={(v) => setCustom((cur) => (v === true ? [...cur, t.name] : cur.filter((x) => x !== t.name)))}
-                      className="mt-0.5"
-                    />
-                    <label htmlFor={id} className="grid cursor-pointer gap-0.5">
-                      <span className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-13 text-fg">{t.name}</span>
-                        <RiskTag risk={t.risk} />
-                        {SAMPLE_TOOLS.includes(t.name) ? <Tag>mock data</Tag> : null}
-                      </span>
-                      <span className="text-13 text-muted">{t.description}</span>
-                    </label>
-                  </div>
-                );
-              })}
+              {groupByServer(usable).map(([server, rows]) => (
+                <div key={server ?? ""} className="grid grid-cols-[minmax(0,1fr)] gap-2">
+                  {server ? <p className="mt-2 font-mono text-xs text-muted">{server}</p> : null}
+                {rows.map((t) => {
+                  const id = `custom-${t.name}`;
+                  const on = custom.includes(t.name);
+                  return (
+                    <div key={t.name} className="flex items-start gap-2.5">
+                      <Checkbox
+                        id={id}
+                        checked={on}
+                        onCheckedChange={(v) => setCustom((cur) => (v === true ? [...cur, t.name] : cur.filter((x) => x !== t.name)))}
+                        className="mt-0.5"
+                      />
+                      <label htmlFor={id} className="grid min-w-0 cursor-pointer gap-0.5">
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-13 break-all text-fg">{t.name}</span>
+                          <RiskTag risk={t.effective_risk} />
+                          {SAMPLE_TOOLS.includes(t.name) ? <Tag>mock data</Tag> : null}
+                        </span>
+                        <span className="text-13 wrap-anywhere text-muted">{t.description}</span>
+                      </label>
+                    </div>
+                  );
+                })}
+                </div>
+              ))}
             </fieldset>
           ) : null}
 

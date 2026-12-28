@@ -11,10 +11,11 @@ import (
 // Manifest is a manifest on the wire: what Export writes, and the shape the
 // CLI sends (Decode reads it field by field, strictly).
 type Manifest struct {
-	Version  int                 `json:"version"`
-	Source   *store.Source       `json:"source,omitempty"`
-	Agents   map[string]AgentDoc `json:"agents"`
-	Policies []PolicyDoc         `json:"policies"`
+	Version  int                  `json:"version"`
+	Source   *store.Source        `json:"source,omitempty"`
+	Servers  map[string]ServerDoc `json:"servers,omitempty"`
+	Agents   map[string]AgentDoc  `json:"agents"`
+	Policies []PolicyDoc          `json:"policies"`
 }
 
 // AgentDoc is one agent in a manifest. Name is left out when it is the key.
@@ -44,7 +45,7 @@ type PolicyDoc struct {
 // that share a name also get adopt: their id, since a name can't say which
 // key takes over which. No secrets.
 func Export(st State) *Manifest {
-	out := &Manifest{Version: Version, Agents: map[string]AgentDoc{}, Policies: []PolicyDoc{}}
+	out := &Manifest{Version: Version, Servers: exportServers(st.Servers), Agents: map[string]AgentDoc{}, Policies: []PolicyDoc{}}
 	taken := map[string]bool{}
 	names := map[string]int{} // unmanaged agents by name
 	for _, a := range st.Agents {

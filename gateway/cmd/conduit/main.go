@@ -5,6 +5,7 @@
 //	conduit plan     [-f conduit.yaml] [--prune] what applying would change
 //	conduit apply    [-f conduit.yaml] [--prune] [--yes] [--credentials-out FILE]
 //	conduit export   [-o conduit.yaml] [--force] the workspace as a file
+//	conduit server set-credential NAME           give an MCP server its key
 //	conduit version
 //
 // It reads conduit.yaml (or JSON), resolves description_file references
@@ -108,6 +109,7 @@ Usage:
   conduit plan     [-f conduit.yaml] [--prune]      show what apply would change
   conduit apply    [-f conduit.yaml] [--prune] [--yes] [--credentials-out FILE]
   conduit export   [-o conduit.yaml] [--force]      write the workspace as a file
+  conduit server set-credential NAME [--from-env V]  give an MCP server its key (stdin)
   conduit version
 
 Environment:
@@ -128,6 +130,7 @@ var commands = map[string]func(context.Context, *env, []string) error{
 	"plan":     cmdPlan,
 	"apply":    cmdApply,
 	"export":   cmdExport,
+	"server":   cmdServer,
 	"version":  cmdVersion,
 }
 

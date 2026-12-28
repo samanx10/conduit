@@ -89,6 +89,8 @@ type Config struct {
 
 	// Oversight (Phase 8 W3): notifications, expirer, sweeper (oversight.go).
 	Oversight Oversight
+	// Upstreams (Phase 11): workspaces' own MCP servers (upstreams.go).
+	Upstreams Upstreams
 
 	// Embedding spaces (Phase 8 W5, ADR-009).
 	Embeddings Embeddings
@@ -229,6 +231,9 @@ func Load() (Config, error) {
 	}
 	c.MetricsToken = env("METRICS_TOKEN", "")
 	if err := loadAgents(&c); err != nil {
+		return Config{}, err
+	}
+	if err := loadUpstreams(&c); err != nil {
 		return Config{}, err
 	}
 	if err := loadOversight(&c); err != nil {

@@ -128,6 +128,16 @@ var wantRoles = map[string]auth.Role{
 	"GET /v1/config/export":            auth.RoleDemo,
 	"DELETE /v1/agents/{id}/managed":   auth.RoleAdmin,
 	"DELETE /v1/policies/{id}/managed": auth.RoleAdmin,
+
+	// MCP servers (Phase 11, routes_upstreams.go).
+	"GET /v1/upstreams":                 auth.RoleDemo,
+	"POST /v1/upstreams":                auth.RoleAdmin,
+	"GET /v1/upstreams/{id}":            auth.RoleDemo,
+	"PATCH /v1/upstreams/{id}":          auth.RoleAdmin,
+	"DELETE /v1/upstreams/{id}":         auth.RoleAdmin,
+	"POST /v1/upstreams/{id}/sync":      auth.RoleAdmin,
+	"POST /v1/upstreams/{id}/review":    auth.RoleAdmin,
+	"DELETE /v1/upstreams/{id}/managed": auth.RoleAdmin,
 }
 
 // The table is read from the mux the gateway really builds, not from a list
