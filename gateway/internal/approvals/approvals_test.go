@@ -52,7 +52,7 @@ func setup(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	all, err := st.Tools(ctx)
+	all, err := st.Tools(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}

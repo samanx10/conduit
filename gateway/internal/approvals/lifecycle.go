@@ -241,9 +241,15 @@ func (s *Service) Rerequest(ctx context.Context, tenant, id string, by Decider) 
 	if old.Status != StatusExecutionUnknown {
 		return old, ErrNotRetryable
 	}
-	if _, ok := s.registry.Get(old.Tool); !ok {
+	entry, ok, err := s.catalog.Lookup(ctx, tenant, old.Tool)
+	if err != nil {
+		return Call{}, fmt.Errorf("tool lookup: %w", err)
+	}
+	if !ok {
 		return old, ErrUnavailable
 	}
+	// A re-request is a new decision, so it is about the tool as it is now.
+	spec := nullable(entry.LiveHash)
 	granted, err := s.grants.HasGrant(ctx, tenant, old.AgentID, old.Tool)
 	if err != nil {
 		return Call{}, fmt.Errorf("grant check: %w", err)
@@ -270,19 +276,20 @@ func (s *Service) Rerequest(ctx context.Context, tenant, id string, by Decider) 
 	var newID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO tool_calls (tenant_id, agent_id, tool_name, args, args_hash, trace_id, trace_url, caller,
-			retry_of, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + $10::double precision * interval '1 millisecond')
-		ON CONFLICT (tenant_id, agent_id, tool_name, args_hash) WHERE status = 'pending' DO NOTHING
+			retry_of, expires_at, tool_spec_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + $10::double precision * interval '1 millisecond', $11)
+		ON CONFLICT (tenant_id, agent_id, tool_name, args_hash, tool_spec_hash) WHERE status = 'pending' DO NOTHING
 		RETURNING id::text`,
 		tenant, old.AgentID, old.Tool, canon, hash, old.TraceID, old.TraceURL, nullJSON(old.Caller), old.ID,
-		float64(ttl.Milliseconds())).Scan(&newID)
+		float64(ttl.Milliseconds()), spec).Scan(&newID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		_ = tx.Rollback(ctx)
 		var twin string
 		if err := s.pool.QueryRow(ctx, `
 			SELECT id::text FROM tool_calls
-			WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4 AND status = 'pending'`,
-			tenant, old.AgentID, old.Tool, hash).Scan(&twin); err != nil {
+			WHERE tenant_id = $1 AND agent_id = $2::uuid AND tool_name = $3 AND args_hash = $4 AND status = 'pending'
+				AND tool_spec_hash IS NOT DISTINCT FROM $5`,
+			tenant, old.AgentID, old.Tool, hash, spec).Scan(&twin); err != nil {
 			return Call{}, fmt.Errorf("re-request: read twin: %w", err)
 		}
 		return s.get(ctx, s.pool, tenant, twin)

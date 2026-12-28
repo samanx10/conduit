@@ -210,7 +210,7 @@ func TestToolPanicIsAnUnknownOutcome(t *testing.T) {
 	ctx := context.Background()
 	var rows []store.Tool
 	all, _ := store.New(ctx, f.pool.Config().ConnString())
-	toolsRows, err := all.Tools(ctx)
+	toolsRows, err := all.Tools(ctx, "")
 	all.Close()
 	if err != nil {
 		t.Fatal(err)

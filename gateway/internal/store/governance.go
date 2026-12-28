@@ -278,18 +278,77 @@ func (s *Store) AgentActive(ctx context.Context, id, tenant string) (bool, error
 	return st.Active, err
 }
 
+// Tool kinds and review states (migration 00220).
+const (
+	ToolBuiltin = "builtin"
+	ToolMCP     = "mcp"
+
+	ReviewOK      = "ok"
+	ReviewNew     = "new"
+	ReviewChanged = "changed"
+	ReviewRemoved = "removed"
+)
+
+// ToolJoin matches grant g to its tool t: a built-in, or one the grant's own
+// workspace has. Grants name tools without a foreign key, so every query that
+// reads a grant's tool must join through this and nothing looser.
+const ToolJoin = ` JOIN tools t ON t.name = g.tool_name AND (t.tenant_id IS NULL OR t.tenant_id = g.tenant_id) `
+
+// ToolUsable is the condition on t for a tool that may be offered and run.
+const ToolUsable = ` t.enabled AND t.review_state <> 'removed' `
+
+// ToolLiveHashSQL is the hash of t's newest known definition: the one waiting
+// for a review if there is one, else the reviewed one. NULL for built-ins.
+const ToolLiveHashSQL = `COALESCE(t.pending_spec ->> 'spec_hash', t.spec_hash)`
+
+// ToolRiskSQL is t's effective risk (Tool.EffectiveRisk).
+const ToolRiskSQL = `CASE WHEN t.review_state = 'ok' THEN t.risk ELSE 'high' END`
+
 type Tool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
-	Risk        string          `json:"risk"`
-	Enabled     bool            `json:"enabled"`
+	// Risk is what a person set. What the pipeline goes by is EffectiveRisk.
+	Risk        string  `json:"risk"`
+	Enabled     bool    `json:"enabled"`
+	Kind        string  `json:"kind"`
+	Title       *string `json:"title"`
+	ReviewState string  `json:"review_state"`
+	// UpstreamName is the tool's name on its MCP server; empty for built-ins.
+	UpstreamName string `json:"-"`
+	// LiveHash identifies the newest known definition (ToolLiveHashSQL); empty
+	// for built-ins, whose definition only changes with the gateway.
+	LiveHash string `json:"-"`
 }
 
-// Tools is the registry. It is global (the same tools exist for every
-// tenant); what differs per tenant is who is granted them.
-func (s *Store) Tools(ctx context.Context) ([]Tool, error) {
-	rows, err := s.pool.Query(ctx, `SELECT name, description, input_schema, risk, enabled FROM tools ORDER BY name`)
+// EffectiveRisk is high for a tool whose current definition nobody has
+// reviewed, whatever risk it was given before.
+func (t Tool) EffectiveRisk() string {
+	if t.ReviewState != "" && t.ReviewState != ReviewOK {
+		return "high"
+	}
+	return t.Risk
+}
+
+const toolColumns = `t.name, t.description, t.input_schema, t.risk, t.enabled, t.kind, t.title, t.review_state,
+	COALESCE(t.upstream_name, ''), COALESCE(` + ToolLiveHashSQL + `, '')`
+
+// Tools is every tool a workspace has: the built-in ones and its own. An empty
+// tenant gets the built-in ones only.
+func (s *Store) Tools(ctx context.Context, tenant string) ([]Tool, error) {
+	return s.tools(ctx, `t.tenant_id IS NULL OR t.tenant_id = $1`, tenant)
+}
+
+// TenantTools is a workspace's own tools, without the built-in ones.
+func (s *Store) TenantTools(ctx context.Context, tenant string) ([]Tool, error) {
+	if tenant == "" {
+		return nil, ErrNoTenant
+	}
+	return s.tools(ctx, `t.tenant_id = $1`, tenant)
+}
+
+func (s *Store) tools(ctx context.Context, where, tenant string) ([]Tool, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+toolColumns+` FROM tools t WHERE `+where+` ORDER BY t.name`, tenant)
 	if err != nil {
 		return nil, fmt.Errorf("tools: %w", err)
 	}
@@ -297,7 +356,8 @@ func (s *Store) Tools(ctx context.Context) ([]Tool, error) {
 	out := []Tool{}
 	for rows.Next() {
 		var t Tool
-		if err := rows.Scan(&t.Name, &t.Description, &t.InputSchema, &t.Risk, &t.Enabled); err != nil {
+		if err := rows.Scan(&t.Name, &t.Description, &t.InputSchema, &t.Risk, &t.Enabled, &t.Kind, &t.Title,
+			&t.ReviewState, &t.UpstreamName, &t.LiveHash); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -366,7 +426,8 @@ func (s *Store) CreateGrant(ctx context.Context, tenant, agentID, tool string, b
 		INSERT INTO grants (tenant_id, agent_id, tool_name, created_by)
 		SELECT a.tenant_id, a.id, t.name, $4
 		FROM agents a, tools t
-		WHERE a.id = $2::uuid AND a.tenant_id = $1 AND t.name = $3
+		WHERE a.id = $2::uuid AND a.tenant_id = $1 AND t.name = $3 AND (t.tenant_id IS NULL OR t.tenant_id = a.tenant_id)
+		FOR KEY SHARE OF t
 		ON CONFLICT (agent_id, tool_name) DO UPDATE SET tool_name = EXCLUDED.tool_name
 		RETURNING agent_id, tool_name, created_by, created_at, xmax = 0`,
 		tenant, agentID, tool, by.ID).Scan(&g.AgentID, &g.ToolName, &g.CreatedBy, &g.CreatedAt, &inserted)
@@ -427,8 +488,8 @@ func (s *Store) GrantedTools(ctx context.Context, tenant, agentID string) ([]str
 		return []string{}, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT g.tool_name FROM grants g JOIN tools t ON t.name = g.tool_name
-		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND t.enabled
+		SELECT g.tool_name FROM grants g`+ToolJoin+`
+		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND`+ToolUsable+`
 		ORDER BY g.tool_name`, tenant, agentID)
 	if err != nil {
 		return nil, err
@@ -446,11 +507,10 @@ func (s *Store) HasGrant(ctx context.Context, tenant, agentID, tool string) (boo
 	}
 	var ok bool
 	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM grants g
-			JOIN tools t ON t.name = g.tool_name
+		SELECT EXISTS (SELECT 1 FROM grants g`+ToolJoin+`
 			JOIN agents a ON a.id = g.agent_id
 		WHERE g.tenant_id = $1 AND g.agent_id = $2::uuid AND g.tool_name = $3
-			AND t.enabled AND a.revoked_at IS NULL)`,
+			AND`+ToolUsable+`AND a.revoked_at IS NULL)`,
 		tenant, agentID, tool).Scan(&ok)
 	return ok, err
 }

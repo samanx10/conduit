@@ -22,17 +22,18 @@ import (
 	"github.com/samanx10/conduit/gateway/internal/tools"
 )
 
-// governance wires the governed tool path: tool registry (schemas compiled
-// here, once), agent token key, Redis rate limiter, pipeline and /mcp.
+// governance wires the governed tool path: tool registry (built-in schemas
+// compiled here, once) and each workspace's own tools on top, agent token key, Redis rate limiter, pipeline and /mcp.
 func governance(ctx context.Context, cfg config.Config, st *store.Store, repo *retrieval.Repository, log *slog.Logger) (*server.Governance, func(), error) {
-	rows, err := st.Tools(ctx)
+	rows, err := st.Tools(ctx, "")
 	if err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)
 	}
-	registry, err := tools.NewRegistry(rows, tools.Builtins(repo, st.Pool()), log)
+	builtins, err := tools.NewRegistry(rows, tools.Builtins(repo, st.Pool()), log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)
 	}
+	registry := tools.NewCatalog(builtins, st, nil, tools.DefaultCatalogTTL, log)
 	held := approvals.New(st.Pool(), registry, st, cfg.ApprovalTTL, log)
 	if err := registry.AddSystem(approvals.StatusToolDef, held.StatusTool()); err != nil {
 		return nil, nil, fmt.Errorf("tool registry: %w", err)

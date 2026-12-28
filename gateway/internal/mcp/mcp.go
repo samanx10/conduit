@@ -39,13 +39,13 @@ type GrantLister interface {
 }
 
 type Handler struct {
-	auth     pipeline.Authenticator
-	grants   GrantLister
-	registry *tools.Registry
-	pipe     *pipeline.Pipeline
-	log      *slog.Logger
-	inner    http.Handler
-	version  string
+	auth    pipeline.Authenticator
+	grants  GrantLister
+	catalog tools.Catalog
+	pipe    *pipeline.Pipeline
+	log     *slog.Logger
+	inner   http.Handler
+	version string
 	// resourceMetadata is the RFC 9728 metadata URL sent in a 401's
 	// WWW-Authenticate (SetResourceMetadata); empty sends none.
 	resourceMetadata string
@@ -68,8 +68,8 @@ type staticKeys struct{ h *Handler }
 
 func (s staticKeys) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.h.serve(w, r, "") }
 
-func New(authn pipeline.Authenticator, grants GrantLister, registry *tools.Registry, pipe *pipeline.Pipeline, log *slog.Logger) *Handler {
-	h := &Handler{auth: authn, grants: grants, registry: registry, pipe: pipe, log: log, version: Version}
+func New(authn pipeline.Authenticator, grants GrantLister, catalog tools.Catalog, pipe *pipeline.Pipeline, log *slog.Logger) *Handler {
+	h := &Handler{auth: authn, grants: grants, catalog: catalog, pipe: pipe, log: log, version: Version}
 	h.inner = sdk.NewStreamableHTTPHandler(h.serverFor, &sdk.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -151,10 +151,13 @@ func (h *Handler) serverFor(r *http.Request) *sdk.Server {
 		h.log.ErrorContext(r.Context(), "mcp grants", "error", err, "agent", e.agent.ID)
 		names = nil
 	}
-	names = append(names, h.registry.SystemNames()...)
+	names = append(names, h.catalog.SystemNames()...)
 	for _, name := range names {
-		entry, ok := h.registry.Get(name)
-		if !ok {
+		entry, ok, err := h.catalog.Lookup(r.Context(), e.agent.Tenant, name)
+		if err != nil {
+			h.log.ErrorContext(r.Context(), "mcp tool lookup", "error", err, "agent", e.agent.ID, "tool", name)
+		}
+		if err != nil || !ok {
 			continue
 		}
 		srv.AddTool(ToolSpec(entry), unreachable)

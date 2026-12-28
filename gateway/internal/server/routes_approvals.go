@@ -179,6 +179,13 @@ func (s *Server) writeDecision(w http.ResponseWriter, p auth.Principal, call app
 			"detail":   "The agent no longer holds a grant for " + call.Tool + ", so it can't run. Reject it instead.",
 			"approval": call,
 		})
+	case errors.Is(err, approvals.ErrToolChanged):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"detail": call.Tool + " changed since this call was made, so approving it would run something else. " +
+				"Reject it; the agent can ask again.",
+			"code":     approvals.CodeToolChanged,
+			"approval": call,
+		})
 	case errors.Is(err, approvals.ErrSelfApproval):
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"detail":   "You created this agent, and this workspace's rule for " + call.Tool + " needs someone else to approve it. Ask another admin.",

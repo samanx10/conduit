@@ -2,8 +2,8 @@ package pipeline
 
 import "context"
 
-// Stage 4: validate args against the tool's JSON Schema, compiled once at
-// startup from the registry (tools.NewRegistry).
+// Stage 4: validate args against the tool's JSON Schema, compiled when
+// the catalog loads it (tools.NewRegistry, tools.TenantCatalog).
 type Validate struct{}
 
 func (Validate) Name() string { return "validate" }

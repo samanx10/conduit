@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -38,14 +39,17 @@ func (s *Server) registerConfig(rt *router) {
 
 // manifestRules are the dashboard's own checks and this gateway's tools: a
 // file is valid exactly when the same changes made in the dashboard would be.
-func (s *Server) manifestRules(r *http.Request) (manifest.Rules, error) {
-	rows, err := s.store.Tools(r.Context())
+func (s *Server) manifestRules(ctx context.Context, tenant string) (manifest.Rules, error) {
+	rows, err := s.store.Tools(ctx, tenant)
 	if err != nil {
 		return manifest.Rules{}, err
 	}
 	tools := map[string]manifest.Tool{}
 	for _, t := range rows {
-		entry, ok := s.registryHas(t.Name)
+		entry, ok, err := s.lookupTool(ctx, tenant, t.Name)
+		if err != nil {
+			return manifest.Rules{}, err
+		}
 		tools[t.Name] = manifest.Tool{Policy: ok && !entry.System}
 	}
 	if s.gov != nil && s.gov.Registry != nil {
@@ -107,7 +111,7 @@ func (s *Server) readManifest(w http.ResponseWriter, r *http.Request, p auth.Pri
 		configProblem(w, http.StatusBadRequest, "invalid_json", "", "Could not read the request body.")
 		return nil, manifest.Rules{}, false, false
 	}
-	rules, err := s.manifestRules(r)
+	rules, err := s.manifestRules(r.Context(), p.Tenant)
 	if err != nil {
 		s.internalError(w, "read the tool registry", err, p)
 		return nil, manifest.Rules{}, false, false

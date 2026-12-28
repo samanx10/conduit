@@ -103,7 +103,7 @@ func TestGrantStage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := call(tc.tool, `{}`)
 			(pipeline.TenantScope{}).Run(context.Background(), c)
-			got := pipeline.Grant{Registry: reg, Grants: tc.grants}.Run(context.Background(), c)
+			got := pipeline.Grant{Tools: reg, Grants: tc.grants}.Run(context.Background(), c)
 			if got.Code != tc.want {
 				t.Fatalf("got %q want %q", got.Code, tc.want)
 			}
@@ -112,7 +112,7 @@ func TestGrantStage(t *testing.T) {
 }
 
 func TestValidateStage(t *testing.T) {
-	entry, _ := registry(t, nil).Get("echo")
+	entry, _, _ := registry(t, nil).Lookup(context.Background(), "acme", "echo")
 	cases := []struct {
 		name, args string
 		want       pipeline.Code
@@ -977,5 +977,43 @@ func TestRiskGatePolicies(t *testing.T) {
 	c := entry("high", false)
 	if got := (pipeline.Execute{}).Run(ctx, c); got.Code != pipeline.Error {
 		t.Fatalf("execute without approval: %+v", got)
+	}
+}
+
+// brokenCatalog can't say what any name means.
+type brokenCatalog struct{ tools.Catalog }
+
+func (brokenCatalog) Lookup(context.Context, string, string) (*tools.Entry, bool, error) {
+	return nil, false, errors.New("db down")
+}
+
+// A failed lookup is the gateway's error: neither "no such tool" nor a pass.
+func TestLookupFailureIsAnError(t *testing.T) {
+	sink := &memAudit{}
+	p := pipeline.New(brokenCatalog{registry(t, nil)}, fakeGrants{"acme/a1/echo": true},
+		pipeline.Limiter{Store: ratelimit.NewMemory(), Limit: ratelimit.Limit{PerMinute: 60, Burst: 5}}, nil, sink, quiet)
+	out := p.Run(context.Background(), call("echo", `{"q":"x"}`))
+	if out.Code != pipeline.Error || out.Stage != "grant" || out.Result != nil {
+		t.Fatalf("got %+v", out)
+	}
+}
+
+// An allow policy was written for the definition a person reviewed.
+func TestChangedToolIsHeldUnderAnAllowPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		state, mode string
+		want        pipeline.Code
+	}{
+		{store.ReviewOK, pipeline.PolicyAllow, ""},
+		{store.ReviewNew, pipeline.PolicyAllow, ""},
+		{store.ReviewChanged, pipeline.PolicyAllow, pipeline.PendingApproval},
+		{store.ReviewChanged, pipeline.PolicyDeny, pipeline.Denied},
+	} {
+		c := call("github__search", `{}`)
+		c.Entry = &tools.Entry{Tool: store.Tool{Name: "github__search", Risk: "high", ReviewState: tc.state, LiveHash: "h"}}
+		gate := pipeline.RiskGate{Holds: &fakeHolds{}, Policies: fakePolicies{p: pipeline.Policy{Mode: tc.mode}, ok: true}}
+		if got := gate.Run(context.Background(), c); got.Code != tc.want {
+			t.Errorf("%s under %s: %q, want %q", tc.state, tc.mode, got.Code, tc.want)
+		}
 	}
 }

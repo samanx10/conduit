@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/samanx10/conduit/gateway/internal/store"
 )
 
 // Stage 6: risk gate. What happens to a call here is decided by the
@@ -17,6 +19,9 @@ import (
 //	       A person approves or rejects it in Conduit, and only then does the
 //	       gateway run the stored arguments, once (internal/approvals, ADR-006).
 //	deny   refuse it (DENIED at stage risk)
+//
+// A tool whose upstream definition changed since a person reviewed it is held
+// even under an allow policy: that policy was written for the old definition.
 //
 // System tools (get_call_status, withdraw_call) are never held or denied. A
 // policy that can't be read fails the call closed, and so does a hold with no
@@ -47,7 +52,10 @@ type HoldRequest struct {
 	AgentID string
 	Tool    string
 	Args    json.RawMessage
-	TraceID string
+	// SpecHash is the tool definition the call was made against; empty for a
+	// built-in tool.
+	SpecHash string
+	TraceID  string
 	// From _meta: shown to the person deciding, never used to decide.
 	TraceURL string
 	Caller   json.RawMessage
@@ -111,6 +119,9 @@ func (g RiskGate) Run(ctx context.Context, call *Call) Decision {
 			mode, ttl = p.Mode, p.TTL
 		}
 	}
+	if mode == PolicyAllow && call.Entry.ReviewState == store.ReviewChanged {
+		mode = PolicyHold
+	}
 	switch mode {
 	case PolicyDeny:
 		return Decision{Code: Denied, Reason: "denied by this workspace's approval policy"}
@@ -126,6 +137,7 @@ func (g RiskGate) Run(ctx context.Context, call *Call) Decision {
 		AgentID:        call.Agent.ID,
 		Tool:           call.Tool,
 		Args:           call.Args,
+		SpecHash:       call.Entry.LiveHash,
 		TraceID:        call.TraceID,
 		TraceURL:       call.TraceURL,
 		Caller:         call.Caller,

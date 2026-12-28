@@ -127,14 +127,15 @@ func newEnvWith(t *testing.T, limit ratelimit.Limit, ttl time.Duration, tweak fu
 	}
 
 	repo := retrieval.NewRepository(st.Pool(), embedder)
-	rows, err := st.Tools(ctx)
+	rows, err := st.Tools(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry, err := tools.NewRegistry(rows, tools.Builtins(repo, st.Pool()), log)
+	builtins, err := tools.NewRegistry(rows, tools.Builtins(repo, st.Pool()), log)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry := tools.NewCatalog(builtins, st, bindTestTool, time.Millisecond, log)
 	key, err := auth.GenerateAgentKey()
 	if err != nil {
 		t.Fatal(err)

@@ -81,7 +81,7 @@ func (p *Pipeline) record(ctx context.Context, call *Call, out Outcome) (int64, 
 	defer cancel()
 	if out.Code.Refusal() && out.Err == nil && e.TenantID != "" {
 		key := call.Tool
-		if p.known != nil && !p.known(key) {
+		if p.known != nil && !p.known(ctx, e.TenantID, key) {
 			key = audit.UnknownTool
 		}
 		return p.audit.WriteRefusal(ctx, e, key, p.now())

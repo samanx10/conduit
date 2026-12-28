@@ -90,7 +90,7 @@ func main() {
 	}
 	defer st.Close()
 
-	known, err := st.Tools(ctx)
+	known, err := st.Tools(ctx, *tenant)
 	if err != nil {
 		log.Fatal(err)
 	}

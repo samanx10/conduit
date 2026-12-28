@@ -91,7 +91,7 @@ type presetTool struct {
 }
 
 func (s *Server) listPresets(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	rows, err := s.store.Tools(r.Context())
+	rows, err := s.store.Tools(r.Context(), p.Tenant)
 	if err != nil {
 		s.internalError(w, "list presets", err, p)
 		return
@@ -105,7 +105,11 @@ func (s *Server) listPresets(w http.ResponseWriter, r *http.Request, p auth.Prin
 	for _, pr := range Presets {
 		v := presetView{Preset: pr, Tools: []presetTool{}}
 		for _, name := range pr.Tools {
-			_, implemented := s.registryHas(name)
+			_, implemented, err := s.lookupTool(r.Context(), p.Tenant, name)
+			if err != nil {
+				s.internalError(w, "list presets", err, p)
+				return
+			}
 			v.Tools = append(v.Tools, presetTool{Name: name, Risk: risk[name], Available: implemented && enabled[name]})
 		}
 		out = append(out, v)

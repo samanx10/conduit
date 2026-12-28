@@ -104,7 +104,11 @@ func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request, p auth.Princi
 	if !decodeBody(w, r, oversightBodyLimit, &body) {
 		return
 	}
-	entry, ok := s.registryHas(body.Tool)
+	entry, ok, err := s.lookupTool(r.Context(), p.Tenant, body.Tool)
+	if err != nil {
+		s.internalError(w, "set policy", err, p)
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusNotFound, errorBody("No such tool"))
 		return

@@ -5,6 +5,10 @@
 // callable only if it is enabled in the table AND has an implementation here;
 // a row without code is never offered. System tools (get_call_status) live in
 // code only and every agent has them (see AddSystem).
+//
+// The registry holds the tools every workspace has. A workspace's own tools
+// are added per workspace by TenantCatalog (catalog.go); everything that asks
+// what a name means goes through Catalog.Lookup with the workspace.
 package tools
 
 import (
@@ -34,12 +38,19 @@ var ErrNotFound = errors.New("not found")
 // scope comes from the verified agent token, never from args.
 type Func func(ctx context.Context, scope retrieval.Scope, args json.RawMessage) (any, error)
 
+// Entry is a callable tool. Its Risk is the effective risk (store.Tool): high
+// for a definition nobody has reviewed.
 type Entry struct {
 	store.Tool
 	Schema *jsonschema.Schema
 	Run    Func
 	// System tools are offered to every agent without a grant.
 	System bool
+}
+
+func newEntry(t store.Tool, schema *jsonschema.Schema, run Func) *Entry {
+	t.Risk = t.EffectiveRisk()
+	return &Entry{Tool: t, Schema: schema, Run: run}
 }
 
 type callerKey struct{}
@@ -73,7 +84,7 @@ func NewRegistry(rows []store.Tool, funcs map[string]Func, log *slog.Logger) (*R
 		if err != nil {
 			return nil, fmt.Errorf("tool %s: %w", row.Name, err)
 		}
-		r.entries[row.Name] = &Entry{Tool: row, Schema: schema, Run: run}
+		r.entries[row.Name] = newEntry(row, schema, run)
 	}
 	return r, nil
 }
@@ -84,11 +95,22 @@ func compile(name string, raw json.RawMessage) (*jsonschema.Schema, error) {
 		return nil, err
 	}
 	c := jsonschema.NewCompiler()
+	// The default loader reads file:// references from this machine's disk.
+	c.UseLoader(noLoader{})
 	url := "conduit://tools/" + name + ".json"
 	if err := c.AddResource(url, doc); err != nil {
 		return nil, err
 	}
 	return c.Compile(url)
+}
+
+// noLoader refuses every reference outside the schema itself: a definition
+// can't make the gateway read a file or a URL. The JSON Schema drafts are
+// built into the compiler and don't come through here.
+type noLoader struct{}
+
+func (noLoader) Load(url string) (any, error) {
+	return nil, fmt.Errorf("schema refers to %q: external references are not allowed", url)
 }
 
 // AddSystem registers a code-only tool every agent may call without a grant.
@@ -118,13 +140,14 @@ func (r *Registry) SystemNames() []string {
 	return out
 }
 
-// Get returns a callable tool (enabled and implemented).
-func (r *Registry) Get(name string) (*Entry, bool) {
+// Lookup returns a callable tool (enabled and implemented) that every
+// workspace has. It never fails; the error is Catalog's.
+func (r *Registry) Lookup(_ context.Context, _, name string) (*Entry, bool, error) {
 	e, ok := r.entries[name]
 	if !ok || !e.Enabled {
-		return nil, false
+		return nil, false, nil
 	}
-	return e, true
+	return e, true, nil
 }
 
 func (r *Registry) Names() []string {

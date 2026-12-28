@@ -120,7 +120,7 @@ func (s *Store) CreateAgentTx(ctx context.Context, tx pgx.Tx, tenant string, in 
 		return Agent{}, fmt.Errorf("create agent: %w", err)
 	}
 	grants := dedupe(in.Grants)
-	if err := checkTools(ctx, tx, grants); err != nil {
+	if err := checkTools(ctx, tx, tenant, grants); err != nil {
 		return Agent{}, err
 	}
 	for _, tool := range grants {
@@ -197,13 +197,16 @@ func dedupe(in []string) []string {
 	return out
 }
 
-// checkTools fails with UnknownToolError on the first name the tools table
-// doesn't have.
-func checkTools(ctx context.Context, tx pgx.Tx, names []string) error {
+// checkTools fails with UnknownToolError on the first name that is neither a
+// built-in tool nor one of the tenant's own. It locks the rows until tx ends:
+// a tool deleted meanwhile must not leave a grant behind (migration 00220).
+func checkTools(ctx context.Context, tx pgx.Tx, tenant string, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT name FROM tools WHERE name = ANY($1)`, names)
+	rows, err := tx.Query(ctx, `
+		SELECT name FROM tools WHERE name = ANY($1) AND (tenant_id IS NULL OR tenant_id = $2)
+		ORDER BY name FOR KEY SHARE`, names, tenant)
 	if err != nil {
 		return fmt.Errorf("check tools: %w", err)
 	}
@@ -416,7 +419,7 @@ func (s *Store) SetGrantsTx(ctx context.Context, tx pgx.Tx, tenant, agentID stri
 		return nil, nil, err
 	}
 	want := dedupe(tools)
-	if err := checkTools(ctx, tx, want); err != nil {
+	if err := checkTools(ctx, tx, tenant, want); err != nil {
 		return nil, nil, err
 	}
 	return applyGrants(ctx, tx, tenant, agentID, want, true, by)
@@ -516,7 +519,7 @@ func (s *Store) BatchGrants(ctx context.Context, tenant string, changes []GrantC
 		return nil, fmt.Errorf("batch grants: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := checkTools(ctx, tx, dedupe(tools)); err != nil {
+	if err := checkTools(ctx, tx, tenant, dedupe(tools)); err != nil {
 		return nil, err
 	}
 	out := []AgentGrantDiff{}

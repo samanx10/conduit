@@ -123,21 +123,21 @@ type Pipeline struct {
 	audit  Auditor
 	holds  Holder
 	log    *slog.Logger
-	// known reports a tool name the registry has (nil: every name). A
+	// known reports a tool name the workspace has (nil: every name). A
 	// refusal of an unknown name is counted under audit.UnknownTool.
-	known func(string) bool
+	known func(ctx context.Context, tenant, name string) bool
 	now   func() time.Time
 }
 
 // New wires the stages in their fixed order. holds is where the risk gate
 // parks high-risk calls; nil makes every high-risk call fail closed.
-func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, holds Holder, auditor Auditor, log *slog.Logger) *Pipeline {
+func New(catalog tools.Catalog, grants GrantChecker, limiter Limiter, holds Holder, auditor Auditor, log *slog.Logger) *Pipeline {
 	stages := []Stage{Authenticate{}, TenantScope{}}
 	if limiter.PerAgent.PerMinute > 0 {
 		stages = append(stages, AgentLimiter{Store: limiter.Store, Limit: limiter.PerAgent})
 	}
 	stages = append(stages,
-		Grant{Registry: registry, Grants: grants},
+		Grant{Tools: catalog, Grants: grants},
 		Validate{},
 		limiter,
 		RiskGate{Holds: holds, Policies: policiesOf(holds)},
@@ -148,9 +148,10 @@ func New(registry *tools.Registry, grants GrantChecker, limiter Limiter, holds H
 		audit:  auditor,
 		holds:  holds,
 		log:    log,
-		known: func(name string) bool {
-			_, ok := registry.Get(name)
-			return ok
+		known: func(ctx context.Context, tenant, name string) bool {
+			// A failed lookup counts as unknown: that only shares a count row.
+			_, ok, err := catalog.Lookup(ctx, tenant, name)
+			return err == nil && ok
 		},
 		now: time.Now,
 	}

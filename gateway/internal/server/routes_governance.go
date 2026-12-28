@@ -29,7 +29,7 @@ type Governance struct {
 	Key      *auth.AgentKey
 	MCP      http.Handler
 	Audit    *audit.Log
-	Registry *tools.Registry
+	Registry *tools.TenantCatalog
 	// Approvals holds high-risk calls; humans decide them on /v1/approvals.
 	Approvals *approvals.Service
 
@@ -357,7 +357,7 @@ func (s *Server) revokeAgent(w http.ResponseWriter, r *http.Request, p auth.Prin
 }
 
 func (s *Server) listTools(w http.ResponseWriter, r *http.Request, p auth.Principal) {
-	rows, err := s.store.Tools(r.Context())
+	rows, err := s.store.Tools(r.Context(), p.Tenant)
 	if err != nil {
 		s.internalError(w, "list tools", err, p)
 		return
@@ -366,21 +366,34 @@ func (s *Server) listTools(w http.ResponseWriter, r *http.Request, p auth.Princi
 	// than hidden, so an admin can see why granting it does nothing.
 	type toolView struct {
 		store.Tool
-		Available bool `json:"available"`
+		// Server is the MCP server a workspace tool came from, null for a built-in.
+		Server        *string `json:"server"`
+		EffectiveRisk string  `json:"effective_risk"`
+		Available     bool    `json:"available"`
 	}
 	out := make([]toolView, 0, len(rows))
 	for _, t := range rows {
-		_, ok := s.registryHas(t.Name)
-		out = append(out, toolView{Tool: t, Available: ok})
+		_, ok, err := s.lookupTool(r.Context(), p.Tenant, t.Name)
+		if err != nil {
+			s.internalError(w, "list tools", err, p)
+			return
+		}
+		v := toolView{Tool: t, EffectiveRisk: t.EffectiveRisk(), Available: ok}
+		if server, _, own := strings.Cut(t.Name, "__"); own {
+			v.Server = &server
+		}
+		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tools": out})
 }
 
-func (s *Server) registryHas(name string) (*tools.Entry, bool) {
+// lookupTool is what a tool name means in the workspace; not found when
+// governance isn't wired.
+func (s *Server) lookupTool(ctx context.Context, tenant, name string) (*tools.Entry, bool, error) {
 	if s.gov == nil || s.gov.Registry == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return s.gov.Registry.Get(name)
+	return s.gov.Registry.Lookup(ctx, tenant, name)
 }
 
 func (s *Server) listGrants(w http.ResponseWriter, r *http.Request, p auth.Principal) {

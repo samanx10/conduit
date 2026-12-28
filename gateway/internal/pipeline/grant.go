@@ -18,14 +18,17 @@ type GrantChecker interface {
 }
 
 type Grant struct {
-	Registry *tools.Registry
-	Grants   GrantChecker
+	Tools  tools.Catalog
+	Grants GrantChecker
 }
 
 func (Grant) Name() string { return "grant" }
 
 func (g Grant) Run(ctx context.Context, call *Call) Decision {
-	entry, ok := g.Registry.Get(call.Tool)
+	entry, ok, err := g.Tools.Lookup(ctx, call.Scope.Tenant, call.Tool)
+	if err != nil {
+		return Decision{Code: Error, Reason: "tool lookup failed", Err: err}
+	}
 	if !ok {
 		return Decision{Code: Denied, Reason: "tool not granted"}
 	}
